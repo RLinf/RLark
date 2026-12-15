@@ -63,6 +63,10 @@ func (c *FakeRlinfV1alpha1) Tasks(namespace string) v1alpha1.TaskInterface {
 	return newFakeTasks(c, namespace)
 }
 
+func (c *FakeRlinfV1alpha1) UniversalPods(namespace string) v1alpha1.UniversalPodInterface {
+	return newFakeUniversalPods(c, namespace)
+}
+
 func (c *FakeRlinfV1alpha1) UpgradeJobs() v1alpha1.UpgradeJobInterface {
 	return newFakeUpgradeJobs(c)
 }

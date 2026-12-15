@@ -1425,6 +1425,52 @@
   overflow-wrap: normal;
 }
 
+.public-basic-config-list code.public-config-value-invalid {
+  color: #b42318;
+  text-decoration: line-through;
+  text-decoration-color: rgba(180, 35, 24, 0.45);
+}
+
+.public-config-value-warning-icon {
+  width: 11px;
+  height: 11px;
+  margin-left: 4px;
+  vertical-align: -2px;
+  color: #b42318;
+}
+
+/* 告警文案是配置行的第三个网格子项，必须跨满整行，否则会被挤进 96px 的标签列。 */
+.public-basic-config-list .public-config-value-warning {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  border-top: 1px dashed var(--line);
+  background: #fef3f2;
+  padding: 6px 10px;
+  color: #b42318;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.public-config-value-warning-action {
+  border: 1px solid rgba(180, 35, 24, 0.35);
+  border-radius: 999px;
+  background: #fff;
+  padding: 2px 8px;
+  color: #b42318;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.public-config-value-warning-action:hover {
+  background: rgba(180, 35, 24, 0.08);
+}
+
 .public-basic-config-list .public-ssh-keys-row {
   align-items: start;
 }

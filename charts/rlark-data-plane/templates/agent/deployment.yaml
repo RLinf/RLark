@@ -22,8 +22,29 @@ spec:
         - name: rlark-agent
           image: {{ .Values.image | quote }}
           imagePullPolicy: {{ include "rlark-data-plane.imagePullPolicy" . }}
+          # Cluster agent uses controller-runtime manager which separates
+          # metrics (8081) and probe (8083) listeners. Probes MUST target 8083
+          # because health probes are bound to --health-probe-bind-address.
           ports:
-            - containerPort: 8081
+            - name: metrics
+              containerPort: 8081
+            - name: probes
+              containerPort: 8083
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8083
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8083
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
           command:
             - /usr/local/bin/agent
           args:

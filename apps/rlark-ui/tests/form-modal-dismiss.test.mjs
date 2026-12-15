@@ -7,7 +7,6 @@ const read = (relative) => readFile(new URL(relative, import.meta.url), "utf8");
 // 数据录入类弹层：误点遮罩会丢失全部已填内容，因此遮罩不得关闭弹层。
 const formModals = [
   "../src/pages/CreateJob.tsx",
-  "../src/pages/Workflows.tsx",
   "../src/pages/Storage.tsx",
   "../src/pages/ImageRegistries.tsx",
   "../src/pages/SSHKeys.tsx",

@@ -6,8 +6,9 @@ import (
 
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	raykubernetes "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 )
 
 func TestRegistrationsSelectRayIndependentlyFromCarrier(t *testing.T) {
@@ -39,20 +40,26 @@ func TestObservedRootsAreBoundedToSupportedCarriers(t *testing.T) {
 		t.Fatalf("observations=%#v", info.Observations)
 	}
 	roots := info.Observations[0].Roots
-	if len(roots) != 2 {
-		t.Fatalf("roots=%d, want 2", len(roots))
+	if len(roots) != 3 {
+		t.Fatalf("roots=%d, want 3", len(roots))
 	}
 	want := map[string]string{
 		appsv1.SchemeGroupVersion.WithKind(raykubernetes.CarrierDeployment).String():  taskapi.CarrierTypeKubernetesDeployment,
 		appsv1.SchemeGroupVersion.WithKind(raykubernetes.CarrierStatefulSet).String(): taskapi.CarrierTypeKubernetesStatefulSet,
+		batchv1.SchemeGroupVersion.WithKind(raykubernetes.CarrierBatchJob).String():   taskapi.CarrierTypeKubernetesBatchJob,
 	}
 	for _, root := range roots {
-		gvk := appsv1.SchemeGroupVersion.WithKind(root.Kind)
-		carrier, found := want[gvk.String()]
+		var gvk string
+		if root.Kind == raykubernetes.CarrierBatchJob {
+			gvk = batchv1.SchemeGroupVersion.WithKind(root.Kind).String()
+		} else {
+			gvk = appsv1.SchemeGroupVersion.WithKind(root.Kind).String()
+		}
+		carrier, found := want[gvk]
 		if !found || carrier != root.CarrierType {
 			t.Fatalf("unexpected root=%#v", root)
 		}
-		delete(want, gvk.String())
+		delete(want, gvk)
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing roots=%v", want)

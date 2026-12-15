@@ -17,9 +17,9 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
 	kubernetesworkload "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/workload"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/workload"
 )
 
 func TestRayKubernetesAdaptersCompileLegacyWorkloadWithoutResourceDrift(t *testing.T) {

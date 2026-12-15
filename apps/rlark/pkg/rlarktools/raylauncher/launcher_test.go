@@ -151,6 +151,7 @@ func TestWorkerPreservesRayExitFailure(t *testing.T) {
 func TestHeadWithoutRunScriptStaysAliveUntilCancellation(t *testing.T) {
 	stubExecutableCheck(t)
 	t.Setenv("RLARK_NODE_IP", "10.0.0.1")
+	t.Setenv("RLARK_TOTAL_NODES", "1")
 	oldRunner, oldStarter := commandRunner, headStarter
 	defer func() { commandRunner, headStarter = oldRunner, oldStarter }()
 	headStarter = func(context.Context, string, string, string, string) error { return nil }

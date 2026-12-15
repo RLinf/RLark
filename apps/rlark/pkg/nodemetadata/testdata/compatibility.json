@@ -1,0 +1,11 @@
+[
+  {"name":"empty city stops fallback","node":{"metadata":{"annotations":{"rlark.io/city":""},"labels":{"rlark.io/city":"legacy"}},"status":{"observedNodeLabels":{"rlark.io/city":"native"}}},"key":"rlark.io/city","value":"","exists":true},
+  {"name":"legacy city","node":{"metadata":{"labels":{"rlark.io/city":"legacy"}},"status":{"observedNodeLabels":{"rlark.io/city":"native"}}},"key":"rlark.io/city","value":"legacy","exists":true},
+  {"name":"dedicated observed model beats generic annotation","node":{"metadata":{"annotations":{"rlark.io/model":"generic"}},"status":{"observedNodeLabels":{"rlark.io/gpu-model":"observed"}}},"key":"rlark.io/gpu-model","value":"observed","exists":true},
+  {"name":"empty specialized model","node":{"metadata":{"annotations":{"rlark.io/gpu-model":"","rlark.io/model":"generic"}}},"key":"rlark.io/gpu-model","value":"","exists":true},
+  {"name":"generic model fallback","node":{"metadata":{"annotations":{"rlark.io/model":"generic"}}},"key":"rlark.io/device-model","value":"generic","exists":true},
+  {"name":"backend-only key not a description","node":{"status":{"observedNodeLabels":{"example.com/pool":"training"}}},"key":"example.com/pool","value":"","exists":false},
+  {"name":"canonical false overrides legacy enum","node":{"metadata":{"annotations":{"rlark.io/node-category-cloud":"false","rlark.io/node-category":"cloud"}}},"categories":[]},
+  {"name":"partial canonical does not merge observed","node":{"metadata":{"annotations":{"rlark.io/node-category-edge":"true"}},"status":{"observedNodeLabels":{"rlark.io/node-category":"robot"}}},"categories":["edge"]},
+  {"name":"invalid canonical classification","node":{"metadata":{"annotations":{"rlark.io/node-category-cloud":"yes"}}},"invalid":true}
+]

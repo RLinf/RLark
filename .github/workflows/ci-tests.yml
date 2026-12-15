@@ -37,13 +37,29 @@ jobs:
               - 'apps/embodied-runtime/**/Dockerfile'
               - 'apps/rlark/cmd/**'
               - 'apps/rlark/pkg/**'
+              - 'apps/rlark/go.mod'
+              - 'apps/rlark/go.sum'
+              - 'apps/rlark-gateway/**'
+              - 'apps/rlarkadm/**'
+              - 'apps/rlark-ui/**'
+              - 'apps/embodied-runtime/**'
               - 'api/**'
+              - 'sdks/execution-go/**'
+              - '.dockerignore'
+              - 'go.work*'
               - '.github/workflows/docker-build.yml'
+              - '.github/workflows/docker-image.yml'
+              - '.github/workflows/release.yml'
             unit_test_filter:
               - '**/*.go'
               - '**/go.mod'
               - '**/go.sum'
+              - 'apps/rlark/docs/examples/deploy-*.yaml'
+              - 'apps/**/Dockerfile*'
               - '.github/workflows/unit-tests.yml'
+              - '.github/workflows/docker-build.yml'
+              - '.github/workflows/docker-image.yml'
+              - '.github/workflows/release.yml'
             lint_filter:
               - '**/*.go'
               - 'api/**'
@@ -71,6 +87,8 @@ jobs:
   # =============================================== docker build ====================================================
   docker-build:
     needs: [check-changes]
+    permissions:
+      contents: read
     if: needs.check-changes.outputs.docker_filter == 'true'
     uses: ./.github/workflows/docker-build.yml
 

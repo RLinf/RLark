@@ -48,11 +48,27 @@ spec:
             properties:
               cert:
                 type: string
+              deniedPeerPublicKeyFingerprints:
+                description: |-
+                  DeniedPeerPublicKeyFingerprints is the controller-owned effective union
+                  of Domain manual key denials and current leaf-key fingerprints of disabled
+                  clusters. Values use ssh.FingerprintSHA256 and identify Certificate.Key,
+                  not a CA key. Consumers must obtain this list through a trusted management
+                  channel; an empty list does not establish peer trust. Historical keys and existing-connection
+                  termination are not covered by this field alone.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               key:
                 type: string
               pods:
                 items:
                   properties:
+                    aliases:
+                      items:
+                        type: string
+                      type: array
                     globalNamespace:
                       type: string
                     ip:
@@ -71,6 +87,18 @@ spec:
                 type: array
               prefixLen:
                 type: integer
+              sshCAPublicKeys:
+                description: |-
+                  SSHCAPublicKeys contains trusted SSH CA public keys for validating this
+                  Domain's peer certificates, in OpenSSH authorized-key format. It contains
+                  no CA private keys. Multiple keys allow overlapping trust during rotation.
+                  The SSH certificate's SignatureKey identifies its issuer; validators look
+                  up that key in this trusted list and must also check the Domain identity.
+                  An absent list is not permission to trust a key supplied by a remote peer.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
             type: object
           status:
             type: object

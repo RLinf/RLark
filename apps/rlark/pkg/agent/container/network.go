@@ -220,7 +220,7 @@ func (a *containerNetworkAdapter) GetContainerNetworkDial(ctx context.Context, c
 	}
 	// 1. 如果在同一个集群内，可以直接通过节点访问
 	if targetPod.GlobalNamespace == a.globalNamespace && a.enableSameClusterDirect {
-		logger.V(1).Info("Target pod is in the same cluster, using direct node access", "targetPod", targetPod.LocalIP)
+		logger.V(1).Info("Target pod is in the same cluster, using direct node access", log.FieldDomain, cred.DomainID, "targetIP", targetPod.LocalIP)
 		return func(ctx context.Context) (net.Conn, error) {
 			var dialer net.Dialer
 			// 直接通过目标 Pod 的 LocalIP 访问其 5700 端口（proxy 端口）
@@ -241,8 +241,11 @@ func (a *containerNetworkAdapter) GetContainerNetworkDial(ctx context.Context, c
 
 	// 3. 不在同一个集群内，且无法直接访问到目标节点，则通过控制面代理进行访问
 	if agentID, ok := strings.CutPrefix(targetPod.GlobalNamespace, apis.RLarkAgentNamespacePrefix); ok {
+		if strings.TrimSpace(dpeer.Spec.Cert) == "" || strings.TrimSpace(dpeer.Spec.Key) == "" {
+			return nil, fmt.Errorf("domain %s SSH credentials are missing: both certificate and private key are required", cred.DomainID)
+		}
 		target := fmt.Sprintf("%s.%s.%s.agent-node:5700", targetPod.LocalIP, targetPod.Node, agentID)
-		logger.V(1).Info("Target pod is in a different cluster, using control plane proxy", "targetPod", target)
+		logger.V(1).Info("Target pod is in a different cluster, using control plane proxy", log.FieldDomain, cred.DomainID, "target", target)
 		return func(ctx context.Context) (net.Conn, error) {
 			dialer := a.sshDialerManager.GetDialer(sshdialer.DomainInfo{
 				ID:          cred.DomainID,
@@ -272,6 +275,9 @@ func (a *containerNetworkAdapter) GetContainerNetworkDomainHosts(ctx context.Con
 	hosts := make(map[string]string)
 	for _, pod := range dpeer.Spec.Pods {
 		hosts[fmt.Sprintf("%s.%s", pod.Name, common.DomainSuffix)] = pod.IP
+		for _, alias := range pod.Aliases {
+			hosts[fmt.Sprintf("%s.%s", alias, common.DomainSuffix)] = pod.IP
+		}
 	}
 	return hosts, nil
 }

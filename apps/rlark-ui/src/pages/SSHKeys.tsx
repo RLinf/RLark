@@ -135,12 +135,12 @@ export function SSHKeysPage({
     }
   };
 
-  const handleDelete = async (user: string, index: number) => {
+  const handleDelete = async (user: string, index: string | number) => {
     if (
       !confirm(
         zh
-          ? `确认删除 ${user} 的第 ${index + 1} 个公钥？`
-          : `Delete key ${index + 1} for ${user}?`,
+          ? `确认删除 ${user} 的公钥 ${typeof index === "number" ? index + 1 : index}？`
+          : `Delete key ${typeof index === "number" ? index + 1 : index} for ${user}?`,
       )
     )
       return;
@@ -488,7 +488,7 @@ export function SSHKeysPage({
             </thead>
             <tbody>
               {sortedKeys.map((k) => {
-                const keyId = `${k.user}-${k.index}`;
+                const keyId = k.id ?? `${k.user}-${k.index}`;
                 const isCopied = copiedKey === keyId;
                 return (
                   <tr key={keyId}>
@@ -558,7 +558,7 @@ export function SSHKeysPage({
                           className="icon-button danger"
                           title={zh ? "删除" : "Delete"}
                           aria-label={zh ? "删除" : "Delete"}
-                          onClick={() => handleDelete(k.user, k.index)}
+                          onClick={() => handleDelete(k.user, k.id ?? k.index)}
                         >
                           <Trash2 size={15} />
                         </button>

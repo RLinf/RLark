@@ -1,0 +1,38 @@
+# Helm values: copy, replace every password and endpoint, and chmod 600.
+# External PostgreSQL must be provisioned with independent owner/runtime grants.
+db:
+  host: pg-managed.example.com
+  port: 5432
+  database: rlark_core
+  user: rlark_core
+  password: REPLACE_CORE_RUNTIME_PASSWORD
+  sslMode: require
+gatewayDB:
+  host: pg-managed.example.com
+  port: 5432
+  database: rlark_gateway
+  user: rlark_gateway
+  password: REPLACE_GATEWAY_RUNTIME_PASSWORD
+  sslMode: require
+dbMigration:
+  host: pg-managed.example.com
+  port: 5432
+  database: rlark_core
+  user: rlark_core_migration
+  password: REPLACE_CORE_MIGRATION_PASSWORD
+  sslMode: require
+gatewayDBMigration:
+  host: pg-managed.example.com
+  port: 5432
+  database: rlark_gateway
+  user: rlark_gateway_migration
+  password: REPLACE_GATEWAY_MIGRATION_PASSWORD
+  sslMode: require
+postgresql:
+  enabled: false
+# Use matching builds implementing automatic startup database initialization.
+images:
+  gateway: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controllerManager: ghcr.io/rlinf/rlark:v0.1.1
+  server: ghcr.io/rlinf/rlark:v0.1.1
+  ui: ghcr.io/rlinf/rlark-ui:v0.1.1

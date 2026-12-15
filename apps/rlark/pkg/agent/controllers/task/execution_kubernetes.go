@@ -20,12 +20,12 @@ import (
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes/supervision"
 	raykubernetes "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/binding"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination/coordinator"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/environment"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/binding"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination/coordinator"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/environment"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
@@ -45,18 +45,18 @@ type workloadImplementationRegistry interface {
 // KubernetesExecutionConfig freezes the trusted images and lowering options
 // used by one Kubernetes Task assembly. It is not Task-supplied configuration.
 type KubernetesExecutionConfig struct {
-	Image                     string
-	TensorBoardImage          string
+	Image            string
+	TensorBoardImage string
+	// RestartableInitContainers is a resolved capability, not a user wish. Agent
+	// assembly resolves it from the configured sidecar containers mode and the
+	// local API Server version before building the coordinator.
 	RestartableInitContainers bool
 }
 
 // KubernetesExecutionConfigFromEnvironment interprets the existing environment
 // settings once at the Agent startup boundary, preserving their defaults.
 func KubernetesExecutionConfigFromEnvironment(image string) KubernetesExecutionConfig {
-	return KubernetesExecutionConfig{
-		Image: image, TensorBoardImage: configuredTensorBoardImage(),
-		RestartableInitContainers: os.Getenv("KUBERNETES_SUPPORT_SIDECAR_FEATURE") != "false",
-	}
+	return KubernetesExecutionConfig{Image: image, TensorBoardImage: configuredTensorBoardImage()}
 }
 
 func newKubernetesExecutionCoordinator(ctx context.Context, kubeClient client.Client, config KubernetesExecutionConfig) (*coordinator.Coordinator, error) {
@@ -148,7 +148,12 @@ func NewKubernetesHost(controller *Controller, execution *coordinator.Coordinato
 		Executor:        host.CoordinatorExecutor{Coordinator: execution, Selector: selector},
 		Implementations: implementations,
 		Lifecycle:       kubernetesLifecycle{controller: controller},
-		AfterExecution:  controller.recordVerifiedExecution,
+		// Full reconciliation must report the observed Workload state itself.
+		// Targeted fast observation is an optimization, not the only status
+		// source, so a Task observed as Running during a full reconcile is
+		// reported without waiting for a later Runtime root event.
+		StatusFromReconcile: kubernetesWorkloadStatusIntent,
+		AfterExecution:      controller.recordVerifiedExecution,
 		Admit: func(ctx context.Context, input host.LifecycleInput) error {
 			return execution.AdmitTask(ctx, input.Snapshot)
 		},

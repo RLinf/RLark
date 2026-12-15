@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        module: [api, apps/rlark, apps/embodied-runtime]
+        module: [api, apps/rlark, apps/rlark-gateway, apps/rlarkadm, apps/embodied-runtime]
     steps:
       - name: Checkout code
         uses: actions/checkout@v5

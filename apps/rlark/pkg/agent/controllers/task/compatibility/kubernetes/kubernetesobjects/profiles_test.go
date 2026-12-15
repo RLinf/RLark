@@ -3,7 +3,7 @@ package kubernetesobjects
 import (
 	"testing"
 
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 func TestServiceProjectionEqualIgnoresAPIServerMaterializedFields(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,6 +21,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const (
+	// ProviderInventoryStoreCM and ProviderDistribution are the distribution
+	// package's contribution to the Provider label closed set declared in
+	// controller/base.go. Duplicated here to avoid a forward import —
+	// ensure the values stay in sync by eye.
+	ProviderDistribution     = "distribution"
+	ProviderInventoryStoreCM = "inventory_store_configmap"
+	OpReconcileDist          = "reconcile"
+	OpInventoryLoad          = "inventory_load"
+	OpInventorySave          = "inventory_save"
+)
+
 type Engine struct {
 	DeclarationClient client.Client
 	TargetClient      dynamic.Interface
@@ -29,6 +42,14 @@ type Engine struct {
 	Policy            Policy
 	Mode              Mode
 	MaxTargets        int
+
+	// Metrics is optional; when set, every Reconcile call records a
+	// provider_call_total / provider_call_duration observation under the
+	// "distribution" provider. Leaving it nil keeps the existing behaviour;
+	// tests and one-off tooling should leave it unset.
+	Metrics interface {
+		ObserveProviderCall(provider, operation, result, reason string, elapsed time.Duration)
+	}
 }
 
 type desiredObject struct {
@@ -38,7 +59,19 @@ type desiredObject struct {
 	config  Config
 }
 
-func (e *Engine) Reconcile(ctx context.Context, declaration *corev1.Secret) (Result, error) {
+func (e *Engine) Reconcile(ctx context.Context, declaration *corev1.Secret) (_ Result, retErr error) {
+	start := time.Now()
+	defer func() {
+		if e.Metrics == nil {
+			return
+		}
+		elapsed := time.Since(start)
+		if retErr != nil {
+			e.Metrics.ObserveProviderCall(ProviderDistribution, OpReconcileDist, "error", "store_error", elapsed)
+			return
+		}
+		e.Metrics.ObserveProviderCall(ProviderDistribution, OpReconcileDist, "success", "success", elapsed)
+	}()
 	if declaration.Type != e.Mode.SecretType {
 		return Result{}, nil
 	}

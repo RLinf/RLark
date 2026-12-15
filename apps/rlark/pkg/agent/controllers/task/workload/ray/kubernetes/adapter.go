@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,12 +24,13 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
 	kubernetesssh "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/environment/kubernetes/ssh"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
-	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/process"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/workload"
+	"github.com/rlinf/rlark/apps/rlark/pkg/common"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
+	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/execution/process"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/workload"
 )
 
 // NamespaceResolver maps a management Task identity to local Kubernetes placement.
@@ -75,6 +77,7 @@ func (a *Adapter) Info(context.Context) (workload.TypeInfo, error) {
 			Roots: []workload.ObservationRoot{
 				{Group: appsv1.SchemeGroupVersion.Group, Version: appsv1.SchemeGroupVersion.Version, Kind: CarrierDeployment, CarrierType: taskapi.CarrierTypeKubernetesDeployment, InstanceProfile: kubernetesruntime.ObservationReplicaSetControllerV1},
 				{Group: appsv1.SchemeGroupVersion.Group, Version: appsv1.SchemeGroupVersion.Version, Kind: CarrierStatefulSet, CarrierType: taskapi.CarrierTypeKubernetesStatefulSet, InstanceProfile: kubernetesruntime.ObservationDirectControllerV1},
+				{Group: batchv1.SchemeGroupVersion.Group, Version: batchv1.SchemeGroupVersion.Version, Kind: CarrierBatchJob, CarrierType: taskapi.CarrierTypeKubernetesBatchJob, InstanceProfile: kubernetesruntime.ObservationDirectControllerV1},
 			},
 		}},
 	}, nil
@@ -103,10 +106,20 @@ func (a *Adapter) Inventory(_ context.Context, request workload.InventoryRequest
 	if err != nil {
 		return workload.Inventory{}, err
 	}
-	primaryKind := agentruntime.ObjectKind{
-		Group:   appsv1.GroupName,
-		Version: appsv1.SchemeGroupVersion.Version,
-		Kind:    string(kind),
+	var primaryKind agentruntime.ObjectKind
+	switch kind {
+	case CarrierBatchJob:
+		primaryKind = agentruntime.ObjectKind{
+			Group:   batchv1.GroupName,
+			Version: batchv1.SchemeGroupVersion.Version,
+			Kind:    string(kind),
+		}
+	default:
+		primaryKind = agentruntime.ObjectKind{
+			Group:   appsv1.GroupName,
+			Version: appsv1.SchemeGroupVersion.Version,
+			Kind:    string(kind),
+		}
 	}
 	return workload.Inventory{Candidates: []agentruntime.ObjectCandidate{
 		// Inventory is declared in create order. Identity cleanup reverses exact
@@ -188,8 +201,15 @@ func (a *Adapter) Compile(_ context.Context, request workload.CompileRequest) (e
 	if err != nil {
 		return executionplan.Plan{}, err
 	}
-	if err := applyRayEnvironment(&spec.Template.Spec, ray, domain); err != nil {
+	if err := applyRayEnvironment(&spec.Template.Spec, ray, domain, kind); err != nil {
 		return executionplan.Plan{}, err
+	}
+	// BatchJob Head: add aliases annotation for cross-cluster domain resolution
+	if kind == CarrierBatchJob && ray.Role == taskapi.RayRoleHead && domain != "" {
+		if spec.Template.Annotations == nil {
+			spec.Template.Annotations = map[string]string{}
+		}
+		spec.Template.Annotations[rlarkv1alpha1.PodAliasesAnnotation] = request.Task.Identity.Logical.Name + "-0"
 	}
 	objects := make([]agentruntime.DesiredObject, 0)
 	dependencies := make([]string, 0)
@@ -216,6 +236,22 @@ func (a *Adapter) Compile(_ context.Context, request workload.CompileRequest) (e
 		primary = BuildDeployment(task, namespace, spec, replicas)
 	case CarrierStatefulSet:
 		primary = BuildStatefulSet(task, namespace, spec, replicas)
+	case CarrierBatchJob:
+		params, err := decodeBatchJobParams(spec.Carrier.Parameters.Raw)
+		if err != nil {
+			return executionplan.Plan{}, err
+		}
+		if params.TTLSecondsAfterFinished != nil && *params.TTLSecondsAfterFinished < 0 {
+			return executionplan.Plan{}, fault.New(fault.InvalidArgument, "BatchJob ttlSecondsAfterFinished must be non-negative")
+		}
+		primary = BuildBatchJob(task, namespace, spec, params)
+		job := primary.(*batchv1.Job)
+		if *job.Spec.Completions > 0 && (*job.Spec.CompletionMode != batchv1.IndexedCompletion || *job.Spec.Parallelism < *job.Spec.Completions) {
+			return executionplan.Plan{}, fault.New(fault.InvalidArgument, "Ray BatchJob requires Indexed completion and parallelism >= completions")
+		}
+		if ray.Role == taskapi.RayRoleHead && *job.Spec.Completions != 1 {
+			return executionplan.Plan{}, fault.New(fault.InvalidArgument, "Ray BatchJob requires exactly one Head instance")
+		}
 	default:
 		return executionplan.Plan{}, fault.New(fault.InvalidArgument, "unsupported builtin Kubernetes carrier kind")
 	}
@@ -226,6 +262,10 @@ func (a *Adapter) Compile(_ context.Context, request workload.CompileRequest) (e
 	main.Ownership = incarnationOwnership(request.Task.Identity)
 	main.ReconcileProfile = kubernetesobjects.WorkloadReconcileProfile
 	main.DependsOn = dependencies
+	// BatchJob 的 spec.template 不可变，template 变更需要删除重建
+	if kind == CarrierBatchJob {
+		main.UpdateMode = agentruntime.UpdateDeleteAndCreate
+	}
 	objects = append(objects, main)
 	// 5. Declare the only PodTemplate location that trusted Environment handlers
 	// may mutate. Cross-domain networking applies to the complete workload Pod.
@@ -302,7 +342,7 @@ func networkDomain(requirements executionplan.Requirements) (string, error) {
 	return domain, nil
 }
 
-func applyRayEnvironment(spec *corev1.PodSpec, ray taskapi.RayExecutionParametersV1, domain string) error {
+func applyRayEnvironment(spec *corev1.PodSpec, ray taskapi.RayExecutionParametersV1, domain string, kind string) error {
 	main := -1
 	mainCount := 0
 	for i := range spec.Containers {
@@ -315,7 +355,12 @@ func applyRayEnvironment(spec *corev1.PodSpec, ray taskapi.RayExecutionParameter
 		return fault.New(fault.InvalidArgument, fmt.Sprintf("Ray workload requires exactly one main container, got %d", mainCount))
 	}
 
+	runtimeMode := common.RuntimeModePersistent
+	if kind == CarrierBatchJob {
+		runtimeMode = common.RuntimeModeEphemeral
+	}
 	desired := map[string]corev1.EnvVar{
+		"RLARK_RUNTIME_MODE":    {Name: "RLARK_RUNTIME_MODE", Value: runtimeMode},
 		"RLARK_RAY_PORT":        {Name: "RLARK_RAY_PORT", Value: "6379"},
 		"RLARK_NODE_RANK_START": {Name: "RLARK_NODE_RANK_START", Value: strconv.Itoa(int(ray.NodeRankStart))},
 		"POD_NAME":              {Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
@@ -348,7 +393,7 @@ func applyRayEnvironment(spec *corev1.PodSpec, ray taskapi.RayExecutionParameter
 			delete(desired, container.Env[i].Name)
 		}
 	}
-	for _, name := range []string{"RLARK_RAY_PORT", "RLARK_HEAD_ADDRESS", "RLARK_TOTAL_NODES", "RLARK_NODE_RANK_START", "RLARK_NODE_IP", "RLARK_DOMAIN", "POD_NAME", "RLARK_PREPARE_SCRIPT", "RLARK_RUN_SCRIPT"} {
+	for _, name := range []string{"RLARK_RUNTIME_MODE", "RLARK_RAY_PORT", "RLARK_HEAD_ADDRESS", "RLARK_TOTAL_NODES", "RLARK_NODE_RANK_START", "RLARK_NODE_IP", "RLARK_DOMAIN", "POD_NAME", "RLARK_PREPARE_SCRIPT", "RLARK_RUN_SCRIPT"} {
 		if value, found := desired[name]; found {
 			container.Env = append(container.Env, value)
 		}
@@ -408,7 +453,11 @@ func decodeConfiguration(request workload.CompileRequest) (*rlarkv1alpha1.Task, 
 		Kind:     taskapi.WorkloadTypeRay,
 		Version:  taskapi.WorkloadVersionRayV1,
 		Template: request.Task.Configuration.Template.DeepCopy(),
-		Carrier:  rlarkv1alpha1.TaskWorkloadCarrier{Type: request.Task.Configuration.Carrier.Type, Version: request.Task.Configuration.Carrier.Version},
+		Carrier: rlarkv1alpha1.TaskWorkloadCarrier{
+			Type:       request.Task.Configuration.Carrier.Type,
+			Version:    request.Task.Configuration.Carrier.Version,
+			Parameters: apiextensionsv1.JSON{Raw: append([]byte(nil), request.Task.Configuration.Carrier.Parameters...)},
+		},
 	}
 	task.Spec.Workload = *spec.DeepCopy()
 	return task, &spec, ray, nil
@@ -423,6 +472,8 @@ func kubernetesCarrierKind(carrier coordination.VersionedConfiguration) (string,
 		return CarrierDeployment, nil
 	case taskapi.CarrierTypeKubernetesStatefulSet:
 		return CarrierStatefulSet, nil
+	case taskapi.CarrierTypeKubernetesBatchJob:
+		return CarrierBatchJob, nil
 	default:
 		return "", fault.New(fault.InvalidArgument, "unsupported Kubernetes carrier type")
 	}
@@ -441,9 +492,20 @@ func decodeKubernetesCarrier(carrier coordination.VersionedConfiguration) (strin
 			return "", nil, fault.Wrap(fault.InvalidArgument, "decode replicated Kubernetes carrier parameters", err)
 		}
 		return kind, decoded.Replicas, nil
+	case CarrierBatchJob:
+		return kind, nil, nil
 	default:
 		return "", nil, fault.New(fault.InvalidArgument, "unsupported Kubernetes carrier type")
 	}
+}
+
+func decodeBatchJobParams(raw json.RawMessage) (taskapi.KubernetesBatchJobCarrierParametersV1, error) {
+	params := apiextensionsv1.JSON{Raw: append([]byte(nil), raw...)}
+	decoded, err := taskapi.DecodeParametersStrict[taskapi.KubernetesBatchJobCarrierParametersV1](params)
+	if err != nil {
+		return taskapi.KubernetesBatchJobCarrierParametersV1{}, fault.Wrap(fault.InvalidArgument, "decode batch job carrier parameters", err)
+	}
+	return decoded, nil
 }
 
 func desiredObject(logicalName, role string, object runtime.Object, task agentruntime.TaskIdentity, scope agentruntime.IdentityScope, lifecycle agentruntime.ResourceLifecycle) (agentruntime.DesiredObject, error) {
@@ -479,6 +541,8 @@ func gvkFor(object runtime.Object) schema.GroupVersionKind {
 		return appsv1.SchemeGroupVersion.WithKind("Deployment")
 	case *appsv1.StatefulSet:
 		return appsv1.SchemeGroupVersion.WithKind("StatefulSet")
+	case *batchv1.Job:
+		return batchv1.SchemeGroupVersion.WithKind("Job")
 	case *corev1.ConfigMap:
 		return corev1.SchemeGroupVersion.WithKind("ConfigMap")
 	case *corev1.Service:
@@ -532,17 +596,33 @@ func ObserveObject(kind string, object agentruntime.Object, instances agentrunti
 			return "", "", err
 		}
 		phase, message = StatefulSetStatusPhase(&manifest)
+	case CarrierBatchJob:
+		var manifest batchv1.Job
+		if err := json.Unmarshal(object.Manifest.Object, &manifest); err != nil {
+			return "", "", err
+		}
+		phase, message = JobStatusPhase(&manifest)
 	default:
 		return "", "", fmt.Errorf("unsupported workload kind %q", kind)
 	}
+	// Only native Job terminal conditions may produce a result protected after TTL cleanup.
+	if kind == CarrierBatchJob && (phase == rlarkv1alpha1.TaskPhaseSucceeded || phase == rlarkv1alpha1.TaskPhaseFailed) {
+		return phase, message, nil
+	}
 	if failure, found := InstanceFailureMessage(instances); found && phase != rlarkv1alpha1.TaskPhaseSucceeded {
-		return rlarkv1alpha1.TaskPhaseFailed, failure, nil
+		if kind != CarrierBatchJob {
+			phase = rlarkv1alpha1.TaskPhaseFailed
+		}
+		return phase, failure, nil
 	}
 	// A rejected or quota-blocked Pod template produces no instance at all, so
 	// the workload root's own failure is the only evidence available.
 	if phase == rlarkv1alpha1.TaskPhasePending {
 		if failure, found := ObjectFailureMessage(object.Conditions); found {
-			return rlarkv1alpha1.TaskPhaseFailed, failure, nil
+			if kind != CarrierBatchJob {
+				phase = rlarkv1alpha1.TaskPhaseFailed
+			}
+			return phase, failure, nil
 		}
 	}
 	return phase, message, nil

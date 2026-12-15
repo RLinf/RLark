@@ -70,6 +70,14 @@ export function hasNodeCategory(node: CRDNode, category: NodeCategory) {
 // category labels only group Workers, and the Kubernetes role does not gate
 // visibility.
 export function isBusinessWorkerNode(node: CRDNode): boolean {
+  // This only controls presentation; Gateway enforces authorized Cluster scope.
+  // Non-Kubernetes registration must not forge Kubernetes membership labels.
+  if (
+    (node.spec?.runtime?.type === "Docker" ||
+      node.spec?.runtime?.type === "Raw") &&
+    node.spec?.identity?.id
+  )
+    return true;
   const labels = getNodeAllLabels(node);
   return labels[NODE_ENABLED_LABEL] === "true";
 }

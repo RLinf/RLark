@@ -35,12 +35,12 @@ func CopyStream(dst, src io.ReadWriteCloser) error {
 func halfCloseStream(dst, src io.ReadWriteCloser, direction string, logger *logr.Logger) {
 	if cr, ok := src.(interface{ CloseRead() error }); ok {
 		if err := cr.CloseRead(); err != nil && logger != nil {
-			logger.V(1).Info("[PIPE] close read", "dir", direction, "err", err)
+			logger.V(1).Info("[PIPE] close read", "dir", direction, "error", err)
 		}
 	}
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 		if err := cw.CloseWrite(); err != nil && logger != nil {
-			logger.V(1).Info("[PIPE] close write", "dir", direction, "err", err)
+			logger.V(1).Info("[PIPE] close write", "dir", direction, "error", err)
 		}
 	}
 }
@@ -48,7 +48,7 @@ func halfCloseStream(dst, src io.ReadWriteCloser, direction string, logger *logr
 func setStreamDrainDeadline(dst io.ReadWriteCloser, direction string, logger *logr.Logger) {
 	if srd, ok := dst.(interface{ SetReadDeadline(time.Time) error }); ok {
 		if err := srd.SetReadDeadline(time.Now().Add(StreamDrainTimeout)); err != nil && logger != nil {
-			logger.V(1).Info("[PIPE] set the other side read deadline", "dir", direction, "err", err)
+			logger.V(1).Info("[PIPE] set the other side read deadline", "dir", direction, "error", err)
 		}
 	} else if logger != nil {
 		logger.V(1).Info("[PIPE] stream does not support read deadlines; drain relies on half-close and peer completion", "dir", direction)
@@ -77,7 +77,7 @@ func RelayStreams(stream1, stream2 io.ReadWriteCloser, names ...string) {
 func relayStream(dst, src io.ReadWriteCloser, direction string, wg *sync.WaitGroup, logger *logr.Logger) {
 	defer wg.Done()
 	if err := CopyStream(dst, src); err != nil && logger != nil {
-		logger.V(1).Info("[PIPE] stream copy error", "dir", direction, "err", err)
+		logger.V(1).Info("[PIPE] stream copy error", "dir", direction, "error", err)
 	}
 	halfCloseStream(dst, src, direction, logger)
 	setStreamDrainDeadline(dst, direction, logger)

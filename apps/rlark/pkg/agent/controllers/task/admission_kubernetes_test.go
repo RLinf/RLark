@@ -13,7 +13,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
 )
 
 func TestKubernetesAdmissionPrecedesLifecycleAndRuntimeWrites(t *testing.T) {

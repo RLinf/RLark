@@ -18,7 +18,6 @@ const copyEntrySources = Object.fromEntries(
       "pages/Jobs.tsx",
       "pages/SSHKeys.tsx",
       "pages/SystemConfig.tsx",
-      "pages/Workflows.tsx",
       "admin/CreateCluster.tsx",
     ].map(async (relative) => [
       relative,
@@ -189,7 +188,7 @@ test("所有复制入口都改用 copyText 且不再直接调用 navigator.clipb
 });
 
 test("复制成功态只在 copyText 返回 true 时置位", () => {
-  // Api / SystemConfig / Clusters / CreateCluster / Workflows / Jobs 都必须先
+  // Api / SystemConfig / Clusters / CreateCluster / Jobs 都必须先
   // 判定复制结果，避免在回退也失败时仍显示"已复制"。
   assert.match(copyEntrySources["pages/Api.tsx"], /if \(!ok\) return;/);
   assert.match(
@@ -214,11 +213,4 @@ test("复制成功态只在 copyText 返回 true 时置位", () => {
     copyEntrySources["pages/Jobs.tsx"],
     /if \(!\(await copyText\(lines\.join\("\\n"\)\)\)\) return;/,
   );
-});
-
-test("工作流 YAML 复制补齐了成功反馈", () => {
-  const source = copyEntrySources["pages/Workflows.tsx"];
-  assert.match(source, /if \(!\(await copyText\(yaml\)\)\) return;/);
-  assert.match(source, /setYamlCopied\(true\);/);
-  assert.match(source, /yamlCopied \? \(zh \? "已复制" : "Copied"\) : c\.api\.copy/);
 });

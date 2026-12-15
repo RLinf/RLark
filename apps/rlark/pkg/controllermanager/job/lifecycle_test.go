@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	corev1 "k8s.io/api/core/v1"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -125,6 +127,7 @@ func schedulableNode(name, namespace string, labels map[string]string) *rlarkv1a
 
 func schedulableNodeStatus() rlarkv1alpha1.NodeStatus {
 	return rlarkv1alpha1.NodeStatus{
+		KubernetesNodeUID: "native-uid",
 		Conditions: []metav1.Condition{
 			{Type: rlarkv1alpha1.ConditionTypeAgentConnected, Status: metav1.ConditionTrue},
 			{Type: rlarkv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue},
@@ -143,6 +146,7 @@ func reconcilerWithDefaultPlacement(t *testing.T, task *rlarkv1alpha1.Task) (*Re
 	t.Helper()
 	scheme := jobTestScheme(t)
 	node := schedulableNode("node", "default", nil)
+	node.Status.CapabilitySnapshot = rlarkv1alpha1.NodeCapabilitySnapshot{}
 	cluster := &rlarkv1alpha1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
 		Spec:       rlarkv1alpha1.ClusterSpec{AgentNamespace: "default"},
@@ -169,6 +173,7 @@ func rayTaskTemplate(t *testing.T, name string, head bool, replicas *int32, run 
 	return rlarkv1alpha1.JobTaskTemplate{Name: name, Head: head, TaskSpec: rlarkv1alpha1.TaskSpec{
 		Runtime: rlarkv1alpha1.TaskRuntimeSpec{Kind: rlarkv1alpha1.RuntimeKind(rlarkv1alpha1.AgentTypeKubernetes)},
 		Workload: rlarkv1alpha1.TaskWorkloadSpec{
+			Template:   &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test"}}}},
 			Kind:       taskapi.WorkloadTypeRay,
 			Version:    taskapi.WorkloadVersionRayV1,
 			Parameters: apiextensionsv1.JSON{Raw: parameters},
@@ -385,8 +390,14 @@ func TestAdoptedOwnerReferenceOnlyTaskBackfillsJobLabel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if task.Labels[jobLabel] != job.Name {
+	if task.Labels[jobLabel] != utils.ParentLabelValue(job.Name) {
 		t.Fatalf("adopted Task did not get the Job label backfilled: %#v", task.Labels)
+	}
+	if task.Labels[jobUIDLabel] != string(job.UID) {
+		t.Fatalf("adopted Task did not get the Job UID label backfilled: %#v", task.Labels)
+	}
+	if got := utils.ParentName(task, rlarkv1alpha1.GroupVersion.String(), "Job", jobLabel); got != job.Name {
+		t.Fatalf("utils.ParentName() = %q, want the Job name %q", got, job.Name)
 	}
 
 	// The backfill is what keeps the adopted Task discoverable through the
@@ -806,6 +817,7 @@ func TestResolveTaskNamespaceRejectsIneligibleClusters(t *testing.T) {
 		{name: "cordoned", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{Cordoned: true}}},
 		{name: "draining", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{Draining: true}}},
 		{name: "delisted", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{Delisted: true}}},
+		{name: "node-only-online-is-not-execution-ready", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{ManagementMode: rlarkv1alpha1.ClusterManagementModeNodeOnly}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			template := placementRayTaskTemplate(t, "worker", rlarkv1alpha1.TaskPlacementSpec{NodeSelector: map[string]string{"zone": "new"}})
@@ -1074,12 +1086,23 @@ func TestDispatchResolvesNamespaceBeforeMutating(t *testing.T) {
 	cluster := &rlarkv1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}, Spec: rlarkv1alpha1.ClusterSpec{AgentNamespace: "workers"}, Status: rlarkv1alpha1.ClusterStatus{Phase: rlarkv1alpha1.ClusterOnline}}
 	scheme := jobTestScheme(t)
 	baseClient := jobTestClientBuilder(scheme).WithObjects(task, node, cluster).Build()
-	c := &failSecondNodeListClient{Client: baseClient}
-	r := &Reconciler{Client: c, Scheme: scheme}
-	if _, err := r.dispatchTasks(context.Background(), job, logr.Discard()); err != nil {
+	var before rlarkv1alpha1.Task
+	if err := baseClient.Get(context.Background(), client.ObjectKeyFromObject(task), &before); err != nil {
 		t.Fatal(err)
 	}
-	if c.lists != 1 {
-		t.Fatalf("Node lists = %d, want 1", c.lists)
+	c := &failSecondNodeListClient{Client: baseClient}
+	r := &Reconciler{Client: c, Scheme: scheme}
+	if _, err := r.dispatchTasks(context.Background(), job, logr.Discard()); err == nil {
+		t.Fatal("expected candidate recheck failure")
+	}
+	var unchanged rlarkv1alpha1.Task
+	if err := baseClient.Get(context.Background(), client.ObjectKeyFromObject(task), &unchanged); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(unchanged.Spec, before.Spec) {
+		t.Fatal("failed candidate recheck mutated Task")
+	}
+	if c.lists != 2 {
+		t.Fatalf("Node lists = %d, want initial resolution and candidate recheck", c.lists)
 	}
 }

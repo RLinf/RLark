@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { logger } from "../logger";
 
 type ImageUsage = {
   image: string;
@@ -71,12 +72,14 @@ import {
   clusters,
   type Job,
   type JobType,
+  type PlacementMode,
 } from "../data";
 import type { Copy } from "../i18n";
 import type { RoleResource } from "../types";
 import type { JobTag } from "../data";
 import {
   ROLE_TEMPLATES,
+  applyDefaultClusters,
   automaticNetworkDomain,
   clusterNodeNamespaces,
   generateJobCRD,
@@ -86,8 +89,10 @@ import {
   isValidJobDisplayName,
   isValidRoleName,
   JOB_DISPLAY_NAME_MAX_LENGTH,
+  matchNodeSelector,
   ROLE_NAME_MAX_LENGTH,
   parseNodeSelectorStr,
+  recoverSourceClusters,
   schedulableNodeNamespaces,
   selectorToStr,
 } from "../utils/job";
@@ -112,6 +117,36 @@ import {
   type SSHUserKey,
 } from "../utils/sshKeys";
 
+// 一个集群选择值可能是 id、name 或 Agent 命名空间，三者都指向同一个集群。
+function clusterMatchesValue(cluster: Cluster, value: string): boolean {
+  return (
+    cluster.id === value ||
+    cluster.name === value ||
+    cluster.agentNamespace === value
+  );
+}
+
+// 新建任务的角色使用默认集群，需要跟随集群列表归一；复制/编辑任务的集群是
+// 用户此前的显式选择，只能在确认失效时原样保留并提示，否则界面看起来像数据
+// 被静默改写。返回 null 表示无需改动。
+function resolveRoleCluster(
+  roleKey: string,
+  resource: RoleResource,
+  clusters: Cluster[],
+  sourceRoleIds: Set<string>,
+): RoleResource | null {
+  const match = clusters.find((cluster) =>
+    clusterMatchesValue(cluster, resource.cluster),
+  );
+  if (match) {
+    return match.id === resource.cluster
+      ? null
+      : { ...resource, cluster: match.id };
+  }
+  if (sourceRoleIds.has(roleKey)) return null;
+  return { ...resource, cluster: clusters[0].id };
+}
+
 function ClusterSelect({
   clusters,
   value,
@@ -125,8 +160,8 @@ function ClusterSelect({
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
-  const selected = clusters.find(
-    (cluster) => cluster.id === value || cluster.name === value,
+  const selected = clusters.find((cluster) =>
+    clusterMatchesValue(cluster, value),
   );
 
   useEffect(() => {
@@ -202,7 +237,7 @@ function ClusterSelect({
       {open && (
         <div className="worker-cluster-options" role="listbox">
           {clusters.map((cluster) => {
-            const active = cluster.id === value || cluster.name === value;
+            const active = clusterMatchesValue(cluster, value);
             return (
               <button
                 type="button"
@@ -298,6 +333,9 @@ export function CreateJobModal({
   const jobNameInvalid =
     jobName.trim().length > 0 && !isValidJobDisplayName(jobName.trim());
 
+  const [runtimeMode, setRuntimeMode] = useState<"persistent" | "ephemeral">(
+    sourceJob?.runtimeMode === "ephemeral" ? "ephemeral" : "persistent",
+  );
   const [runScript, setRunScript] = useState(
     sourceJob?.command ??
       "python train.py --config /mnt/config/train.yaml --dataset /mnt/dataset --output /mnt/checkpoints",
@@ -346,8 +384,15 @@ export function CreateJobModal({
   const [recentImages, setRecentImages] = useState<ImageUsage[]>([]);
   const [imagePickerRole, setImagePickerRole] = useState<string | null>(null);
   const lastFetchedStorageClusterRef = useRef<string>("");
-  const inferenceDoneRef = useRef(false);
-
+  // 复制/编辑任务时，角色上记录的集群是用户此前的显式选择。它可能已停止调度，
+  // 但只有在确认失效后才允许提示重新选择，不能静默换成列表首项。
+  const sourceRoleIdsRef = useRef(
+    new Set((sourceJob?.resources ?? []).map((res) => res.role)),
+  );
+  // 新任务不需要从源任务恢复集群，直接进入可补默认值的状态。
+  const [recoveryDone, setRecoveryDone] = useState(
+    () => sourceRoleIdsRef.current.size === 0,
+  );
   const fetchRecentImages = () => {
     imagesApi
       .list<ImageUsage>()
@@ -379,7 +424,9 @@ export function CreateJobModal({
   useEffect(() => {
     if (!editJob || !restartAfterSave) return;
     tasksApi
-      .list({ labelSelector: `rlinf.io/job=${editJob.name}` })
+      // Tasks carry their Job name only as a digest label, so select by the
+      // Job UID label.
+      .list({ labelSelector: `rlinf.io/job-uid=${editJob.uid}` })
       .then((items) =>
         setReclaimableResources(reclaimableResourcesForTasks(items)),
       )
@@ -448,20 +495,25 @@ export function CreateJobModal({
         // 而不是沿用复制/编辑任务中已经失效的集群。
         setClustersLoaded(true);
         if (schedulable.length > 0) {
-          setRoleResources((prev) =>
-            Object.fromEntries(
-              Object.entries(prev).map(([role, rr]) => {
-                const current = rr.cluster;
-                const match = schedulable.find(
-                  (c) => c.id === current || c.name === current,
-                );
-                return [
-                  role,
-                  { ...rr, cluster: match ? match.id : schedulable[0].id },
-                ];
-              }),
-            ),
-          );
+          setRoleResources((prev) => {
+            let changed = false;
+            const next: Record<string, RoleResource> = {};
+            for (const [role, resource] of Object.entries(prev)) {
+              const resolved = resolveRoleCluster(
+                role,
+                resource,
+                schedulable,
+                sourceRoleIdsRef.current,
+              );
+              if (resolved) {
+                changed = true;
+                next[role] = resolved;
+              } else {
+                next[role] = resource;
+              }
+            }
+            return changed ? next : prev;
+          });
         }
       })
       .catch(() => {});
@@ -493,7 +545,9 @@ export function CreateJobModal({
       }));
       setStorageClasses(storageClassList);
     } catch (e) {
-      console.warn("Failed to fetch storage classes:", e);
+      logger.warn("Failed to fetch storage classes", {
+        error: e instanceof Error ? e.message : String(e),
+      });
       setStorageClasses(
         mockStorageClasses.map(({ id, name, description, bucket }) => ({
           id,
@@ -560,23 +614,43 @@ export function CreateJobModal({
     Record<string, RoleResource>
   >(sourceJob ? cloneRR : defaultRoleResources);
   const [placementModes, setPlacementModes] = useState<
-    Record<string, "model" | "manual">
-  >(() =>
-    sourceJob
-      ? Object.fromEntries(
-          sourceJob.resources
-            .filter(
-              (resource) =>
-                Object.keys(parseNodeSelectorStr(resource.nodeSelector))
-                  .length === 0,
-            )
-            .map((resource) => [resource.role, "model" as const]),
-        )
-      : {},
-  );
+    Record<string, PlacementMode>
+  >(() => {
+    if (!sourceJob) return {};
+    // 调度方式以任务上持久化的记录为准。早期创建的任务没有这条记录，只能回退到
+    // 「没有 nodeSelector 就当作自动选择」这一历史推断；两种方式写出的
+    // nodeSelector 完全相同，无法从中反推出用户当初选的是哪一种。
+    const modes: Record<string, PlacementMode> = {};
+    sourceJob.resources.forEach((resource) => {
+      const persisted = sourceJob.placementModes?.[resource.role];
+      if (persisted) {
+        modes[resource.role] = persisted;
+        return;
+      }
+      if (
+        Object.keys(parseNodeSelectorStr(resource.nodeSelector)).length === 0
+      ) {
+        modes[resource.role] = "model";
+      }
+    });
+    return modes;
+  });
   const [activeRoleTab, setActiveRoleTab] = useState<string>(
     roles[0]?.id ?? "",
   );
+  // 原集群已不可调度的角色，仅用于提示，不改变其已保存的选择。只有恢复结束后
+  // 才判定：恢复前角色上的 cluster 是空的，此时既不算「显式选择」也不算失效。
+  const unavailableRoles = useMemo(() => {
+    if (!recoveryDone || !clustersLoaded) return [];
+    return Object.entries(roleResources)
+      .filter(
+        ([role, resource]) =>
+          sourceRoleIdsRef.current.has(role) &&
+          resource.cluster !== "" &&
+          !isSchedulableClusterValue(resource.cluster, availableClusters),
+      )
+      .map(([role]) => role);
+  }, [roleResources, recoveryDone, clustersLoaded, availableClusters]);
   const roleConfigTopRef = useRef<HTMLDivElement>(null);
 
   const selectRole = (role: string, scrollToTop = false) => {
@@ -608,78 +682,51 @@ export function CreateJobModal({
     ? selectedHeader
     : (roles.find((entry) => canBeHeader(entry.id))?.id ?? selectedHeader);
 
+  // 复制/编辑任务时，Job CRD 不携带集群标识，角色的 cluster 初始为空，需要先
+  // 按节点选择器恢复。恢复完成前不能补默认集群，否则默认值会被当成用户的显式
+  // 选择，反查随即失效。
   useEffect(() => {
-    if (availableClusters.length === 0) return;
-    setRoleResources((prev) => {
-      let changed = false;
-      const next = Object.fromEntries(
-        Object.entries(prev).map(([role, resource]) => {
-          const matchedCluster = availableClusters.find(
-            (cluster) =>
-              cluster.id === resource.cluster ||
-              cluster.name === resource.cluster,
-          );
-          const nextCluster = matchedCluster?.id ?? availableClusters[0].id;
-          if (nextCluster !== resource.cluster) changed = true;
-          return [role, { ...resource, cluster: nextCluster }];
-        }),
-      );
-      return changed ? next : prev;
-    });
-  }, [availableClusters]);
+    if (recoveryDone || !clustersLoaded || nodesLoading) return;
+
+    setRoleResources((prev) =>
+      recoverSourceClusters(
+        prev,
+        sourceRoleIdsRef.current,
+        placementNodes,
+        availableClusters,
+      ),
+    );
+    setRecoveryDone(true);
+  }, [
+    placementNodes,
+    availableClusters,
+    clustersLoaded,
+    nodesLoading,
+    recoveryDone,
+  ]);
 
   useEffect(() => {
-    if (
-      inferenceDoneRef.current ||
-      placementNodes.length === 0 ||
-      !clustersLoaded
-    )
-      return;
-    inferenceDoneRef.current = true;
-
-    setRoleResources((prev) => {
-      let changed = false;
-      const next = Object.fromEntries(
-        Object.entries(prev).map(([role, resource]) => {
-          const selectorMap = parseNodeSelectorStr(resource.nodeSelector);
-          if (Object.keys(selectorMap).length === 0) return [role, resource];
-
-          // 只从可调度集群的节点反查集群，避免复制/编辑的任务被残留节点
-          // 固定到已经停止调度或已删除的集群。
-          const matched = placementNodes.filter((n) => {
-            const labels = n.status?.observedNodeLabels ?? {};
-            return Object.entries(selectorMap).every(([k, v]) => {
-              const values = v.split(",");
-              return labels[k] !== undefined && values.includes(labels[k]);
-            });
-          });
-
-          const nsList = Array.from(
-            new Set(
-              matched
-                .map((n) => n.metadata.namespace)
-                .filter((v): v is string => !!v),
-            ),
-          );
-          if (nsList.length === 0) return [role, resource];
-
-          const inferred = nsList[0];
-          if (inferred !== resource.cluster) {
-            changed = true;
-            return [role, { ...resource, cluster: inferred }];
-          }
-          return [role, resource];
-        }),
-      );
-      return changed ? next : prev;
-    });
-  }, [placementNodes, clustersLoaded]);
+    if (!recoveryDone || availableClusters.length === 0) return;
+    // 只给还没选集群的角色补默认值。已选集群的角色即便当前不可调度也保持原值，
+    // 由界面提示用户重新选择，避免复制/编辑任务时静默改写用户的选择。
+    setRoleResources((prev) =>
+      applyDefaultClusters(prev, availableClusters[0].id),
+    );
+  }, [availableClusters, recoveryDone]);
 
   // 复制、编辑或编辑后重启的任务可能保留已经不可用（离线、停用调度、已下架）
   // 或不再属于所选集群的节点。这里直接从表单数据中移除这些节点，确保提交内容
   // 和 YAML 预览不会保留无法承载 Worker 的节点。
+  // 集群恢复完成前角色还没有集群，此时裁剪会把原任务在待恢复集群上的节点全部
+  // 删掉，因此必须等恢复结束。
   useEffect(() => {
-    if (!clustersLoaded || nodesLoading || allNodes.length === 0) return;
+    if (
+      !recoveryDone ||
+      !clustersLoaded ||
+      nodesLoading ||
+      allNodes.length === 0
+    )
+      return;
     setRoleResources((prev) => {
       let changed = false;
       const next: Record<string, RoleResource> = { ...prev };
@@ -734,6 +781,7 @@ export function CreateJobModal({
     nodesLoading,
     placementModes,
     placementNodes,
+    recoveryDone,
   ]);
 
   useEffect(() => {
@@ -978,11 +1026,19 @@ export function CreateJobModal({
         .filter((entry) => entry.name.trim())
         .map((entry) => [entry.name.trim(), roleResources[entry.id]]),
     ),
+    runtimeMode,
     runScript,
     domain: automaticDomain,
     tensorBoardDir,
     sshPublicKey,
     tags,
+    // placementModes 按角色条目的 id 索引，而 CR 里的角色名是用户填写的名字，
+    // 新建任务时两者并不相同，这里和 roleResources 一样改按角色名索引。
+    placementModes: Object.fromEntries(
+      roles
+        .filter((entry) => entry.name.trim() && placementModes[entry.id])
+        .map((entry) => [entry.name.trim(), placementModes[entry.id]]),
+    ),
   });
   // 新建时 Job ID 由服务端在提交时生成，前端这个占位名不会出现在最终资源里。
   // 预览里展示它会让用户按一个不存在的名字去查任务，因此直接略去。
@@ -1062,8 +1118,8 @@ export function CreateJobModal({
           resource.replicas < 1
         )
           return zh
-            ? `${role} 当前没有匹配到可用节点，请调整集群或节点选择条件。`
-            : `${role} has no matched nodes. Adjust its cluster or node selector.`;
+            ? `${role} 的副本数必须大于 0。`
+            : `The replica count of ${role} must be greater than 0.`;
         const selector = parseNodeSelectorStr(resource.nodeSelector);
         const selectedNames = (selector["kubernetes.io/hostname"] ?? "")
           .split(",")
@@ -1090,26 +1146,31 @@ export function CreateJobModal({
             ? `${role} 选择的节点已不可调度或不属于所选集群，请重新选择节点。`
             : `${role} has selected nodes that are not schedulable in the selected cluster. Select the nodes again.`;
         const selectorKeys = Object.keys(selector);
+        const selectorMatches = (node: (typeof clusterNodes)[number]) =>
+          matchNodeSelector(node, selector);
         const matchedNodes =
           selectorKeys.length > 0 && clustersLoaded && !nodesLoading
-            ? clusterNodes.filter((node) =>
-                selectorKeys.every((key) => {
-                  const values = selector[key].split(",");
-                  const labels = node.status?.observedNodeLabels ?? {};
-                  const label = labels[key];
-                  return label !== undefined && values.includes(label);
-                }),
-              )
+            ? clusterNodes.filter((node) => selectorMatches(node) === "matched")
             : [];
         if (
           selectorKeys.length > 0 &&
           clustersLoaded &&
           !nodesLoading &&
           matchedNodes.length === 0
-        )
+        ) {
+          // 「节点没上报标签」与「标签值不符」是两种完全不同的故障：前者通常
+          // 意味着 Node CRD 未升级，让用户去改节点选择只会白费力气。
+          const unreported = clusterNodes.filter(
+            (node) => selectorMatches(node) === "unreported",
+          ).length;
+          if (unreported > 0)
+            return zh
+              ? `${role} 的节点选择无法判定：当前集群有 ${unreported} 个节点未上报 status.observedNodeLabels，通常是 Node CRD 未升级或数据面 Agent 尚未上报，请先升级 CRD 后重试。`
+              : `The node selection of ${role} cannot be evaluated: ${unreported} Nodes in the selected cluster have not reported status.observedNodeLabels, which usually means the Node CRD is outdated or the Agent has not reported yet. Upgrade the CRD and retry.`;
           return zh
             ? `${role} 的节点选择条件在当前集群没有匹配到可调度节点，请重新选择集群或节点。`
             : `${role}'s node selector matches no schedulable nodes in the selected cluster. Adjust its cluster or node selector.`;
+        }
         const resourceRequest =
           resource.gpu && resource.gpu !== "0"
             ? { key: "nvidia.com/gpu", amount: Number(resource.gpu) }
@@ -1530,6 +1591,13 @@ export function CreateJobModal({
                               }
                             }}
                           />
+                          {unavailableRoles.includes(role) && (
+                            <p className="field-hint field-hint-warning">
+                              {zh
+                                ? "该角色原集群已不可调度，已保留原选择；请重新选择一个可调度的集群。"
+                                : "The original cluster of this role is no longer schedulable. Its previous selection was preserved; choose a schedulable cluster."}
+                            </p>
+                          )}
                         </div>
                         <ResourcePlacementPicker
                           zh={zh}
@@ -2177,6 +2245,49 @@ export function CreateJobModal({
                     : zh
                       ? "系统尚未配置网络域，任务不会启用跨集群网络。"
                       : "No network domain is configured. Cross-cluster networking will not be enabled."}
+                </div>
+              </div>
+              <div className="form-section">
+                <div className="form-section-head">
+                  <small>{zh ? "运行模式" : "Runtime Mode"}</small>
+                </div>
+                <div className="runtime-mode-select">
+                  <button
+                    type="button"
+                    className={`runtime-mode-option${
+                      runtimeMode === "persistent" ? " active" : ""
+                    }`}
+                    onClick={() => setRuntimeMode("persistent")}
+                  >
+                    <div className="runtime-mode-icon">∞</div>
+                    <div className="runtime-mode-content">
+                      <strong>{zh ? "常驻任务" : "Persistent Task"}</strong>
+                      <small>
+                        {zh
+                          ? "任务启动后一直运行，直到手动停止。适合 Ray cluster、参数服务器、长时间训练。"
+                          : "Task runs until manually stopped. Suitable for Ray clusters, parameter servers, long-running training."}
+                      </small>
+                    </div>
+                    <Check size={18} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`runtime-mode-option${
+                      runtimeMode === "ephemeral" ? " active" : ""
+                    }`}
+                    onClick={() => setRuntimeMode("ephemeral")}
+                  >
+                    <div className="runtime-mode-icon">⚡</div>
+                    <div className="runtime-mode-content">
+                      <strong>{zh ? "一次性任务" : "Ephemeral Task"}</strong>
+                      <small>
+                        {zh
+                          ? "任务运行完脚本后自动退出，完成后按 TTL 回收 Job 和 Pod。适合数据处理、评估脚本、批量推理。"
+                          : "Task exits after script completion; the Job and Pods are reclaimed according to TTL after completion. Suitable for data processing, evaluation scripts, batch inference."}
+                      </small>
+                    </div>
+                    <Check size={18} />
+                  </button>
                 </div>
               </div>
               <div className="form-section">

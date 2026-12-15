@@ -47,5 +47,5 @@ import runtimev1 "github.com/rlinf/rlark/sdks/execution-go/gen/runtime/v1"
 ```
 
 Application adapters translate between generated wire messages and
-`pkg/agent/execution` internal values. Internal packages must not make protobuf
+`pkg/execution` internal values. Internal packages must not make protobuf
 messages their domain model.

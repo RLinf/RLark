@@ -334,16 +334,6 @@
   border-bottom: 1px solid var(--line);
 }
 
-.dag-canvas {
-  height: 365px;
-  margin-top: 18px;
-  border: 1px solid var(--line);
-  border-radius: 20px;
-  position: relative;
-  overflow: hidden;
-  background: #fbfcff;
-}
-
 .canvas-grid {
   position: absolute;
   inset: 0;
@@ -352,7 +342,6 @@
   background-size: 20px 20px;
 }
 
-.dag-lines,
 .node-map > svg {
   position: absolute;
   inset: 0;
@@ -360,46 +349,12 @@
   height: 100%;
 }
 
-.dag-lines path,
 .node-map > svg path {
   fill: none;
   stroke: #b8c4d2;
   stroke-width: 1.8;
   stroke-dasharray: 5 4;
   vector-effect: non-scaling-stroke;
-}
-
-.dag-node {
-  position: absolute;
-  width: 184px;
-  min-height: 70px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.96);
-  border-radius: 16px;
-  padding: 12px;
-  display: flex;
-  gap: 10px;
-  box-shadow: var(--shadow-soft);
-}
-
-.dag-node small {
-  display: block;
-  color: #9ba5b3;
-  font-size: 9px;
-  letter-spacing: 0.7px;
-}
-
-.dag-node strong {
-  display: block;
-  font-size: 12px;
-  margin: 3px 0;
-}
-
-.dag-node em {
-  display: block;
-  font-style: normal;
-  color: #8792a1;
-  font-size: 10px;
 }
 
 .node-icon {
@@ -444,34 +399,6 @@
 .node-end {
   right: 5%;
   top: 42%;
-}
-
-.dag-actions {
-  position: absolute;
-  z-index: 2;
-  right: 14px;
-  top: 14px;
-  display: flex;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  overflow: hidden;
-  box-shadow: var(--shadow-soft);
-}
-
-.dag-actions button {
-  border: 0;
-  border-right: 1px solid var(--line);
-  background: #fff;
-  width: 34px;
-  height: 32px;
-  display: grid;
-  place-items: center;
-  color: #6f7a89;
-}
-
-.dag-actions button:last-child {
-  border: 0;
 }
 
 .live-chip,
@@ -1963,7 +1890,6 @@ tbody tr:hover {
 .theme-dark .detail-header h3,
 .theme-dark .detail-stats strong,
 .theme-dark .table-primary strong,
-.theme-dark .dag-node strong,
 .theme-dark .machine strong,
 .theme-dark .gpu-card strong,
 .theme-dark .api-section-heading h2,
@@ -1991,7 +1917,6 @@ tbody tr:hover {
 .theme-dark .gauge small,
 .theme-dark .gpu-card small,
 .theme-dark .machine small,
-.theme-dark .dag-node em,
 .theme-dark .modal-body label,
 .theme-dark .review-state p {
   color: #9ca8ba;
@@ -2110,9 +2035,7 @@ tbody tr:hover {
 .theme-dark .gauge,
 .theme-dark .gpu-card,
 .theme-dark .node-map,
-.theme-dark .dag-canvas,
 .theme-dark .detail-stats,
-.theme-dark .dag-node,
 .theme-dark .machine {
   background: #151d2b;
   border-color: var(--line);
@@ -2125,8 +2048,6 @@ tbody tr:hover {
 .theme-dark .segmented-control,
 .theme-dark .search-field,
 .theme-dark .view-switch,
-.theme-dark .dag-actions,
-.theme-dark .dag-actions button,
 .theme-dark .live-chip,
 .theme-dark .map-live,
 .theme-dark .modal-body input,

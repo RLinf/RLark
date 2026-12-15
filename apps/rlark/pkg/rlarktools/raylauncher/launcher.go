@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 )
 
 const (
@@ -179,7 +181,10 @@ func runHead(ctx context.Context, config Config) error {
 			return preserveExit("run script", err)
 		}
 	}
-	<-ctx.Done() // 执行完 RLARK_RUN_SCRIPT 开始阻塞，保证 pod 不退出
+	if os.Getenv("RLARK_RUNTIME_MODE") == common.RuntimeModeEphemeral {
+		return ctx.Err()
+	}
+	<-ctx.Done() // 常驻任务在运行脚本结束后继续保持运行。
 	return ctx.Err()
 }
 
@@ -200,7 +205,12 @@ func runWorker(ctx context.Context, config Config) error {
 	}
 	address := waitForHead(ctx, head, port, 120)
 	defer stopRay(config.RayBinary)
-	if err := commandRunner(ctx, config.RayBinary, "start", "--address="+address, "--temp-dir", temp, "--block"); err != nil {
+	err := commandRunner(ctx, config.RayBinary, "start", "--address="+address, "--temp-dir", temp, "--block")
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// BatchJob Workers do not determine the job result; the Head script does.
+	if err != nil && os.Getenv("RLARK_RUNTIME_MODE") != common.RuntimeModeEphemeral {
 		return preserveExit("start Ray worker", err)
 	}
 	return nil
@@ -291,6 +301,17 @@ func setNodeRank() error {
 	if err != nil && startValue != "" {
 		return fmt.Errorf("invalid RLARK_NODE_RANK_START %q: %w", startValue, err)
 	}
+
+	// BatchJob Indexed mode
+	if index := os.Getenv("JOB_COMPLETION_INDEX"); index != "" {
+		ordinal, _ := strconv.Atoi(index)
+		rank := strconv.Itoa(start + ordinal)
+		_ = os.Setenv("RLINF_NODE_RANK", rank)
+		_, _ = fmt.Fprintf(os.Stdout, "RLINF_NODE_RANK: %s\n", rank)
+		return nil
+	}
+
+	// StatefulSet: parse from POD_NAME
 	pod := os.Getenv("POD_NAME")
 	if index := strings.LastIndexByte(pod, '-'); index >= 0 {
 		ordinal, _ := strconv.Atoi(pod[index+1:])

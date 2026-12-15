@@ -51,14 +51,14 @@ Run the complete RLark smoke lifecycle:
 make test-e2e-rlark
 ```
 
-The command builds `rlarkadm` and the default RLark/UI images, creates
-an isolated Kind cluster, loads the two local scenario images, deploys RLark
+The command builds `rlarkadm` and the default core/Gateway/UI images, creates
+an isolated Kind cluster, loads the three local scenario images, deploys RLark
 with the Kubernetes management API, verifies API discovery and component
 availability, captures evidence, uninstalls RLark, and deletes the cluster.
 `RLARK_SMOKE_TIMEOUT` defaults to `20m`.
 
-The default images are `rlark-e2e/rlark:local` and
-`rlark-e2e/rlark-ui:local`. Set `RLARK_SMOKE_IMAGE` and
+The default images are `rlark-e2e/rlark:local`, `rlark-e2e/rlark-gateway:local`, and
+`rlark-e2e/rlark-ui:local`. Set `RLARK_SMOKE_IMAGE`, `RLARK_SMOKE_GATEWAY_IMAGE`, and
 `RLARK_SMOKE_UI_IMAGE` to choose other build tags. To use existing immutable
 local images without rebuilding, also set `RLARK_SMOKE_BUILD_IMAGES=false`;
 the entry point validates and loads those exact images without substitution.
@@ -82,7 +82,11 @@ verifies the node conditions the control plane derives from disk pressure
 No files are written to fill a disk. Evidence is written to
 `node-pressure.txt`. `RLARK_NODE_PRESSURE_TIMEOUT` defaults to `20m`. For
 quicker local runs, set `RLARK_NODE_PRESSURE_BUILD_IMAGES=false` to reuse
-existing `rlark-e2e/rlark:local` and `rlark-e2e/rlark-ui:local` images.
+existing `rlark-e2e/rlark:local`, `rlark-e2e/rlark-gateway:local`, and
+`rlark-e2e/rlark-ui:local` images. Override them with `RLARK_NODE_PRESSURE_IMAGE`,
+`RLARK_NODE_PRESSURE_GATEWAY_IMAGE`, and `RLARK_NODE_PRESSURE_UI_IMAGE`.
+Both suites require a separate immutable Gateway image; the core image cannot
+run Gateway. Image validation failures occur before cluster provisioning.
 
 The scenario runner owns the lifecycle: `Provision`, product `Prepare`,
 `Execute`, product `Collect`, infrastructure `Collect`, product `Cleanup`, then

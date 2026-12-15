@@ -4,17 +4,39 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/telemetry"
 )
 
 func (s *Server) registerHTTPSHandlers(r *gin.Engine) {
 	api := r.Group("/api", s.handleCertCheck)
+	api.Use(func(c *gin.Context) {
+		meta := GetCertMetaFromContext(c)
+		if GetCertMetaFromContext(c)[apis.MetaCertRole] == apis.NodeServiceRole && !strings.HasPrefix(c.Request.URL.Path, apis.NodeServicePath+"/") {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "NodeServiceScopeDenied"})
+			return
+		}
+		if meta[apis.MetaCertRole] == "agent" && meta[apis.MetaAgentID] != "" {
+			if err := s.checkClusterAgentMode(c.Request.Context(), meta[apis.MetaAgentID]); err != nil {
+				status, reason := http.StatusServiceUnavailable, "ClusterScopeUnavailable"
+				if errors.Is(err, errClusterManagementModeMismatch) {
+					status, reason = http.StatusForbidden, "ClusterManagementModeMismatch"
+				}
+				c.AbortWithStatusJSON(status, gin.H{"error": reason})
+				return
+			}
+		}
+		c.Next()
+	})
 
 	// Peer connection and proxy endpoints
 	api.GET("connect", s.handleProxyConnect)
@@ -24,8 +46,21 @@ func (s *Server) registerHTTPSHandlers(r *gin.Engine) {
 	api.GET("terminal/:target/:namespace/:pod", s.handleTerminalProxy)
 
 	// Sign and revoke certificate endpoints
-	api.POST("sign", s.handleSignCertificate)
-	api.POST("revoke", s.handleRevokeCertificate)
+	core := api.Group("/core/v1")
+	core.POST("/certificates/issue", s.handleIssueCertificate)
+	core.POST("/certificates/domain-policy", s.handleDomainCredentialPolicy)
+	core.POST("/certificates/revocations", s.handleCertificateRevocation)
+	core.GET("/ssh-public-keys", s.handlePublicKeys)
+	core.POST("/ssh-public-keys", s.handlePublicKeyCreate)
+	core.GET("/ssh-public-keys/:id", s.handlePublicKeyGet)
+	core.DELETE("/ssh-public-keys/:id", s.handlePublicKeyDelete)
+	s.registerSnapshotRoutes(core)
+	node := api.Group("/agent/node")
+	node.POST("session", s.handleNodeSession)
+	node.DELETE("session", s.handleNodeSessionEnd)
+	node.POST("heartbeat", s.handleNodeHeartbeat)
+	node.GET("desired", s.handleNodeDesired)
+	node.PUT("observation", s.handleNodeObservation)
 
 	// Kubernetes API proxy endpoint
 	kubernetes := api.Group("/kubernetes")
@@ -34,7 +69,17 @@ func (s *Server) registerHTTPSHandlers(r *gin.Engine) {
 
 func (s *Server) runHTTPSServer(ctx context.Context) error {
 	logger := log.FromContext(ctx)
-	r := gin.Default()
+	r := gin.New()
+	// Middleware ordering matters for tracing correlation:
+	//   1. request_id — injects X-Request-Id onto ctx + logger
+	//   2. tracing    — creates the OTel span and picks up request_id as a span attr
+	//   3. tracing logger — stamps trace_id / span_id onto the logger
+	//   4. recovery / access log — use the enriched logger for every panic / access line
+	r.Use(log.RequestIDMiddleware())
+	r.Use(telemetry.GinTracing())
+	r.Use(log.TracingLogger())
+	r.Use(log.GinRecovery())
+	r.Use(log.GinLogger())
 	s.registerHTTPSHandlers(r)
 
 	certPool := x509.NewCertPool()
@@ -70,7 +115,7 @@ func (s *Server) runHTTPSServer(ctx context.Context) error {
 		<-ctx.Done()
 		logger.Info("Shutting down HTTP server", "port", s.config.HTTPSPort)
 		if err := server.Shutdown(context.Background()); err != nil {
-			logger.Error(nil, "HTTP server shutdown error", "err", err)
+			logger.Error(err, "HTTP server shutdown error")
 		}
 	}()
 

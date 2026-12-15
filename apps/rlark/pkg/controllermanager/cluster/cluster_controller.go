@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -111,6 +112,9 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	if conflict {
 		return r.reconcileAgentNamespaceConflict(ctx, &cluster, now)
 	}
+	if cluster.Spec.EffectiveManagementMode() == rlarkv1alpha1.ClusterManagementModeNodeOnly {
+		return r.reconcileNodeOnly(ctx, &cluster, now)
+	}
 	beforeValidation := cluster.DeepCopy()
 	apimeta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
 		Type:               rlarkv1alpha1.ConditionTypeValidated,
@@ -189,6 +193,8 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	cluster.Status.TotalNodes = summary.totalNodes
 	cluster.Status.OnlineNodes = summary.readyNodes
 	cluster.Status.ReadyNodes = summary.readyNodes
+	cluster.Status.ConnectedNodes = summary.connectedNodes
+	cluster.Status.HealthyServiceNodes = 0
 	cluster.Status.DegradedNodes = summary.degradedNodes
 	cluster.Status.DisconnectedNodes = summary.disconnectedNodes
 	cluster.Status.UnschedulableNodes = summary.unschedulableNodes
@@ -217,6 +223,11 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 			LastTransitionTime: metav1.NewTime(now),
 		}},
 		{Condition: metav1.Condition{
+			Type: "AccessReady", Status: boolCondition(connected), Reason: connectionReason,
+			Message:            "Unified management access is derived from the Cluster Agent heartbeat.",
+			LastTransitionTime: metav1.NewTime(now),
+		}},
+		{Condition: metav1.Condition{
 			Type:               rlarkv1alpha1.ConditionTypeReady,
 			Status:             readyStatus,
 			Reason:             reason,
@@ -224,7 +235,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 			LastTransitionTime: metav1.NewTime(now),
 		}},
 	})
-	if phaseChanged || cluster.Status.ObservedGeneration != before.Status.ObservedGeneration || !sameTime(lastHeartbeat, before.Status.LastHeartbeatTime) || cluster.Status.TotalNodes != before.Status.TotalNodes || cluster.Status.OnlineNodes != before.Status.OnlineNodes || cluster.Status.ReadyNodes != before.Status.ReadyNodes || cluster.Status.DegradedNodes != before.Status.DegradedNodes || cluster.Status.DisconnectedNodes != before.Status.DisconnectedNodes || cluster.Status.UnschedulableNodes != before.Status.UnschedulableNodes || cluster.Status.DominantFailureReason != before.Status.DominantFailureReason || !reflect.DeepEqual(cluster.Status.Conditions, before.Status.Conditions) {
+	if !reflect.DeepEqual(cluster.Status, before.Status) {
 		if err := r.Status().Patch(ctx, &cluster, client.MergeFrom(before)); err != nil {
 			if apierrors.IsConflict(err) {
 				return controller.Result{Reason: controller.ReasonStatusWriteConflict}, err
@@ -276,6 +287,11 @@ func (r *Reconciler) agentNamespaceConflict(ctx context.Context, cluster *rlarkv
 func (r *Reconciler) reconcileAgentNamespaceConflict(ctx context.Context, cluster *rlarkv1alpha1.Cluster, now time.Time) (controller.Result, error) {
 	before := cluster.DeepCopy()
 	cluster.Status.Phase = rlarkv1alpha1.ClusterOffline
+	cluster.Status.HealthyServiceNodes = 0
+	apimeta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+		Type: "AccessReady", Status: metav1.ConditionFalse, Reason: reasonAgentNamespaceConflict,
+		LastTransitionTime: metav1.NewTime(now),
+	})
 	apimeta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
 		Type:               rlarkv1alpha1.ConditionTypeValidated,
 		Status:             metav1.ConditionFalse,
@@ -487,6 +503,7 @@ func (r *Reconciler) drainTasks(ctx context.Context, cluster *rlarkv1alpha1.Clus
 type nodeSummary struct {
 	totalNodes            int32
 	readyNodes            int32
+	connectedNodes        int32
 	degradedNodes         int32
 	disconnectedNodes     int32
 	unschedulableNodes    int32
@@ -516,6 +533,10 @@ func summarizeNodes(nodes []rlarkv1alpha1.Node) nodeSummary {
 	failureReasons := map[string]int{}
 	for _, node := range nodes {
 		summary.totalNodes++
+		connection, _ := conditionStatus(node.Status.Conditions, rlarkv1alpha1.ConditionTypeAgentConnected)
+		if connection == metav1.ConditionTrue {
+			summary.connectedNodes++
+		}
 		if node.Spec.Unschedulable {
 			summary.unschedulableNodes++
 			continue
@@ -615,13 +636,6 @@ func (r *Reconciler) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
-}
-
-func sameTime(left, right *metav1.Time) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return left.Equal(right)
 }
 
 func setDrainCondition(cluster *rlarkv1alpha1.Cluster, now time.Time, pendingTasks []string) *metav1.Time {
@@ -735,7 +749,8 @@ func (r *Reconciler) clusterForTask(ctx context.Context, object client.Object) [
 }
 
 func (r *Reconciler) clustersForHeartbeatLease(ctx context.Context, object client.Object) []reconcile.Request {
-	if object.GetName() != heartbeatLeaseName {
+	nodeHeartbeat := strings.HasPrefix(object.GetName(), "node-heartbeat-")
+	if object.GetName() != heartbeatLeaseName && !nodeHeartbeat {
 		return nil
 	}
 
@@ -746,6 +761,9 @@ func (r *Reconciler) clustersForHeartbeatLease(ctx context.Context, object clien
 
 	requests := make([]reconcile.Request, 0, 1)
 	for _, cluster := range clusters.Items {
+		if nodeHeartbeat && cluster.Spec.EffectiveManagementMode() != rlarkv1alpha1.ClusterManagementModeNodeOnly {
+			continue
+		}
 		if cluster.Spec.AgentNamespace == object.GetNamespace() && cluster.DeletionTimestamp.IsZero() {
 			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKey{Name: cluster.Name}})
 		}

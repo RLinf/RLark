@@ -1,5 +1,11 @@
 # 快速开始
 
+核心镜像保留 `rlark` 名称，只包含 Server、Controller Manager、Agent、network-sidecar
+和 rlark-tools。Gateway 使用 `rlark-gateway`，管理工具使用 `rlarkadm`。
+快速开始通过各 app 的 Dockerfile 分别构建并推送核心和 Gateway。
+Compose 使用 `CORE_IMAGE` 和 `GATEWAY_IMAGE`，不再使用共享 `IMAGE`，
+命令路径为 `/usr/local/bin/`。
+
 !!! warning "开发版本"
     RLark 当前尚无稳定版本。本文面向最新的 `main` 分支；该分支是开发快照，可能发生不保证向后兼容的变更。请克隆或更新 `main`，并基于同一提交构建所有组件。
 
@@ -7,7 +13,7 @@
 
 | 方式 | 说明 | 适合 |
 |------|------|------|
-| [**A: 一键部署（CLI）**](#a) | 一个脚本完成所有部署：控制面、数据面、跨集群测试 | 快速体验、CI/CD |
+| [**A: 一键部署（CLI）**](#a-cli) | 一个脚本完成所有部署：控制面、数据面、跨集群测试 | 快速体验、CI/CD |
 | [**B: UI 交互式**](#b-ui) | 启动控制面 + UI，通过管理平台纳管集群、下发任务 | 理解流程、演示 |
 
 ---

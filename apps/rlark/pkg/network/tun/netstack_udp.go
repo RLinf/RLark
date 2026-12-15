@@ -31,7 +31,8 @@ func (ns *netstack) getUDPHandler(s *stack.Stack) func(id stack.TransportEndpoin
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
 			logger := log.GetLogger()
-			logger.Error(nil, "Failed to create UDP endpoint", "dstIP", dstIP, "dstPort", dstPort, "err", err)
+			// err is a gVisor tcpip.Error, not a Go error, so record it as a field.
+			logger.Error(nil, "Failed to create UDP endpoint", "dstIP", dstIP, "dstPort", dstPort, log.FieldError, err)
 			return
 		}
 		go ns.handleUDPFlow(gonet.NewUDPConn(&wq, ep), srcIP, srcPort, dstIP, dstPort)
@@ -52,7 +53,7 @@ func (ns *netstack) handleUDPFlow(gConn *gonet.UDPConn, srcIP tcpip.Address, src
 	logger.V(1).Info("Forwarding UDP", "srcIP", srcIP, "srcPort", srcPort, "dstIP", dstIP, "dstPort", dstPort)
 	realConn, err := ns.dial(context.Background(), "udp", srcIP, srcPort, dstIP, dstPort)
 	if err != nil {
-		logger.Error(nil, "Failed to dial UDP", "dstIP", dstIP, "dstPort", dstPort, "err", err)
+		logger.Error(err, "Failed to dial UDP", "dstIP", dstIP, "dstPort", dstPort)
 		return
 	}
 	defer func() { _ = realConn.Close() }()

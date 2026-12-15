@@ -10,6 +10,12 @@ function node(name, labels = {}) {
   return { metadata: { name }, status: { observedNodeLabels: labels } };
 }
 
+test("shows registered service-only nodes without Kubernetes labels", () => {
+  for (const type of ["Docker", "Raw"]) {
+    assert.equal(isBusinessWorkerNode({ spec: { runtime: { type }, identity: { id: "machine" } }, status: { observedNodeLabels: {} } }), true);
+  }
+});
+
 test("shows RLark-managed nodes", () => {
   for (const managed of ["cloud", "edge", "robot"]) {
     assert.equal(

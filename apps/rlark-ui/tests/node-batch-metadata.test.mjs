@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { getRemovedLabelKeys } from "../dist/test/utils/nodeBatchMetadata.js";
+import { getRemovedLabelKeys, nodeBatchError } from "../dist/test/utils/nodeBatchMetadata.js";
+
+test("mixed node batches wait for every result and report partial success", () => {
+  const results = [{status: "fulfilled", value: undefined}, {status: "rejected", reason: "raw-node: denied"}];
+  assert.equal(nodeBatchError(results, false), "1 succeeded, 1 failed: raw-node: denied");
+  assert.equal(nodeBatchError(results, true), "1 项成功，1 项失败: raw-node: denied");
+  assert.equal(nodeBatchError([{status: "fulfilled", value: undefined}], false), undefined);
+});
 
 test("detects labels removed in the detail editor", () => {
   assert.deepEqual(

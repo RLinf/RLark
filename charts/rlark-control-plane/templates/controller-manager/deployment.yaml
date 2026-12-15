@@ -23,6 +23,11 @@ spec:
         - name: rlark-controller-manager
           image: {{ .Values.images.controllerManager | quote }}
           imagePullPolicy: {{ include "rlark-control-plane.imagePullPolicy" . }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            timeoutSeconds: 3
           ports:
             - containerPort: 8080
             - containerPort: 8081
@@ -31,6 +36,7 @@ spec:
           args:
             - --metrics-bind-address=:8080
             - --health-probe-bind-address=:8081
+            - --server-address={{ include "rlark-control-plane.serverAddress" . }}
             {{- if gt (int .Values.replicas) 1 }}
             - --leader-election=true
             {{- else }}
@@ -38,8 +44,28 @@ spec:
             {{- end }}
             {{- if .Values.db }}
             - --db-config=/etc/rlark/db.yaml
+            - --storage-managed
             {{- end }}
             {{- include "rlark-control-plane.managementArgs" . | nindent 12 }}
+          # /healthz includes the management-api check, which fails only after
+          # the management API has been unreachable for the whole grace period.
+          # Restarting is the only way the process can re-read a kubeconfig
+          # whose management endpoint moved.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           env:
             {{- include "rlark-control-plane.commonEnvs" . | nindent 12 }}
           volumeMounts:
@@ -54,6 +80,7 @@ spec:
         {{- include "rlark-control-plane.managementVolumes" . | nindent 8 }}
         {{- if .Values.db }}
         - name: db-config
-          configMap:
-            name: rlark-db-config
+          secret:
+            secretName: rlark-core-db
+            defaultMode: 0400
         {{- end }}

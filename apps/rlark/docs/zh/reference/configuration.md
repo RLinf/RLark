@@ -2,7 +2,8 @@
 
 ## 数据库配置
 
-通过 `--db-config` 参数加载的 PostgreSQL 连接配置。rlark-server、rlark-gateway 和 rlark-controller-manager 使用此配置。
+Server 和 Controller Manager 通过 `--db-config` 加载核心 PostgreSQL 配置。Gateway 使用核心 HTTPS 服务；
+其旧非空 `--db-config` 仅选择核心归档访问，不读取文件。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | ------ | ------ | -------- | ------ |
@@ -11,6 +12,7 @@
 | `database` | string | `rlark` | 数据库名 |
 | `user` | string | `rlark` | 数据库用户 |
 | `password` | string | `rlark` | 数据库密码 |
+| `sslMode` | string | `disable` | `disable`、`require`、`verify-ca` 或 `verify-full`；远程服务应使用 TLS |
 | `maxOpenConns` | int | `25` | 最大打开连接数 |
 | `maxIdleConns` | int | `5` | 最大空闲连接数 |
 | `connMaxLifetime` | duration | `30m` | 连接最大生命周期 |
@@ -35,6 +37,73 @@ connMaxIdleTime: 5m
 debug: false
 ```
 
+## Gateway 应用数据库
+
+Gateway 通过 `--application-db-config` 选择 PostgreSQL 存储系统设置及默认登录账号。
+独立进程兼容模式允许空路径并使用 Secret；正式部署必须配置独立于核心的应用数据库，并启用核心归档及安全服务。
+
+应用连接文件接受上表字段及 `sslMode`（`disable`、`require`、`verify-ca` 或 `verify-full`，默认 `disable`）。
+未知字段、无效端口或连接池参数，以及空主机、数据库、用户或密码均被拒绝。`debug` 可用于兼容旧文件，
+但不会启用应用数据查询日志。默认值与旧连接文件一致；请显式指定 Gateway 独立数据库和账号、替换密码，
+并为远程连接选择 TLS。
+
+```yaml
+host: postgresql
+port: 5432
+database: rlark_gateway
+user: rlark_gateway
+password: CHANGE_ME
+sslMode: require
+```
+
+迁移账号负责 schema/表创建；运行账号仅需应用数据读写权限，不需要 DDL 权限。
+部署及迁移步骤见[升级指南](../admin-guide/upgrade.md)。
+
+## 托管控制面存储
+
+`rlarkadm` 控制面安装/升级和控制面 Helm Chart 强制使用 PostgreSQL。自动化控制面存储部署仅支持 Kubernetes；
+Docker/Raw 安装器因存储引导生命周期不完整而拒绝控制面配置。手工监督的独立二进制保留显式初始化命令及开发兼容模式，
+但不构成自动化正式部署。
+
+| DeployConfig 字段 | Helm 值 | 契约 |
+| --- | --- | --- |
+| `db` | `db` | 核心运行连接；已有核心数据库名称及位置必须保留 |
+| `gateway-db` | `gatewayDB` | Gateway 运行连接；数据库及用户均与核心不同 |
+| `db-migration` | `dbMigration` | 核心 schema 所有者；host/port/database/TLS 模式与 `db` 相同 |
+| `gateway-db-migration` | `gatewayDBMigration` | Gateway schema 所有者，连接 Gateway 数据库 |
+| `postgresql.enabled` | `postgresql.enabled` | 显式部署安装器管理的 PostgreSQL；false/缺省表示外部数据库 |
+| `postgresql.user`、`postgresql.password` | 相同 | 独立于全部应用账号的引导凭据；仅内置实例必填 |
+
+各连接必须提供 `host`、`port`、`database`、`user`、`password`。DeployConfig 使用 `ssl-mode`，生成的连接文件及 Helm
+值使用 `sslMode`；空模式表示 `disable`。数据库名及用户名为最长 63 字符的小写 SQL 标识符，密码不允许 NUL 或换行。
+四个应用用户名必须各不相同。核心与 Gateway 可共用 PostgreSQL 实例，但不可共用数据库；迁移账号仅用于服务启动初始化。
+外部数据库由其管理员创建并配置对象归属和授权。
+
+内置 PostgreSQL 使用 `postgresql:5432`、单副本；没有存储覆盖时默认使用 30Gi PVC。不配置复制或 PostgreSQL TLS。
+显式 `emptyDir` 是临时存储，不属于持久化部署。引导 SQL 仅在全新数据目录运行；修改 Secret 或配置不会轮换已有数据库密码、
+重命名数据库、转移归属或迁移已填充的数据卷。
+
+Kubernetes 凭据分为 `rlark-core-db`、`rlark-gateway-db`、`rlark-core-db-migration`、`rlark-gateway-db-migration` 四个
+Secret。Server/Gateway 挂载自己的运行及初始化凭据，初始化后关闭所有者连接；Controller Manager 仅挂载核心运行凭据。
+引导凭据供 PostgreSQL 使用，不提供给应用容器。
+仍需配置 Kubernetes RBAC、静态加密及受限运维访问；使用 Secret 不等同于授权体系重构。
+
+生成部署中的 Server、Controller Manager、Gateway 使用 `--storage-managed`，强制要求 PostgreSQL。Server/Gateway 在服务启动时
+初始化自己的数据库，Controller Manager 校验核心迁移状态。Gateway 还要求 `--core-security`、`--core-archive`。`/readyz` 使用两秒超时检查
+已配置数据库；数据库故障使 readiness 不可用，不改变 liveness，也不回退到 Secret。
+
+Server 使用 `--db-migration-config=<owner-file>` 初始化核心表；已有公钥表直接使用，不合并旧 Secret，只有缺少表时才建表并导入旧公钥。Gateway 使用
+`--application-db-migration-config=<owner-file>` 只在缺少 settings 表时建表并导入旧设置和固定账号密码哈希。已有表不再读取旧数据，即使表为空；没有旧数据
+时创建初始状态。缺少 `rlark-ui-auth` 时 Gateway 创建随机初始凭据。读取失败或冲突阻止启动，修复后可重试，不当作空数据处理。
+已有核心数据库原地保留，不复制数据库，不设应用初始化标记。不提供所有者连接参数时，独立进程使用配置的
+数据库账号初始化。
+
+Gateway 只使用 `rlark_gateway_settings`：`key`（text 主键）、`value`（JSONB）、`revision`（bigint，默认 1）。
+每个具体配置项使用点分 key，例如 `ssh.jumpHost`；数组、null 和空对象保留为 JSON 值，非空对象递归拆分。
+字段名不接受字面点号或空字符串。只支持代码固定的 `admin`、`user` 身份；密码哈希存为
+`auth.admin.passwordHash`、`auth.user.passwordHash`。普通系统配置接口不暴露或写入 auth 命名空间。
+缺少或损坏密码哈希会阻止启动或登录，已有表不通过旧 Secret 自动修复。不提供用户表或用户管理功能。
+
 ## rlark-server
 
 控制面服务器。管理 TLS/SSH 证书、Agent 注册和 Gateway API。
@@ -49,6 +118,8 @@ debug: false
 | `--auto-sign-tls-ca-cert` | bool | `false` | 若 TLS CA 证书不存在则自动签发 |
 | `--tls-domains` | strings | `["localhost"]` | TLS 证书域名列表 |
 | `--db-config` | string | `""` | 数据库配置文件路径 |
+| `--storage-managed` | bool | `false` | 要求核心 PostgreSQL |
+| `--db-migration-config` | string | 空 | 启动时使用并关闭的核心所有者连接 |
 | `--peer-service` | string | `""` | 集群对等服务 DNS 名称 |
 | `--peers` | strings | `[]` | 集群对等服务器地址列表 |
 | `--kubeconfig` | string | `$KUBECONFIG` | kubeconfig 文件路径 |
@@ -80,7 +151,12 @@ API 网关。处理所有 REST API 请求，包括集群管理、任务管理和
 | 参数 | 类型 | 默认值 | 说明 |
 | ------ | ------ | -------- | ------ |
 | `--addr` | string | `:8080` | API 网关绑定地址；`rlarkadm` 会覆盖为 `:8090` |
-| `--db-config` | string | `""` | 数据库配置文件路径 |
+| `--db-config` | string | `""` | 旧归档标记；非空选择核心服务，不读取文件 |
+| `--application-db-config` | string | `""` | Gateway 独立 PostgreSQL 连接；独立进程兼容启动导入旧应用 Secret |
+| `--storage-managed` | bool | `false` | 要求应用 PostgreSQL 及核心服务 |
+| `--application-db-migration-config` | string | 空 | 启动时使用并关闭的 Gateway 所有者连接 |
+| `--core-security` | bool | `false` | SSH 公钥接口转发至 Server；要求核心数据库及旧公钥导入完成 |
+| `--core-archive` | bool | `false` | 使用核心快照查询与持久化 Job 恢复服务；要求 Server PostgreSQL |
 | `--server-address` | string | `https://rlark-server.rlark-system.svc:8443` | 证书签名的 RLark Server 地址 |
 | `--kubeconfig` | string | `$KUBECONFIG` | kubeconfig 文件路径 |
 | `--master` | string | `""` | Kubernetes API Server 地址 |
@@ -95,7 +171,7 @@ API 网关。处理所有 REST API 请求，包括集群管理、任务管理和
 ```bash
 rlark-gateway \
   --addr=:8080 \
-  --db-config=/etc/rlark/db-config.yaml \
+  --core-archive=true \
   --server-address=https://rlark-server:8443
 ```
 
@@ -107,11 +183,13 @@ rlark-gateway \
 | ------ | ------ | -------- | ------ |
 | `--server-address` | string | `https://rlark-server.rlark-system.svc:8443` | RLark Server 地址 |
 | `--db-config` | string | `""` | 数据库配置文件路径 |
+| `--storage-managed` | bool | `false` | 要求已迁移的 PostgreSQL 并拒绝 Secret 持久化；启动不执行 DDL |
 | `--leader-election` | bool | `true` | 启用 Leader Election（高可用） |
 | `--leader-election-key` | string | `rlark-controller-manager` | Leader Election 锁键（`name` 或 `namespace/name`） |
 | `--leader-election-id` | string | `""` | 预留的参与者标识；controller-runtime 当前自行生成标识 |
 | `--metrics-bind-address` | string | `:8080` | Metrics 端点绑定地址 |
 | `--health-probe-bind-address` | string | `:8081` | 健康检查端点绑定地址 |
+| `--management-unreachable-grace-period` | duration | `5m` | 管理面持续不可达多久后 `/healthz` 失败、由 kubelet 重启容器；kubeconfig 以 `subPath` 挂载，重启后的容器读到的仍是同一地址，因此端点或 CA 变更需人工更新配置并重建 Pod。`0` 表示关闭该检查，负值非法 |
 | `--job-controller-workers` | int | `8` | Job 控制器最大并发调和数 |
 | `--task-controller-workers` | int | `8` | Task 控制器最大并发调和数 |
 | `--workflow-controller-workers` | int | `8` | Workflow 控制器最大并发调和数 |
@@ -163,13 +241,15 @@ rlark-controller-manager \
 | `--client-key` | string | `""` | 客户端 TLS 私钥路径 |
 | `--ca-cert` | string | `""` | CA 证书路径 |
 | `--insecure-skip-tls-verify` | bool | `false` | 跳过 TLS 证书验证 |
-| `--agent-type` | string | `kubernetes` | 启动 Runtime：kubernetes/docker/raw；兼容旧大小写输入，Docker/Raw 不支持 |
+| `--agent-type` | string | `kubernetes` | 启动 Runtime：kubernetes/docker/raw；兼容旧大小写输入；Docker/Raw 有开发中的 node-only 服务路径，不支持工作负载执行 |
+| `--node-state-dir` | string | `/var/lib/rlark/agent` | Docker/Raw 私有持久标签目录（0700），仅 Linux 服务进程 |
+| `--docker-endpoint` | string | `""` | Docker 专用可选本机 `unix:///path` 端点，用于有界只读版本探测，不代表执行能力 |
 | `--mode` | string | `cluster` | Agent 角色：cluster 或 node |
 | `--node-startup` | string | `external` | cluster 专属节点部署责任：external 或 embedded；managed 不支持 |
 | `--embedded-node-metrics-bind-address` | string | `:8082` | 仅 cluster+embedded；节点健康/metrics/pprof，与 cluster metrics 使用独立端口；`0` 禁用 |
 | `--config` | string | `""` | 仅启动时读取的 v1 YAML 文件；显式 CLI 覆盖文件 |
 | `--tensorboard-image` | string | `rlinf/tensorboard:2.15.1-rc1` | cluster 专属可信镜像；支持旧环境默认来源 |
-| `--restartable-init-containers` | bool | `true` | cluster 专属 Kubernetes 能力；支持旧环境默认来源 |
+| `--sidecar-containers` | string | `auto` | cluster 专属：声明的 Sidecar 以何种形式落地（`auto`/`enabled`/`disabled`）；契约参见本页「Agent Sidecar Container 模式」 |
 | `--leader-election` | bool | `false` | 保留的历史选项，未接入当前 Agent manager（不执行选主门控） |
 | `--leader-election-key` | string | `default/rlark-agent` | Leader Election Key（namespace/name） |
 | `--leader-election-id` | string | `$HOSTNAME` / `$POD_NAME` / `node` | 选主参与者标识；每个参与者必须唯一 |
@@ -221,11 +301,29 @@ rlark-agent \
   --client-cert=/etc/rlark/agent-cert.pem \
   --client-key=/etc/rlark/agent-key.pem \
   --ca-cert=/etc/rlark/ca-cert.pem \
-  --image=ghcr.io/rlinf/rlark:v0.1.0 \
+  --image=ghcr.io/rlinf/rlark:v0.1.1 \
   --node-name=worker-01
 ```
 
 <a id="agent-startup-file-and-validation"></a>
+
+### Agent Sidecar Container 模式
+
+`--sidecar-containers` 用于选择 cluster Agent 在 Kubernetes Task 中以何种形式落地自己声明的 Sidecar。它是一个期望行为开关，并不代表数据面实际具备的能力。空值等同于 `auto`。
+
+| 取值 | 解析方式 | 落地形式 |
+| --- | --- | --- |
+| `auto`（默认） | 读取数据面 API Server 版本一次 | `>= 1.29` 保留 restartable init container；更低版本把所有声明的 Sidecar 降级为普通 container。版本无法读取或无法解析时启动失败，不做猜测 |
+| `enabled` | 不读取版本 | 始终使用 restartable init container |
+| `disabled` | 不读取版本 | 始终使用降级形式 |
+
+`auto` 只是依据 `SidecarContainers` feature gate 默认开启的版本推断预期行为，并不验证该 gate 是否真正生效。v1.29 及以上集群如果在 API Server 上关闭了该 gate，或者 kubelet/节点不遵守 `Container.restartPolicy`，声明的 restart policy 仍可能被忽略。此类集群应固定为 `disabled`。
+
+该模式在 cluster Agent 装配运行时时解析一次并随后冻结，修改取值需要重启 Agent。`auto` 的版本读取遵循启动 context，并额外受 15 秒探测超时约束；若 context 已取消，则直接失败而不会发出请求。`enabled` 与 `disabled` 不会访问 API Server。
+
+该选项仅适用于 cluster 模式：node 模式下显式设置会被拒绝。`rlarkadm` 在 DeployConfig 中以 `kubernetes.sidecar-containers` 暴露同一设置，并渲染为 cluster Agent 参数。已废弃的 `KUBERNETES_SUPPORT_SIDECAR_FEATURE` 环境变量仅在解析模式为 `auto` 时生效，严格为 `false` 时强制降级；请迁移到 `--sidecar-containers=disabled`。
+
+各取值的运维后果与恢复步骤参见 [Agent 管理指南](../admin-guide/agent.md)；解析出的能力在 Task 降低过程中如何应用，参见 [Kubernetes Task Runtime 文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes/README.md)。
 
 ### Agent 启动文件与校验
 
@@ -242,12 +340,12 @@ options:
   client-key: certs/agent-key.pem
   ca-cert: certs/ca.pem
   kubeconfig: kubeconfig
-  image: ghcr.io/rlinf/rlark:v0.1.0
-  restartable-init-containers: false
+  image: ghcr.io/rlinf/rlark:v0.1.1
+  sidecar-containers: disabled
   task-runtime-resync-period: 0s
 ```
 
-执行 `rlark-agent check-config --config agent.yaml` 做本地校验，或 `rlark-agent print-config --config agent.yaml` 校验并输出脱敏有效选项及来源。两个子命令接受与正常启动相同的配置参数，可放在子命令前后；均不连接或启动 worker。旧诊断 flag 不再接受。文件路径相对于配置目录解析，CLI/环境路径相对于启动工作目录解析。不做 Shell/环境插值或文件热更新，配置变化需要重启。managed 部署、文件监听和共享 rollout desired 状态留给 MR 4.2，本加载器不支持。
+执行 `rlark-agent check-config --config agent.yaml` 做本地校验，或 `rlark-agent print-config --config agent.yaml` 校验并输出脱敏有效选项及来源。两个子命令接受与正常启动相同的配置参数，可放在子命令前后；均不连接或启动 worker。旧诊断 flag 不再接受。文件路径相对于配置目录解析，CLI/环境路径相对于启动工作目录解析。不做 Shell/环境插值或文件热更新，配置变化需要重启。本加载器不支持 managed 部署、文件监听和共享 rollout desired 状态。
 
 优先级为显式 CLI > 文件 > 下列兼容环境默认来源 > 内置默认值。诊断显示来源层，任意字符串（包括路径、身份和 SSH 密钥材料）脱敏；仅显示已校验角色/Runtime 枚举和 typed 数字/bool/duration。输出不能作为可复用配置文件。
 
@@ -257,7 +355,7 @@ options:
 | `NODE_NAME` | `node-name` | node/embedded 本地 Kubernetes 节点名 |
 | `HOSTNAME`，其次 `POD_NAME` | `leader-election-id` | cluster 选主参与者身份，否则为 `node` |
 | `RLARK_TENSORBOARD_IMAGE` | `tensorboard-image` | cluster；去空白后非空值，否则内置镜像 |
-| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | `restartable-init-containers` | cluster；仅精确 `false` 禁用，其余值保留历史默认启用 |
+| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | `sidecar-containers` | 已废弃。cluster；仅在解析模式为 `auto` 时生效，严格为 `false` 时强制降级，其余值不影响自动版本比较 |
 
 node 模式拒绝显式新 cluster 专属选项，包括 `node-startup: external`；显式 embedded metrics 地址还要求 embedded。历史共享 flag 在不使用的角色中仍接受（例如 node 的 Task resync、external cluster 的预拉取），不因此启用服务。Kubernetes cluster 要求可信 tools 和 TensorBoard 镜像。node/embedded 要求 node-name、socket、正数 drain timeout、正数 SSH 连接上限，启用预拉取时要求 containerd 配置。in-cluster 不能与 kubeconfig/master 共存；QPS/burst 必须是有限正数，timeout 非负。监听地址必须是 host:数字端口或 `0`，embedded 使用独立的非零端口。必须提供证书及 HTTPS Server 地址；CA 省略时保留现有系统根信任行为，不安全 TLS 仍是显式风险选项。
 
@@ -309,12 +407,18 @@ rlark-tools sshd \
   --authorized-key-file=/etc/rlark/admin_authorized_keys
 ```
 
+## 集群管理形态
+
+Agent 角色（`--mode=cluster|node`）和运行时（`--agent-type`）不选择集群管理拓扑。
+资源字段合同见 [CRD 参考](crd.md)，接入和显式配置步骤见
+[节点服务接入](../admin-guide/node-service-access.md)。
+
 ## Agent Task 执行环境变量
 
 | 变量 | 默认值 | 说明 |
 | ------ | -------- | ------ |
 | `RLARK_TENSORBOARD_IMAGE` | `rlinf/tensorboard:2.15.1-rc1` | 可信 TensorBoard 镜像，在 Agent 启动边界解析一次并注入 Task 装配。空值/空白值使用默认值，非空值会去除首尾空白。环境变量仍是过渡的运维配置接口。 |
-| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | 除非严格为 `false`，否则启用 | 在 Agent 启动边界解析一次并注入 Kubernetes Task lowering。严格为 `false` 时将 restartable init sidecar 降低为普通 container，其他值保留 restartable init container。这是可信配置开关，不是自动集群能力检测。 |
+| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | 未设置 | 已废弃的 `--sidecar-containers` 覆盖项，仅在模式为 `auto` 时读取。严格为 `false` 时将 restartable init sidecar 降低为普通 container 并打印废弃告警，其余值保留自动 API Server 版本比较。请改用 `--sidecar-containers=disabled`。 |
 | `RLARK_ENABLE_UNSAFE_TASK_PRIVILEGES` | `false` | 仅当值严格等于 `true` 时开启旧版 unsafe Task 模式。 |
 
 unsafe Task 模式会在 Workload 编译阶段为 Task Pod template 中已经声明的 container 和 init container 授予 privileged 权限，并为 Ray Head 以外的任务启用宿主机网络。之后由 Environment binding 注入的 container 不受该旧版特权覆盖逻辑影响；每个可信 Environment Handler 会自行声明所需的 security context。特别是，跨 Domain Network sidecar 仍通过可信 Network profile 获得 privileged 和 `NET_ADMIN`，RLark Tools 与 TensorBoard 则保持各自声明的权限。仅应在可信集群中启用该模式。
@@ -338,7 +442,7 @@ Gateway 使用的对象存储后端配置。
 
 ## rlarkadm 部署配置
 
-`rlarkadm install -f` 使用的 YAML 配置文件。使用方法参见 [CLI 参考](cli.md#rlarkadm)。
+`rlarkadm install -f` 使用的 YAML 配置文件。使用方法参见 [CLI 参考](cli.md)。
 
 ### 顶层字段
 
@@ -350,6 +454,7 @@ Gateway 使用的对象存储后端配置。
 | `kind` | string | — | 必须为 `DeployConfig` |
 | `plane` | string | — | 必填：`control`（控制面）或 `data`（数据面） |
 | `control-plane-address` | string | `""` | Server HTTPS/WSS 地址；数据面部署时必填 |
+| `server-address` | string | `https://rlark-server.<命名空间>.svc:8443` | Gateway 与 Controller Manager 访问 Server 使用的地址；默认指向部署命名空间内的 Server Service |
 | `db` | DBConfig | 未设置 | 数据库配置；在 `rlarkadm` 部署中启用 PostgreSQL 组件 |
 | `kubernetes` | KubernetesEnv | 未设置 | Kubernetes 部署环境 |
 | `docker` | DockerEnv | 未设置 | Docker 部署环境 |
@@ -392,6 +497,7 @@ Gateway 使用的对象存储后端配置。
 | `etcd` | EtcdConfig | 未设置 | etcd 组件配置。`address` 为空时部署 etcd，非空时使用外部 etcd |
 | `postgresql` | ComponentConfig | 未设置 | PostgreSQL 组件配置 |
 | `containerd-socket` | string | `/run/containerd/containerd.sock` | 节点 Agent 的 Containerd Socket 路径 |
+| `sidecar-containers` | string | `""`（解析为 `auto`） | cluster Agent 的 Sidecar 落地形式：`auto`、`enabled` 或 `disabled`；参见本页「Agent Sidecar Container 模式」 |
 
 !!! tip "镜像优先级"
     `gateway-image` 等组件专用镜像优先于 `image`。
@@ -471,12 +577,12 @@ apiVersion: rlark.io/v1alpha1
 kind: DeployConfig
 plane: control
 kubernetes:
-  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
-  server-image: ghcr.io/rlinf/rlark:v0.1.0
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
+  server-image: ghcr.io/rlinf/rlark:v0.1.1
   kcp-image: kcp:v0.30.0
   postgresql-image: postgres:15
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
   replicas: 1
 db:
   host: postgresql
@@ -499,6 +605,6 @@ cert:
   agent-key: /path/to/agent-key.pem
 kubernetes:
   kubeconfig: ~/.kube/config
-  agent-image: ghcr.io/rlinf/rlark:v0.1.0
-  image: ghcr.io/rlinf/rlark:v0.1.0
+  agent-image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.1
 ```

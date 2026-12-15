@@ -9,16 +9,20 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
@@ -72,7 +76,7 @@ func newTestClientBuilder(t *testing.T) *fake.ClientBuilder {
 		WithIndex(&rlarkv1alpha1.DomainPeer{}, domainPeerDomainField, indexDomainPeerByDomain)
 }
 
-func validCertPEM(t *testing.T) (string, string) {
+func validCertPEM(t *testing.T, domains ...string) (string, string) {
 	t.Helper()
 	ca, err := cert.GenerateCA(cert.GenerateTemplateCA())
 	if err != nil {
@@ -90,10 +94,15 @@ func validCertPEM(t *testing.T) (string, string) {
 		Key:             sshKey,
 		CertType:        gossh.UserCert,
 		KeyId:           "test",
-		ValidPrincipals: []string{"test"},
+		ValidPrincipals: []string{"client"},
 		ValidAfter:      uint64(time.Now().Add(-1 * time.Hour).Unix()),
 		ValidBefore:     uint64(time.Now().Add(20 * 365 * 24 * time.Hour).Unix()),
 	}
+	domain := "test-domain"
+	if len(domains) > 0 {
+		domain = domains[0]
+	}
+	cert.SetSSHCertMeta(sshTemplate, map[string]string{apis.MetaCertRole: "domain", apis.MetaDomainID: domain, apis.MetaAgentID: "cluster-a"})
 	sshPEM, err := ca.SignSSHCertificate(sshTemplate)
 	if err != nil {
 		t.Fatalf("failed to sign ssh certificate: %v", err)
@@ -153,7 +162,14 @@ func doReconcile(t *testing.T, objs ...client.Object) (rlarkv1alpha1.Domain, map
 		WithStatusSubresource(&rlarkv1alpha1.Domain{}).
 		Build()
 
-	r := &Reconciler{Client: cl, Scheme: scheme}
+	fixtureSigner := &recordingSigner{}
+	for _, obj := range objs {
+		if peer, ok := obj.(*rlarkv1alpha1.DomainPeer); ok {
+			fixtureSigner.cert, fixtureSigner.key = peer.Spec.Cert, peer.Spec.Key
+			break
+		}
+	}
+	r := &Reconciler{Client: cl, Scheme: scheme, CredentialSigner: fixtureSigner}
 
 	var domain rlarkv1alpha1.Domain
 	for _, o := range objs {
@@ -273,6 +289,7 @@ func TestReconcileSkipsUnchangedDomainAndPeerUpdates(t *testing.T) {
 		},
 	}
 	pod := makePod("uid-a", namespace, domainName, "rlark-system", "pod-a", "node-a", "10.0.0.1", rlarkv1alpha1.PodPhaseRunning)
+	domain.Status.Conditions = append(domain.Status.Conditions, metav1.Condition{Type: rlarkv1alpha1.ConditionTypeCredentialPolicyReady, Status: metav1.ConditionTrue, Reason: "PolicyApplied", ObservedGeneration: domain.Generation})
 	peer := makeDomainPeer(domainName, namespace, certPEM, keyPEM)
 	peer.Spec.PrefixLen = 29
 	peer.Spec.Pods = []rlarkv1alpha1.DomainPodInfo{{
@@ -287,12 +304,17 @@ func TestReconcileSkipsUnchangedDomainAndPeerUpdates(t *testing.T) {
 	// The peer has already been adopted, so the only writes left for this
 	// reconcile would be redundant ones.
 	adoptDomainPeer(t, domain, peer)
+	policy, err := (&recordingSigner{cert: certPEM}).Policy(context.Background(), domainName, namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.Spec.SSHCAPublicKeys = policy.PublicKeys
 	scheme := newTestScheme(t)
 	wrapped := &countingClient{Client: newTestClientBuilder(t).
 		WithObjects(domain, pod, peer).
 		WithStatusSubresource(&rlarkv1alpha1.Domain{}).
 		Build()}
-	r := &Reconciler{Client: wrapped, Scheme: scheme}
+	r := &Reconciler{Client: wrapped, Scheme: scheme, CredentialSigner: &recordingSigner{cert: certPEM, key: keyPEM}}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: domainName}}); err != nil {
 		t.Fatal(err)
@@ -334,7 +356,7 @@ func TestReconcileAdoptsLegacyDomainPeerExactlyOnce(t *testing.T) {
 		WithObjects(domain, pod, peer).
 		WithStatusSubresource(&rlarkv1alpha1.Domain{}).
 		Build()}
-	r := &Reconciler{Client: wrapped, Scheme: scheme}
+	r := &Reconciler{Client: wrapped, Scheme: scheme, CredentialSigner: &recordingSigner{cert: certPEM, key: keyPEM}}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: domainName}}
 
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -348,8 +370,11 @@ func TestReconcileAdoptsLegacyDomainPeerExactlyOnce(t *testing.T) {
 	if err := wrapped.Get(context.Background(), client.ObjectKeyFromObject(peer), &adopted); err != nil {
 		t.Fatalf("failed to get DomainPeer after adoption: %v", err)
 	}
-	if adopted.Labels[domainPeerLabel] != domainName {
-		t.Fatalf("adopted DomainPeer label = %q, want %q", adopted.Labels[domainPeerLabel], domainName)
+	if got, want := adopted.Labels[domainPeerLabel], utils.ParentLabelValue(domainName); got != want {
+		t.Fatalf("adopted DomainPeer label = %q, want %q", got, want)
+	}
+	if got := utils.ParentName(&adopted, rlarkv1alpha1.GroupVersion.String(), "Domain", domainPeerLabel); got != domainName {
+		t.Fatalf("utils.ParentName() on the adopted DomainPeer = %q, want the Domain name %q", got, domainName)
 	}
 	if adopted.Annotations[utils.ParentUIDAnnotation] != string(domain.UID) {
 		t.Fatalf("adopted DomainPeer parent UID = %q, want %q", adopted.Annotations[utils.ParentUIDAnnotation], domain.UID)
@@ -364,6 +389,113 @@ func TestReconcileAdoptsLegacyDomainPeerExactlyOnce(t *testing.T) {
 	}
 	if wrapped.updates != 0 {
 		t.Fatalf("already adopted DomainPeer was rewritten %d times", wrapped.updates)
+	}
+}
+
+// labelValidatingClient rejects writes the API server would reject, so a test
+// can exercise the label value constraint that the fake client does not
+// enforce. Without it, an invalid label looks like a successful write.
+type labelValidatingClient struct {
+	client.Client
+}
+
+func validateLabels(obj client.Object) error {
+	for _, value := range obj.GetLabels() {
+		if errs := validation.IsValidLabelValue(value); len(errs) != 0 {
+			return apierrors.NewInvalid(
+				obj.GetObjectKind().GroupVersionKind().GroupKind(), obj.GetName(),
+				field.ErrorList{field.Invalid(field.NewPath("metadata", "labels"), value, strings.Join(errs, ", "))},
+			)
+		}
+	}
+	return nil
+}
+
+func (c *labelValidatingClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if err := validateLabels(obj); err != nil {
+		return err
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *labelValidatingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if err := validateLabels(obj); err != nil {
+		return err
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+// longDomainName is the name observed in the field: a 20-character fragment
+// repeated well past the 63-character label value limit, while still a legal
+// 253-character DNS subdomain object name.
+func longDomainName() string {
+	return strings.Repeat("test1test2test3test4", 11) + "test1test2ab"
+}
+
+// TestReconcileWritesDomainPeerForLongDomainName pins the failure this guards
+// against: a Domain name may be a 253-character DNS subdomain, so recording it
+// verbatim in the membership label made the API server reject every DomainPeer
+// write. No DomainPeer meant the node agent could not resolve credentials and
+// every Pod in the Domain stayed stuck in its network init container.
+func TestReconcileWritesDomainPeerForLongDomainName(t *testing.T) {
+	const namespace = "cluster-a"
+	domainName := longDomainName()
+	certPEM, keyPEM := validCertPEM(t, domainName)
+
+	domain := &rlarkv1alpha1.Domain{
+		ObjectMeta: metav1.ObjectMeta{Name: domainName, UID: "domain-uid", Finalizers: []string{CleanupFinalizer}},
+		Spec:       rlarkv1alpha1.DomainSpec{CIDR: "10.244.0.0/29"},
+		Status: rlarkv1alpha1.DomainStatus{
+			Conditions: []metav1.Condition{{
+				Type:   rlarkv1alpha1.ConditionTypeValidated,
+				Status: metav1.ConditionTrue,
+				Reason: domainReasonCIDRValid,
+			}},
+		},
+	}
+	// The peer already carries valid credentials, so this reconcile needs no
+	// signer and the only write left is the ownership metadata under test.
+	peer := makeDomainPeer(domainName, namespace, certPEM, keyPEM)
+	peer.Spec.PrefixLen = 29
+	pod := makePod("uid-a", namespace, domainName, "rlark-system", "pod-a", "node-a", "10.0.0.1", rlarkv1alpha1.PodPhaseRunning)
+	cl := &labelValidatingClient{Client: newTestClientBuilder(t).
+		WithObjects(domain, pod, peer).
+		WithStatusSubresource(&rlarkv1alpha1.Domain{}).
+		Build()}
+	r := &Reconciler{Client: cl, Scheme: newTestScheme(t), CredentialSigner: &recordingSigner{cert: certPEM, key: keyPEM}}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: domainName}}
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile failed for a long Domain name: %v", err)
+	}
+
+	var adopted rlarkv1alpha1.DomainPeer
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(peer), &adopted); err != nil {
+		t.Fatalf("failed to get DomainPeer for a long Domain name: %v", err)
+	}
+	if errs := validation.IsValidLabelValue(adopted.Labels[domainPeerLabel]); len(errs) != 0 {
+		t.Fatalf("DomainPeer label = %q, not a valid label value: %v", adopted.Labels[domainPeerLabel], errs)
+	}
+	if adopted.Labels[domainPeerLabel] != utils.ParentLabelValue(domainName) {
+		t.Fatalf("DomainPeer label = %q, want %q", adopted.Labels[domainPeerLabel], utils.ParentLabelValue(domainName))
+	}
+	// The Domain is still the provable owner, so the real name stays recoverable
+	// even though the label only carries a digest.
+	if owner := metav1.GetControllerOf(&adopted); owner == nil || owner.Name != domainName {
+		t.Fatalf("DomainPeer has no controller reference to the Domain: %#v", owner)
+	}
+
+	// The next pass has to recognise the peer it just stamped through the same
+	// field index, or it would delete a peer that is still in use.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	var peers rlarkv1alpha1.DomainPeerList
+	if err := cl.List(context.Background(), &peers); err != nil {
+		t.Fatal(err)
+	}
+	if len(peers.Items) != 1 {
+		t.Fatalf("second reconcile left %d DomainPeers, want 1", len(peers.Items))
 	}
 }
 
@@ -393,7 +525,7 @@ func TestReconcileSkipsPodWithoutNetworkStatus(t *testing.T) {
 }
 
 func TestReconcileListsOnlyPodsInDomain(t *testing.T) {
-	certPEM, keyPEM := validCertPEM(t)
+	certPEM, keyPEM := validCertPEM(t, "domain-a")
 	domain := &rlarkv1alpha1.Domain{
 		ObjectMeta: metav1.ObjectMeta{Name: "domain-a"},
 		Spec:       rlarkv1alpha1.DomainSpec{CIDR: "10.244.0.0/29"},
@@ -653,7 +785,7 @@ func TestReconcile_RealWorldDirtyData(t *testing.T) {
 		ns1        = "rlark-zhengxing-poc"
 		ns2        = "rlark-zhengxing-vc-dddgjjrejazrzyik"
 	)
-	certPEM, keyPEM := validCertPEM(t)
+	certPEM, keyPEM := validCertPEM(t, domainName)
 
 	domain := &rlarkv1alpha1.Domain{
 		ObjectMeta: metav1.ObjectMeta{Name: domainName},

@@ -97,3 +97,18 @@ func (b *PostgresBackend) Delete(ctx context.Context, kind, namespace, name stri
 
 	return store.Delete(ctx, namespace, name)
 }
+
+// HealthProbe executes a real PingContext against PostgreSQL. This is the only
+// reliable way to distinguish "the DB is alive but rejected our query" from
+// "the DB is unreachable". The previous implementation fell back to List("", ...)
+// which Postgres answers with "unsupported resource kind" — a validation error
+// that was then classified as healthy even when the DB was actually unreachable.
+//
+// Returns nil on success or an error wrapping the ping failure.
+func (b *PostgresBackend) HealthProbe(ctx context.Context) error {
+	// bun.DB.PingContext delegates to the underlying sql.DB.PingContext which
+	// opens a connection and executes a simple no-op query, so a network-level
+	// failure surfaces directly instead of being masked by business logic
+	// validation errors.
+	return b.db.PingContext(ctx)
+}

@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"time"
@@ -15,6 +16,23 @@ import (
 
 // Sign signs the input.
 func Sign(ca *Data, signType string, meta map[string]string) (*Data, error) {
+	return sign(ca, signType, meta, nil)
+}
+
+// SignIdentity issues the canonical purpose-specific identity format. Legacy
+// Sign remains available for compatibility fixtures, not production issuance.
+func SignIdentity(ca *Data, identity Identity) (*Data, error) {
+	if err := identity.Validate(); err != nil {
+		return nil, err
+	}
+	format := "x509"
+	if identity.Profile == "domain" || identity.Profile == "ssh-guest" {
+		format = "ssh"
+	}
+	return sign(ca, format, nil, &identity)
+}
+
+func sign(ca *Data, signType string, meta map[string]string, identity *Identity) (*Data, error) {
 	leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, fmt.Errorf("generate private key: %w", err)
@@ -37,7 +55,15 @@ func Sign(ca *Data, signType string, meta map[string]string) (*Data, error) {
 			PublicKey:    leafKey.Public(),
 			SubjectKeyId: []byte(uuid.NewString()),
 		}
-		SetX509CertMeta(template, meta)
+		if identity == nil {
+			SetX509CertMeta(template, meta)
+		} else {
+			data, err := json.Marshal(identity)
+			if err != nil {
+				return nil, err
+			}
+			template.ExtraExtensions = []pkix.Extension{{Id: identityX509OID, Value: data}}
+		}
 		certPEM, err = ca.SignX509Certificate(template)
 		if err != nil {
 			return nil, fmt.Errorf("sign x509 certificate: %w", err)
@@ -58,7 +84,15 @@ func Sign(ca *Data, signType string, meta map[string]string) (*Data, error) {
 			ValidBefore:     uint64(time.Now().Add(365 * 24 * time.Hour).Unix()),
 			Permissions:     gossh.Permissions{},
 		}
-		SetSSHCertMeta(template, meta)
+		if identity == nil {
+			SetSSHCertMeta(template, meta)
+		} else {
+			data, err := json.Marshal(identity)
+			if err != nil {
+				return nil, err
+			}
+			template.Extensions = map[string]string{identitySSHExtKey: string(data)}
+		}
 		certPEM, err = ca.SignSSHCertificate(template)
 		if err != nil {
 			return nil, fmt.Errorf("sign SSH certificate: %w", err)

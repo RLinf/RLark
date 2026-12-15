@@ -28,6 +28,9 @@ import (
 //
 // ClusterStatus reports the controller's current observation of a data-plane cluster.
 type ClusterStatusApplyConfiguration struct {
+	// Phase summarizes execution availability for ClusterAgent and management
+	// service health for NodeOnly, with durable lifecycle intent taking precedence.
+	// Online on NodeOnly never grants workload placement; Ready remains False.
 	Phase *rlarkiov1alpha1.ClusterPhase `json:"phase,omitempty"`
 	// ObservedGeneration is the metadata.generation observed by the Cluster
 	// controller the last time it finished a reconciliation. ClusterSpec's
@@ -47,7 +50,14 @@ type ClusterStatusApplyConfiguration struct {
 	// cordoned by spec.unschedulable. A ready Node under resource pressure is
 	// still counted here even though it is excluded from new placement.
 	ReadyNodes *int32 `json:"readyNodes,omitempty"`
-	// DegradedNodes is the number of connected Nodes that are not ready or report Degraded=True.
+	// ConnectedNodes counts authenticated connected nodes independently of
+	// execution readiness or administrator scheduling intent.
+	ConnectedNodes *int32 `json:"connectedNodes,omitempty"`
+	// HealthyServiceNodes counts connected NodeOnly services whose current,
+	// session-bound management observation is healthy and at most 30 seconds old.
+	HealthyServiceNodes *int32 `json:"healthyServiceNodes,omitempty"`
+	// DegradedNodes counts connected Nodes that are not ready or report Degraded=True
+	// in ClusterAgent mode; in NodeOnly it counts connected services without fresh healthy reports.
 	DegradedNodes *int32 `json:"degradedNodes,omitempty"`
 	// DisconnectedNodes is the number of Nodes whose AgentConnected condition is not True.
 	DisconnectedNodes *int32 `json:"disconnectedNodes,omitempty"`
@@ -55,6 +65,9 @@ type ClusterStatusApplyConfiguration struct {
 	UnschedulableNodes *int32 `json:"unschedulableNodes,omitempty"`
 	// DominantFailureReason is the most frequent reason among unavailable candidate Nodes.
 	DominantFailureReason *string `json:"dominantFailureReason,omitempty"`
+	// Conditions includes AccessReady for management access separately from Ready
+	// for workload execution. NodeOnly AgentConnected is Unknown with reason
+	// ClusterAgentNotApplicable; no Cluster Agent heartbeat is fabricated.
 	// Conditions records the structured conclusions of the Cluster controller,
 	// which is their only writer. Ready and Degraded are independent dimensions:
 	// a cluster that lost part of its capacity reports Ready=True together with
@@ -123,6 +136,22 @@ func (b *ClusterStatusApplyConfiguration) WithOnlineNodes(value int32) *ClusterS
 // If called multiple times, the ReadyNodes field is set to the value of the last call.
 func (b *ClusterStatusApplyConfiguration) WithReadyNodes(value int32) *ClusterStatusApplyConfiguration {
 	b.ReadyNodes = &value
+	return b
+}
+
+// WithConnectedNodes sets the ConnectedNodes field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ConnectedNodes field is set to the value of the last call.
+func (b *ClusterStatusApplyConfiguration) WithConnectedNodes(value int32) *ClusterStatusApplyConfiguration {
+	b.ConnectedNodes = &value
+	return b
+}
+
+// WithHealthyServiceNodes sets the HealthyServiceNodes field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the HealthyServiceNodes field is set to the value of the last call.
+func (b *ClusterStatusApplyConfiguration) WithHealthyServiceNodes(value int32) *ClusterStatusApplyConfiguration {
+	b.HealthyServiceNodes = &value
 	return b
 }
 

@@ -32,6 +32,11 @@ import {
 import { buildNodeWorkloads } from "../utils/nodeWorkloads";
 import { nodeConnectionState } from "../utils/nodeState";
 import {
+  isNodeOnlyCluster,
+  clusterManagementLabel,
+  clusterAccessLabel,
+} from "../utils/clusterManagement";
+import {
   ColumnFilterButton,
   MetricCard,
   PageToolbar,
@@ -140,9 +145,10 @@ function aggregateClusterNodes(
     ...cluster,
     type: cluster.type || inferredType,
     totalNodes,
+    nodeServiceOnly: isNodeOnlyCluster(cluster),
     offlineNodes: Math.max(
       0,
-      totalNodes - (cluster.readyNodes ?? cluster.onlineNodes),
+      totalNodes - (cluster.connectedNodes ?? cluster.onlineNodes),
     ),
     cloudNodes: categories.cloud,
     embodiedNodes: categories.edge,
@@ -184,6 +190,8 @@ function normalizeClusterSummary(
     onlineNodes,
     offlineNodes,
     readyNodes: cluster.readyNodes ?? onlineNodes,
+    connectedNodes: cluster.connectedNodes,
+    nodeServiceOnly: isNodeOnlyCluster(cluster),
     degradedNodes: cluster.degradedNodes ?? 0,
     disconnectedNodes: cluster.disconnectedNodes ?? 0,
     unschedulableNodes: cluster.unschedulableNodes ?? 0,
@@ -560,7 +568,9 @@ export function ClusterManagementPage({
     const visibleDetailNodes = detailNodes;
     const onlineRate = selectedCluster.totalNodes
       ? Math.round(
-          (selectedCluster.onlineNodes / selectedCluster.totalNodes) * 100,
+          ((selectedCluster.connectedNodes ?? selectedCluster.onlineNodes) /
+            selectedCluster.totalNodes) *
+            100,
         )
       : 0;
     return (
@@ -585,8 +595,16 @@ export function ClusterManagementPage({
               <CloudCog size={24} />
             </span>
             <div>
-              <small>{selectedCluster.type || (zh ? "集群" : "Cluster")}</small>
+              <small>
+                {clusterManagementLabel(selectedCluster, zh)} ·{" "}
+                {selectedCluster.type || (zh ? "集群" : "Cluster")}
+              </small>
               <h2>{selectedCluster.name}</h2>
+              <small>
+                {Object.entries(selectedCluster.nodeRuntimeCounts ?? {})
+                  .map(([kind, count]) => `${kind} × ${count}`)
+                  .join(" · ")}
+              </small>
               <p>
                 <MapPin size={13} />
                 {[selectedCluster.region, selectedCluster.location]
@@ -597,6 +615,18 @@ export function ClusterManagementPage({
             </div>
           </div>
           <ClusterStatus phase={selectedCluster.phase} zh={zh} />
+          {selectedCluster.nodeServiceOnly && (
+            <small>
+              {zh
+                ? `${clusterAccessLabel(selectedCluster, zh)} · Cluster Agent 不适用 · 未配置任务执行能力`
+                : `${clusterAccessLabel(selectedCluster, zh)} · Cluster Agent not applicable · Workload execution is not configured`}
+            </small>
+          )}
+          {!selectedCluster.nodeServiceOnly && (
+            <small>
+              Cluster Agent: {clusterAccessLabel(selectedCluster, zh)}
+            </small>
+          )}
         </section>
 
         <section className="cluster-detail-metrics">
@@ -605,14 +635,14 @@ export function ClusterManagementPage({
             tone="blue"
             label={zh ? "节点总数" : "Nodes"}
             value={`${selectedCluster.totalNodes}`}
-            note={`${selectedCluster.readyNodes ?? selectedCluster.onlineNodes} ${zh ? "可调度就绪" : "schedulable ready"}`}
+            note={`${selectedCluster.connectedNodes ?? selectedCluster.onlineNodes} ${zh ? "节点已连接" : "nodes connected"} · ${selectedCluster.readyNodes ?? selectedCluster.onlineNodes} ${zh ? "执行就绪" : "execution ready"}`}
           />
           <MetricCard
             icon={Activity}
             tone="mint"
-            label={zh ? "可用率" : "Availability"}
+            label={zh ? "节点连接率" : "Node connection rate"}
             value={`${onlineRate}%`}
-            note={`${selectedCluster.readyNodes ?? selectedCluster.onlineNodes}/${selectedCluster.totalNodes}`}
+            note={`${selectedCluster.connectedNodes ?? selectedCluster.onlineNodes}/${selectedCluster.totalNodes}`}
           />
           <MetricCard
             icon={Network}
@@ -625,8 +655,20 @@ export function ClusterManagementPage({
             icon={Bot}
             tone="purple"
             label={zh ? "运行任务" : "Running jobs"}
-            value={`${selectedCluster.runningJobs}`}
-            note={zh ? "任务状态统计" : "From task status"}
+            value={
+              selectedCluster.nodeServiceOnly
+                ? "—"
+                : `${selectedCluster.runningJobs}`
+            }
+            note={
+              selectedCluster.nodeServiceOnly
+                ? zh
+                  ? "未采集工作负载"
+                  : "Workloads are not observed"
+                : zh
+                  ? "任务状态统计"
+                  : "From task status"
+            }
           />
         </section>
 
@@ -657,7 +699,9 @@ export function ClusterManagementPage({
           />
         </section>
 
-        {adminMode && <DataPlaneNodesPanel cluster={selectedCluster} zh={zh} />}
+        {adminMode && !selectedCluster.nodeServiceOnly && (
+          <DataPlaneNodesPanel cluster={selectedCluster} zh={zh} />
+        )}
       </div>
     );
   }
@@ -730,7 +774,11 @@ export function ClusterManagementPage({
               const delistOrDeleteDisabled =
                 drainDisabled || cluster.runningJobs !== 0;
               const rate = cluster.totalNodes
-                ? Math.round((cluster.onlineNodes / cluster.totalNodes) * 100)
+                ? Math.round(
+                    ((cluster.connectedNodes ?? cluster.onlineNodes) /
+                      cluster.totalNodes) *
+                      100,
+                  )
                 : 0;
               return (
                 <div
@@ -759,13 +807,21 @@ export function ClusterManagementPage({
                     </span>
                   </span>
                   <span className="cluster-type-chip">
+                    {clusterManagementLabel(cluster, zh)} ·{" "}
                     {clusterTypeLabel(cluster.type, zh)}
                     {cluster.agentNamespaceConflict &&
                       (zh ? " · 命名空间冲突" : " · Namespace conflict")}
                   </span>
                   <strong>{cluster.totalNodes}</strong>
-                  <span>{cluster.onlineNodes}</span>
-                  <span>{cluster.offlineNodes}</span>
+                  <span>{cluster.connectedNodes ?? cluster.onlineNodes}</span>
+                  <span>
+                    {cluster.connectedNodes === undefined
+                      ? cluster.offlineNodes
+                      : Math.max(
+                          0,
+                          cluster.totalNodes - cluster.connectedNodes,
+                        )}
+                  </span>
                   <span className="cluster-list-rate">
                     <i>
                       <b style={{ width: `${rate}%` }} />
@@ -773,7 +829,7 @@ export function ClusterManagementPage({
                     <small>{rate}%</small>
                   </span>
                   <ClusterStatus phase={cluster.phase} zh={zh} />
-                  {adminMode ? (
+                  {adminMode && !cluster.nodeServiceOnly ? (
                     <span
                       className="cluster-actions"
                       ref={

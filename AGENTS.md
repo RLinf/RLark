@@ -58,12 +58,51 @@ A change is not complete when the code and tests pass but relevant documentation
 
 ---
 
+## Documentation layering
+
+Each fact has exactly one authoritative location; every other place links to it. Write every page in **state-form language** that describes current behavior. Change-form language is not allowed: no MR/PR numbers, no self-referential notes such as "corrects previously stale documentation", no lists of specific test function names, no "previously … now …" comparisons.
+
+Every page under `apps/rlark/docs/` belongs to exactly one layer. The layers below are exhaustive; a new page that fits none of them does not yet have a place in the documentation set.
+
+- **Overview** (`docs/index.md`, `docs/overview/**`): positioning, supported-capability matrix, and maturity. Navigation and scope only; no contracts and no procedures.
+- **Concepts** (`docs/concepts.md`): the vocabulary of resources and capabilities. What each noun means, which fields and states a reader must understand to use it, and how the nouns relate to each other. Organized one entry per concept; no component topology, no cross-component data flow, no executable commands.
+- **Architecture** (`docs/architecture.md`): component topology and the contracts between components. Each component entry answers five questions -- what it is, what it does, where its responsibility ends, who it interacts with, and where to read further (package README, guide, or reference) -- and stops there. No detailed call sequences, no internal state machines, no technology comparisons, no compatibility handling, no per-concept field catalogues, no inline `*.go` paths, no inline environment-variable semantics, no inline port numbers, no root cause of a single defect. Architecture diagrams show components, resources, responsibilities, and interaction direction only; they contain no internal function names, no full request payloads, no concrete ports, no backoff parameters, and no step-by-step authentication flows.
+- **Design principles** (`docs/developer-guide/design-principles.md`): the rules new code must satisfy and the rationale for each. Numbered rules and the procedure for applying a rule belong here; component descriptions do not.
+- **Package READMEs** (`apps/*/pkg/**/README.md`): implementation detail -- mechanisms, concrete interaction contracts, design choices with their trade-offs, limitations, and failure/recovery behavior. Use the sections Scope, Package map, Interactions and contracts, Key mechanisms, Design choices, Failure and recovery, Dependency direction, and Adding or changing an implementation (which includes the tests to run); omit a section that does not apply. A mechanism spanning several packages is documented in the nearest common parent package that fully owns it; child packages describe only their own part and link to it, and such a mechanism does not move back up to the architecture page. The English README.md is authoritative; the Chinese `README.zh-CN.md` beside it states its scope and links to the English page -- it may be a summary or a full translation, but must not describe a different contract.
+- **Administrator guide** (`docs/admin-guide/**`, `docs/deployment.md`): operational consequences and the procedures that produce them -- what an operator observes, decides, runs, and recovers from. Implementation mechanism belongs in the package README; this layer links to it instead of restating it.
+- **User documentation** (`docs/quickstart.md`, `docs/user-guide/**`): what a user can execute.
+- **Reference** (`docs/api/**`, `docs/reference/**`): contracts a reader looks up rather than reads end to end. The authoritative artifact -- `docs/api/swagger.yaml`, the generated `docs/reference/crd.md`, and the CLI and configuration tables -- is the source of truth. A reference page groups and links that artifact and records only the contracts the artifact cannot express.
+- **Contributor guide** (the remaining `docs/developer-guide/**` pages): how to build, test, debug, and extend the project locally. Procedures belong here; component contracts do not.
+
+Content placement rules:
+
+- A passage that serves two layers is split between them, not kept whole in one layer. An externally visible contract stays in its reference page even when it is very specific; it is not pushed down into a package README.
+- Moving content down a layer always includes four steps: migrate the content, slim the original location, add an entry link from the upper layer, and handle old links. Limitations, compatibility notes, security warnings, and failure/recovery guidance must survive the move.
+- Distinguish current implementation, preview capability, planned capability, and target principle. Do not state design intent as behavior the code already guarantees, and avoid unverified absolute claims such as "always safe" or "never blocks".
+
+Bilingual policy is layered, not uniform:
+
+- User-facing pages (`quickstart.md`, `user-guide/**`, `admin-guide/**`, `api/**`, `index.md`, `overview/**`, `architecture.md`, `concepts.md`) are fully equivalent in English and Chinese.
+- Deep developer pages (`developer-guide/runtime-provider.md`, `developer-guide/api-conventions.md`, `developer-guide/design-principles.md`, `reference/crd.md`) keep the English page authoritative; the Chinese page is a summary of scope, key conclusions, and capability boundaries that links to the English page.
+
+Link and navigation rules:
+
+- Link from the docs tree to files outside it (`AGENTS.md`, `CONTRIBUTING.md`, `pkg/**/README.md`) with the absolute URL `https://github.com/RLinf/RLark/blob/main/...`; relative paths break `mkdocs build --strict`.
+- Chinese pages use in-site links without a fragment, because MkDocs slugification drops non-ASCII characters.
+- Every new `docs/**/*.md` page must be added to `nav:` in `apps/rlark/mkdocs.yml` with a matching `nav_translations:` entry. Chinese pages are mapped automatically by `mkdocs-static-i18n` and must not appear in `nav:`.
+- Run `make check-docs-nav` alongside `mkdocs build --strict`. The build only verifies that `nav:` entries resolve; the check also fails on pages that exist but are unreachable from `nav:` and on Chinese pages without an English counterpart. Exempt a page only through an explicit, justified entry in `NAV_EXEMPT_PAGES` in `hack/check-docs-nav.py`.
+
+---
+
 ## Code structure
 
 - **`api/`** -- CRD type definitions (`rlinf.io/v1alpha1`), generated Kubernetes clients (`kubeclients/`), manifests, and generation scripts. Treat `api/rlark.io/v1alpha1/groupversion_info.go` as the authoritative registered type list.
 - **`apps/rlark/`** -- Main Go project (control plane + data plane agents):
   - `cmd/` -- Service, CLI, tooling, and generation entry points. Check this directory and `apps/rlark/Makefile` for the current set and default build targets.
-  - `pkg/` -- Implementation packages for control-plane services, agents, networking, authentication, persistence, tenancy, distribution, remote access, logging, metrics, administration, and shared utilities. This list is intentionally non-exhaustive; the directory is authoritative.
+  - `pkg/` -- Implementation packages for core control-plane services, agents, networking, authentication, persistence, tenancy, distribution, remote access, logging, metrics, shared deployment configuration, and shared utilities. This list is intentionally non-exhaustive; the directory is authoritative.
+- **`apps/rlark-gateway/`** -- Independent Gateway Go module: command, REST routing and handlers, storage API, and restore orchestration. Depends on shared core contracts, not administration execution.
+- **`apps/rlarkadm/`** -- Independent administration Go module: install/uninstall/upgrade, deployment component assembly, operator-only `rlarkctl`, and the `rlark-upgrade` worker. Shared `DeployConfig` definitions and validation remain in `apps/rlark/pkg/deployment`; component callbacks and execution belong here. Core packages must not import either extracted application.
+- App Dockerfiles build app-only images (`rlark`, `rlark-gateway`, `rlarkadm`); the administration image contains `rlarkadm`, `rlarkctl`, and `rlark-upgrade`. Upgrade Jobs explicitly run `/usr/local/bin/rlark-upgrade`; no multi-app compatibility image is built. `.github/workflows/docker-image.yml` is the reusable CI/release image build workflow.
 - **`apps/embodied-runtime/`** -- Device plugins and controllers for camera, ROS, and ROS 2 integrations, plus supporting initialization, webhook, networking, protocol, and CLI packages. Check its `cmd/`, `pkg/`, and Makefile for the current component set.
 - **`apps/rlark-ui/`** -- Frontend management UI: React + TypeScript + Vite. Nginx serves static files and proxies `/api/` to Gateway.
 - **`sdks/embodied-runtime-go/`** -- Go SDK for embodied-runtime gRPC stubs.
@@ -117,6 +156,10 @@ make -C apps/rlark controller-manager
 make -C apps/rlark agent
 make -C apps/rlark network-sidecar
 make -C apps/rlark rlarkadm
+
+# Independent app builds (output under each app's bin/)
+make -C apps/rlark-gateway build
+make -C apps/rlarkadm build
 
 # Build embodied-runtime
 make -C apps/embodied-runtime build

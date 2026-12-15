@@ -5,6 +5,122 @@ All notable changes to RLark will be documented in this file.
 This file is maintained by hand. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-15
+
+Maintenance release. Adds node-bound execution and shared execution control to the data plane, introduces a
+Domain-dedicated CA, and separates the Gateway and administration applications into their own modules and
+container images. Deployments built from the 0.1.0 single `rlark` image must switch to the per-component image
+coordinates described under Installation.
+
+### Added
+
+- **Shared execution control and node-bound Pods** — Tasks now compile into node-bound `UniversalPod` objects
+  reconciled by a shared execution control layer, replacing per-workload ad-hoc placement.
+- **Batch Jobs** — a Job can run as a one-shot batch workload in addition to a long-running service; on
+  Kubernetes versions without native sidecar support the runtime sends `SIGTERM` to batch containers instead
+  of relying on init-container ordering.
+- **Domain-dedicated CA** — a Domain can carry its own certificate authority with emergency revocation and
+  normalized certificate usage.
+- **Node labels and annotations management** — node metadata is managed in explicit layers, and Docker and Raw
+  node services can attach through the same path.
+- **Internal observability** — additional control-plane and agent instrumentation.
+
+### Changed
+
+- **Modular application split** — `rlark-gateway` and `rlarkadm` are now independent Go modules with their own
+  `Dockerfile` and image. The `rlark` image is core-only and no longer contains the `gateway` or `rlarkadm`
+  binaries. The Helm charts default `images.gateway` to `rlark-gateway`; the administration image is supplied
+  per upgrade through the `image` field of an `UpgradeJob`.
+- **Release matrix** — the release workflow publishes five images instead of three:
+  `rlark`, `rlark-gateway`, `rlarkadm`, `rlark-ui`, and `embodied-runtime`. Binary archives still carry all
+  seven binaries.
+- **Chart versions** — `rlark-control-plane` and `rlark-data-plane` are `0.1.1`, `appVersion` `0.1.1`.
+
+### Fixed
+
+- Cluster name validation now rejects invalid names at creation time.
+- Domain reconciliation respects ownership and boundary rules instead of mutating foreign resources.
+- NodeServer publishes its socket through the expected path.
+- Controller manager liveness and management endpoint behavior.
+- Image pull progress no longer emits idle or repeated noise.
+- FUSE mounts accept the `allow-other` option.
+- `rlarkadm` DaemonSet no longer emits duplicate environment variables.
+- Placement errors are surfaced with CRD validation instead of being silently ignored.
+- Long Domain names no longer produce invalid label values.
+- Chart-rendered server address is correct for in-cluster access.
+- Pod log endpoints no longer apply a tenant check ahead of tenant support.
+
+### Known limitations and supported scope
+
+- **The API is pre-1.0.** `rlinf.io/v1alpha1` may change incompatibly in any release before 1.0, including
+  field removals and changed status or condition semantics. Pin versions and review this file before
+  upgrading.
+- The Kubernetes workload runtime is preview maturity. Docker and Raw workload runtimes remain unimplemented;
+  node services for those types are reachable but no workload path uses them.
+- `--node-startup=managed` is not implemented.
+
+### Installation
+
+#### Binary archives
+
+Each archive contains the seven `rlark` binaries: `server`, `controller-manager`, `gateway`, `agent`,
+`network-sidecar`, `rlarkadm`, and `rlark-tools`.
+
+| Archive                        | Platform      |
+| ------------------------------ | ------------- |
+| `rlark_linux_amd64.tar.gz`     | Linux x86_64  |
+| `rlark_linux_arm64.tar.gz`     | Linux arm64   |
+| `rlark_darwin_amd64.tar.gz`    | macOS x86_64  |
+| `rlark_darwin_arm64.tar.gz`    | macOS arm64   |
+
+#### Verifying downloads
+
+The release includes a `checksums.txt` file. Download it next to the archives and verify them:
+
+```bash
+# Linux
+sha256sum -c checksums.txt
+
+# macOS
+shasum -a 256 -c checksums.txt
+```
+
+#### Container images
+
+```text
+ghcr.io/rlinf/rlark:v0.1.1
+ghcr.io/rlinf/rlark-gateway:v0.1.1
+ghcr.io/rlinf/rlarkadm:v0.1.1
+ghcr.io/rlinf/rlark-ui:v0.1.1
+ghcr.io/rlinf/embodied-runtime:v0.1.0
+```
+
+Each image manifest includes `linux/amd64` and `linux/arm64`. `embodied-runtime` follows its own version line
+and is not re-released with each `rlark` version.
+
+#### Upgrading from 0.1.0
+
+The `rlark` image no longer contains the `gateway` or `rlarkadm` binaries. Set the gateway and UI images
+explicitly instead of relying on a single image:
+
+```yaml
+images:
+  gateway: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controllerManager: ghcr.io/rlinf/rlark:v0.1.1
+  server: ghcr.io/rlinf/rlark:v0.1.1
+  ui: ghcr.io/rlinf/rlark-ui:v0.1.1
+```
+
+An `UpgradeJob` runs `rlark-upgrade` from the `rlarkadm` image; set its `image` field to
+`ghcr.io/rlinf/rlarkadm:v0.1.1`.
+
+#### Not included in this release
+
+- No separately published Helm chart artifact. Use `rlarkadm` with a deploy config, or the example manifests
+  under `apps/rlark/docs/examples/`.
+- No standalone binary archive for embodied-runtime. Consume it through the
+  `ghcr.io/rlinf/embodied-runtime:v0.1.0` container image.
+
 ## [0.1.0] - 2026-11-25
 
 First public release of RLark, a cross-cluster embodied intelligence cloud-native platform. RLark spans

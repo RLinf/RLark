@@ -18,6 +18,8 @@ import {
   domainsApi,
   nodesApi,
   systemConfigApi,
+  sshKeysApi,
+  jobsApi,
 } from "../dist/test/backend.js";
 
 function storage() {
@@ -28,6 +30,41 @@ function storage() {
     removeItem: (key) => values.delete(key),
   };
 }
+
+test("SSH key deletion supports stable IDs and legacy indices", async () => {
+  globalThis.sessionStorage = storage();
+  globalThis.window = { dispatchEvent() {} };
+  const paths = [];
+  globalThis.fetch = async (input, init) => {
+    paths.push(String(input));
+    assert.equal(init.method, "DELETE");
+    return new Response(null, { status: 200 });
+  };
+  await sshKeysApi.remove("alice", "sk-42");
+  await sshKeysApi.remove("alice", 0);
+  assert.deepEqual(paths, ["/api/v1/ssh-user-keys/sk-42?user=alice", "/api/v1/ssh-user-keys/0?user=alice"]);
+});
+
+test("Job start returns the synchronous result without polling or automatic retries", async () => {
+  globalThis.sessionStorage = storage();
+  globalThis.window = { dispatchEvent() {} };
+  let calls = 0;
+  let fail = true;
+  globalThis.fetch = async (input, init) => {
+    calls++;
+    assert.equal(String(input), "/api/v1/rlinf.io/v1alpha1/jobs/job/start");
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.get("Idempotency-Key"), null);
+    if (fail) { fail = false; throw new Error("transport lost"); }
+    return new Response(JSON.stringify({ metadata: { name: "job" } }), { status: 200 });
+  };
+  await assert.rejects(jobsApi.setStopped("job", false), /transport lost/);
+  assert.equal(calls, 1);
+  const response = await jobsApi.setStopped("job", false);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { metadata: { name: "job" } });
+  assert.equal(calls, 2);
+});
 
 test("request attaches the JWT and preserves headers", async () => {
   globalThis.sessionStorage = storage();

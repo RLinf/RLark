@@ -10,9 +10,11 @@ import (
 	_ "net/http/pprof" // 注册 /debug/pprof 到 DefaultServeMux
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	rlarkmetrics "github.com/rlinf/rlark/apps/rlark/pkg/metrics"
 	"github.com/rlinf/rlark/apps/rlark/pkg/network/nodeserver"
 	"github.com/rlinf/rlark/apps/rlark/pkg/network/tun"
 )
@@ -146,12 +148,15 @@ func (s *Sidecar) Run(ctx context.Context) error {
 	// ─── 3.5 启动 metrics/pprof HTTP server ───
 	if s.config.MetricsListenAddress != "" {
 		mux := http.DefaultServeMux
-		mux.Handle("/metrics", promhttp.Handler())
+		mux.Handle("/metrics", promhttp.HandlerFor(
+			prometheus.Gatherers{prometheus.DefaultGatherer, rlarkmetrics.Registry},
+			promhttp.HandlerOpts{},
+		))
 		metricsServer := &http.Server{Addr: s.config.MetricsListenAddress, Handler: mux}
 		go func() {
 			logger.Info("Metrics/pprof listening", "address", s.config.MetricsListenAddress)
 			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logger.Error(nil, "Metrics server stopped", "err", err)
+				logger.Error(err, "Metrics server stopped")
 			}
 		}()
 		defer func() {
@@ -166,7 +171,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		hs := newHostsSyncer(s.transport, s.config.HostsFile, s.config.HostsSyncInterval)
 		go func() {
 			if err := hs.Run(ctx); err != nil {
-				logger.Error(nil, "Hosts syncer stopped", "err", err)
+				logger.Error(err, "Hosts syncer stopped")
 			}
 		}()
 		logger.Info("Hosts sync started",
@@ -178,11 +183,11 @@ func (s *Sidecar) Run(ctx context.Context) error {
 	// ─── 5. 等待任一组件退出 ───
 	select {
 	case err := <-proxyErr:
-		logger.Error(nil, "Proxy stopped", "err", err)
+		logger.Error(err, "Proxy stopped")
 		cancel()
 		return err
 	case err := <-tunErr:
-		logger.Error(nil, "TUN client stopped", "err", err)
+		logger.Error(err, "TUN client stopped")
 		cancel()
 		return err
 	case <-ctx.Done():
@@ -237,7 +242,7 @@ func (s *Sidecar) waitForPodIPInfo(ctx context.Context) (*nodeserver.PodIPInfo, 
 		}
 
 		logger.Info("Failed to get pod IP from nodeserver, retrying",
-			"err", err,
+			"error", err,
 			"backoff", backoff,
 		)
 

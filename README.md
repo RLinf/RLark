@@ -69,6 +69,8 @@ Repository-specific references remain available alongside the code:
 |-----------|-------------|
 | [Embodied Runtime](apps/embodied-runtime/README.md) | Robot (ROS) and camera hardware management on edge nodes |
 | [Web UI](apps/rlark-ui/README.md) | Frontend management console |
+| [Gateway](apps/rlark-gateway/README.md) | Independent REST API application |
+| [Administration](apps/rlarkadm/README.md) | Independent deployment and upgrade tools |
 | [Python SDK](sdks/embodied-runtime-python/README.md) | Python client for robot/camera gRPC services |
 | [Go SDK](sdks/embodied-runtime-go/README.md) | Go client for embodied-runtime gRPC stubs |
 | [Proto Definitions](proto/embodied-runtime/README.md) | gRPC service definitions for embodied-runtime |

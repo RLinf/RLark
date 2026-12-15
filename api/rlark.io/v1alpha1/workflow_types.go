@@ -39,6 +39,10 @@ func (s *WorkflowJobStatus) SetMessage(m string) { s.Message = m }
 
 type WorkflowStatus struct {
 	Phase WorkflowPhase `json:"phase,omitempty"`
+	// LastStatusChangeTime 记录 Workflow status phase 最近一次变更的时间。
+	// 与 Node / Job status.LastStatusChangeTime 语义一致，用于
+	// phase_duration_seconds 指标计算阶段耗时。
+	LastStatusChangeTime *metav1.Time `json:"lastStatusChangeTime,omitempty"`
 	// ObservedGeneration 是 Workflow 控制器最近一次完成调谐时所观测到的
 	// metadata.generation。它是控制器契约而非 API Server 保证：消费者在读取
 	// phase / conditions 之前，应比较本字段与 metadata.generation 以识别过期状态。

@@ -40,12 +40,12 @@ kind: DeployConfig
 plane: control
 kubernetes:
   kubeconfig: ~/.kube/config
-  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
-  server-image: ghcr.io/rlinf/rlark:v0.1.0
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
+  server-image: ghcr.io/rlinf/rlark:v0.1.1
   kcp-image: kcp:v0.30.0
   postgresql-image: postgres:15
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
   storage:
     type: pvc
     storage-class: ""
@@ -112,4 +112,13 @@ curl --fail http://localhost:8080/
 
 Gateway has no dedicated health route; use its Deployment readiness and logs.
 
-For Controller Manager, `/healthz` only reports process liveness and never probes external dependencies, while `/readyz` fails until the informer caches have synced. A Controller Manager that is live but not ready is still warming its caches, not broken.
+For Controller Manager, `/readyz` fails until the informer caches have synced, so a Controller Manager that is live but not ready is warming its caches rather than broken. `/healthz` reports process liveness together with management API reachability: a background probe queries the management API `/version` every 15 seconds and the endpoint fails once the management API has stayed unreachable for longer than `--management-unreachable-grace-period` (default `5m`; `0` disables the check). The grace period absorbs management API restarts and leader-election churn, while a sustained outage fails the liveness probe and the kubelet restarts the container. Both `rlarkadm` and the Helm chart declare `/healthz` as the liveness probe and `/readyz` as the readiness probe on the Controller Manager Deployment.
+
+The check makes a silent stall observable; it does not heal it. Controller Manager resolves the management API address from its kubeconfig once at startup and does not re-read the file while the process runs, and the kubeconfig is mounted from a ConfigMap with `subPath`, so the file inside the container keeps its content even after the ConfigMap is updated. A restarted container therefore reads the same stale address and fails liveness again, which surfaces as `Unhealthy` events, repeated restarts, and eventually `CrashLoopBackOff` instead of a process that stays up while reconciling nothing. Recovery stays operator-driven: redistribute the kubeconfig, then recreate the Pods so the new content is picked up.
+
+```bash
+kubectl rollout restart deployment/rlark-controller-manager -n rlark-system
+```
+
+!!! warning "kcp reissues its serving certificate on every restart"
+    In `management-api: kcp` deployments, the kubeconfig distributed to control-plane components addresses the kcp Pod IP: the kcp self-signed serving certificate carries only `localhost` and the current Pod IP in its SANs, and the kubeconfig CA data is that serving certificate itself. With external etcd the kcp Pod keeps no persistent volume for `/.kcp`, so a replacement Pod changes both the address and the CA. After any kcp Pod replacement, redistribute the kubeconfig and restart rlark-server, rlark-gateway, and rlark-controller-manager. A component still holding the previous kubeconfig logs repeated `dial tcp <previous-pod-ip>:6443: i/o timeout` errors and stops reconciling, which leaves Jobs in their last recorded phase while the console and Agents continue to work.

@@ -16,10 +16,10 @@ import (
 
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/kubernetes/podunit"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/environment"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/environment"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 

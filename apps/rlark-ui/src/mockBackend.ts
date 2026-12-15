@@ -4,7 +4,7 @@ import {
   type StorageClass,
 } from "./data";
 import type { CRDDomain, NodeEventEntry } from "./types";
-import type { CRDJob, CRDWorkflow } from "./crdModels";
+import type { CRDJob } from "./crdModels";
 import { buildMockCRDNodes } from "./utils/nodes";
 
 const nodes = buildMockCRDNodes();
@@ -284,33 +284,6 @@ domains.forEach((domain) => {
   };
 });
 
-const workflows: CRDWorkflow[] = [
-  {
-    apiVersion: "rlinf.io/v1alpha1",
-    kind: "Workflow",
-    metadata: {
-      name: "embodied-training-pipeline",
-      creationTimestamp: "2026-08-05T08:30:00Z",
-    },
-    spec: {
-      jobTemplates: jobs.map((job, index) => ({
-        name: job.metadata?.name,
-        dependencies: index === 0 ? [] : [jobs[index - 1].metadata?.name ?? ""],
-        spec: job.spec,
-      })),
-    },
-    status: {
-      phase: "Running",
-      startTime: "2026-08-05T08:30:00Z",
-      jobs: jobs.map((job) => ({
-        name: job.metadata?.name,
-        phase: job.status?.phase ?? "Pending",
-        message: "",
-      })),
-    },
-  },
-];
-
 const storageClasses: StorageClass[] = mockStorageClasses.map((item) => ({
   ...item,
 }));
@@ -538,25 +511,6 @@ export function installMockBackend() {
     }
     if (method === "GET" && path === "/api/v1/rlinf.io/v1alpha1/domains")
       return json({ items: domains });
-    if (method === "GET" && path === "/api/v1/rlinf.io/v1alpha1/workflows")
-      return json({ items: workflows });
-    if (
-      method === "PATCH" &&
-      path.startsWith("/api/v1/rlinf.io/v1alpha1/workflows/")
-    ) {
-      const name = decodeURIComponent(path.split("/").pop()!);
-      const workflow = workflows.find((item) => item.metadata?.name === name);
-      if (!workflow) return json({ error: "not found" }, 404);
-      const patch = await request.json();
-      if (typeof patch.spec?.suspended === "boolean") {
-        if (workflow.spec) workflow.spec.suspended = patch.spec.suspended;
-        workflow.status = {
-          ...workflow.status,
-          phase: patch.spec.suspended ? "Stopping" : "Running",
-        };
-      }
-      return json(workflow);
-    }
     if (method === "GET" && path === "/api/v1/storage/storageclass")
       return json({
         data: Object.fromEntries(storageClasses.map((item) => [item.id, item])),

@@ -77,7 +77,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 }
 
 func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controller.Result, error) {
-	logger := log.FromContext(ctx).WithValues("node", req.NamespacedName)
+	logger := log.FromContext(ctx).WithValues(
+		"controller", "node",
+		"resource", "Node",
+		"namespace", req.Namespace,
+		"name", req.Name,
+	)
 
 	var node rlarkv1alpha1.Node
 	if err := r.Get(ctx, req.NamespacedName, &node); err != nil {
@@ -89,6 +94,10 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 			}, nil
 		}
 		return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+	}
+
+	if node.DeletionTimestamp == nil && (node.Spec.Runtime.Type == rlarkv1alpha1.AgentTypeDocker || node.Spec.Runtime.Type == rlarkv1alpha1.AgentTypeRaw) {
+		return r.reconcileServiceNode(ctx, &node)
 	}
 
 	// A terminating Node can no longer be undrained. Release the requests it
@@ -144,6 +153,18 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	lifecycleChanged := phase != before.Status.Phase || conditionsChanged || !slices.EqualFunc(node.Status.DrainOperations, before.Status.DrainOperations, func(a, b rlarkv1alpha1.NodeDrainOperationStatus) bool { return a == b })
 	if lifecycleChanged {
 		node.Status.LastStatusChangeTime = &metav1.Time{Time: now}
+		// Record phase-transition latency for workload metrics. fromPhase may
+		// be empty on the first observed phase; we skip the record when the
+		// controller has no prior transition time because we cannot derive a
+		// meaningful wall-clock duration.
+		if before.Status.LastStatusChangeTime != nil {
+			r.Shell.Metrics.ObservePhaseDuration(
+				"node",
+				string(before.Status.Phase),
+				string(phase),
+				now.Sub(before.Status.LastStatusChangeTime.Time),
+			)
+		}
 	}
 	// A renewal that moved forward is written even when nothing else changed,
 	// so an observer can tell a live Node from one whose state happens to be

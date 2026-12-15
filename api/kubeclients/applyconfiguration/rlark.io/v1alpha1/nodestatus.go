@@ -31,20 +31,25 @@ import (
 // NodeStatus separates Agent-observed facts from Node Controller-derived lifecycle
 // conclusions. Job and scheduler components consume this status read-only.
 //
-// NodeStatus has two writers, and each one writes a disjoint set of fields:
-//
+// Each writer owns a disjoint set of fields:
 // - The control-plane Node Controller owns Phase, Conditions, DrainOperations,
-// LastHeartbeatTime and LastStatusChangeTime. They are its conclusions about
-// the Agent heartbeat Lease and the facts reported by the data plane.
-// - The data-plane node-agent owns NodeInfo, Addresses, DiskPressure, Storage,
-// Capacity, Allocatable, Used, CapabilitySnapshot, ActiveWorkloads,
-// ObservedNodeLabels, PullProgress and Events. They are Node-local observations.
+// LastHeartbeatTime and LastStatusChangeTime.
+// - The data-plane observation writer owns Node-local facts, including
+// ObservedNodeLabels, ObservedNodeAnnotations, capability and workload observations.
+// - Backend metadata reconcilers own NodeLabelsStatus and NodeAnnotationsStatus.
 //
-// Both writers Patch the status with client.MergeFrom (no optimistic lock), so
-// concurrent writes merge deterministically and do not depend on write order.
-// That only holds while the ownership above is respected: a new field must be
-// assigned to exactly one writer and must never be written by both.
+// Writers patch only their owned fields. The label reconciler additionally uses
+// an optimistic lock to avoid publishing against a changed management object.
 type NodeStatusApplyConfiguration struct {
+	// NodeServiceSessionID is the Server-owned publication fence for node-only
+	// observations. It is a digest, never the credential or session token.
+	NodeServiceSessionID *string                                   `json:"nodeServiceSessionID,omitempty"`
+	AgentService         *NodeAgentServiceApplyConfiguration       `json:"agentService,omitempty"`
+	BackendObservation   *NodeBackendObservationApplyConfiguration `json:"backendObservation,omitempty"`
+	// NodeLabelsStatus is owned exclusively by the backend label reconciler.
+	NodeLabelsStatus *NodeLabelsStatusApplyConfiguration `json:"nodeLabelsStatus,omitempty"`
+	// NodeAnnotationsStatus is owned exclusively by the backend annotation reconciler.
+	NodeAnnotationsStatus *NodeAnnotationsStatusApplyConfiguration `json:"nodeAnnotationsStatus,omitempty"`
 	// Phase is a concise lifecycle summary calculated only by the Node Controller.
 	Phase *rlarkiov1alpha1.NodePhase `json:"phase,omitempty"`
 	// Conditions are calculated only by the Node Controller from desired state and Agent facts.
@@ -101,6 +106,11 @@ type NodeStatusApplyConfiguration struct {
 	// label set. Frontends and operator consoles should display
 	// ObservedNodeLabels, not metadata.labels.
 	ObservedNodeLabels map[string]string `json:"observedNodeLabels,omitempty"`
+	// ObservedNodeAnnotations is the backend annotation dictionary, never
+	// management metadata. Kubernetes reports native Node annotations except
+	// RLark's private ownership records. Docker/Raw report private Agent state.
+	// Absence means unobserved; an empty map means no observed annotations.
+	ObservedNodeAnnotations map[string]string `json:"observedNodeAnnotations,omitempty"`
 	// DrainOperations is the Node Controller's bounded summary of requested drain operations.
 	DrainOperations []NodeDrainOperationStatusApplyConfiguration `json:"drainOperations,omitempty"`
 	// PullProgress is node-agent-reported progress for in-flight image pulls.
@@ -113,6 +123,46 @@ type NodeStatusApplyConfiguration struct {
 // apply.
 func NodeStatus() *NodeStatusApplyConfiguration {
 	return &NodeStatusApplyConfiguration{}
+}
+
+// WithNodeServiceSessionID sets the NodeServiceSessionID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NodeServiceSessionID field is set to the value of the last call.
+func (b *NodeStatusApplyConfiguration) WithNodeServiceSessionID(value string) *NodeStatusApplyConfiguration {
+	b.NodeServiceSessionID = &value
+	return b
+}
+
+// WithAgentService sets the AgentService field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the AgentService field is set to the value of the last call.
+func (b *NodeStatusApplyConfiguration) WithAgentService(value *NodeAgentServiceApplyConfiguration) *NodeStatusApplyConfiguration {
+	b.AgentService = value
+	return b
+}
+
+// WithBackendObservation sets the BackendObservation field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BackendObservation field is set to the value of the last call.
+func (b *NodeStatusApplyConfiguration) WithBackendObservation(value *NodeBackendObservationApplyConfiguration) *NodeStatusApplyConfiguration {
+	b.BackendObservation = value
+	return b
+}
+
+// WithNodeLabelsStatus sets the NodeLabelsStatus field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NodeLabelsStatus field is set to the value of the last call.
+func (b *NodeStatusApplyConfiguration) WithNodeLabelsStatus(value *NodeLabelsStatusApplyConfiguration) *NodeStatusApplyConfiguration {
+	b.NodeLabelsStatus = value
+	return b
+}
+
+// WithNodeAnnotationsStatus sets the NodeAnnotationsStatus field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NodeAnnotationsStatus field is set to the value of the last call.
+func (b *NodeStatusApplyConfiguration) WithNodeAnnotationsStatus(value *NodeAnnotationsStatusApplyConfiguration) *NodeStatusApplyConfiguration {
+	b.NodeAnnotationsStatus = value
+	return b
 }
 
 // WithPhase sets the Phase field in the declarative configuration to the given value
@@ -260,6 +310,20 @@ func (b *NodeStatusApplyConfiguration) WithObservedNodeLabels(entries map[string
 	}
 	for k, v := range entries {
 		b.ObservedNodeLabels[k] = v
+	}
+	return b
+}
+
+// WithObservedNodeAnnotations puts the entries into the ObservedNodeAnnotations field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the ObservedNodeAnnotations field,
+// overwriting an existing map entries in ObservedNodeAnnotations field with the same key.
+func (b *NodeStatusApplyConfiguration) WithObservedNodeAnnotations(entries map[string]string) *NodeStatusApplyConfiguration {
+	if b.ObservedNodeAnnotations == nil && len(entries) > 0 {
+		b.ObservedNodeAnnotations = make(map[string]string, len(entries))
+	}
+	for k, v := range entries {
+		b.ObservedNodeAnnotations[k] = v
 	}
 	return b
 }

@@ -18,6 +18,31 @@ type Domain struct {
 
 type DomainSpec struct {
 	CIDR string `json:"cidr,omitempty"`
+	// SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
+	// It must be configured together with SSHCAKey. When both are absent, the
+	// Server's shared client CA is used. Invalid dedicated configuration denies
+	// signing and authentication instead of falling back to the shared CA.
+	// +optional
+	SSHCACert string `json:"sshCACert,omitempty"`
+	// SSHCAKey is the dedicated signing CA's matching PEM private key. It is
+	// sensitive signing material: readers of Domain can read this key. It must
+	// never be distributed through DomainPeer or exposed in logs.
+	// +optional
+	SSHCAKey string `json:"sshCAKey,omitempty"`
+	// DisabledClusterIDs identifies clusters denied access to this Domain by
+	// stable Cluster business ID, not namespace or display name. Controllers
+	// derive peer-key denials from the disabled clusters' current credentials;
+	// historical keys are not covered.
+	// +optional
+	// +listType=set
+	DisabledClusterIDs []string `json:"disabledClusterIDs,omitempty"`
+	// DeniedPeerPublicKeyFingerprints manually denies SSH leaf public keys in
+	// SHA256 fingerprint format (ssh.FingerprintSHA256). These are fingerprints
+	// of Certificate.Key, not the signing CA's SignatureKey. Manual denials
+	// remain independent of cluster disablement and survive cluster re-enabling.
+	// +optional
+	// +listType=set
+	DeniedPeerPublicKeyFingerprints []string `json:"deniedPeerPublicKeyFingerprints,omitempty"`
 }
 
 type DomainIPAllocation struct {

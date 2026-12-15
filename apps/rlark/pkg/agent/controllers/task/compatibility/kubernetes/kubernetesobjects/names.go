@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"strings"
 
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 // SupervisorConfigMapName returns the stable name of the Task-incarnation

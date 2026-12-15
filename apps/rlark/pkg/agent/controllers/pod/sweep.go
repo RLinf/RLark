@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
 const staleSinceAnnotation = "rlark.io/stale-since"
@@ -242,7 +243,17 @@ func (s *OrphanSweeper) observeLocalPod(ctx context.Context, local *corev1.Pod) 
 	if err != nil {
 		return nil, err
 	}
-	desired.Annotations = map[string]string{staleSinceAnnotation: ""}
+	// buildRLarkPodFromK8sPod already filled in the canonical metadata, which
+	// includes the name annotations that carry the Task and local Pod names the
+	// digest labels cannot hold. Replacing the whole map here would update the
+	// digest labels of a Pod written by an earlier agent while silently dropping
+	// its names, so add the stale marker to the built annotations instead. The
+	// empty value is the signal convergeMetadata deletes the key by, which
+	// clears a stale marker left from an earlier sweep.
+	if desired.Annotations == nil {
+		desired.Annotations = map[string]string{}
+	}
+	desired.Annotations[staleSinceAnnotation] = ""
 	return func(ctx context.Context) error {
 		_, err := reconciler.updateManagementPod(ctx, log.FromContext(ctx), desired)
 		return err
@@ -279,7 +290,10 @@ func (s *OrphanSweeper) observeLegacyPods(ctx context.Context) error {
 }
 
 func (s *OrphanSweeper) taskIdentityGone(ctx context.Context, pod *rlarkv1alpha1.Pod) (bool, error) {
-	taskName := pod.Labels[rlarkv1alpha1.PodLabelTaskName]
+	// The query label holds a digest of the Task name, so the exact name has to
+	// come from the spec. Resolving the Task through the label reports every
+	// long-named Task as deleted and retires healthy management Pods.
+	taskName := pod.Spec.TaskName
 	taskUID := pod.Labels[rlarkv1alpha1.PodLabelTaskUID]
 	if taskName == "" || taskUID == "" || pod.Spec.TaskNamespace == "" {
 		return false, nil
@@ -340,13 +354,21 @@ func (s *OrphanSweeper) observeLegacyIdentity(ctx context.Context, pod *rlarkv1a
 		}
 		pod.Labels[rlarkv1alpha1.PodLabelAgentScope] = s.c.ManagementNamespace
 		pod.Labels[rlarkv1alpha1.PodLabelLocalPodUID] = string(local.UID)
-		pod.Labels[rlarkv1alpha1.PodLabelLocalPodName] = local.Name
+		pod.Labels[rlarkv1alpha1.PodLabelLocalPodName] = utils.ParentLabelValue(local.Name)
 		pod.Labels[rlarkv1alpha1.PodLabelLocalPodNamespace] = local.Namespace
-		pod.Labels[rlarkv1alpha1.PodLabelTaskName] = task.Name
+		pod.Labels[rlarkv1alpha1.PodLabelTaskName] = utils.ParentLabelValue(task.Name)
 		pod.Labels[rlarkv1alpha1.PodLabelTaskUID] = string(task.UID)
-		if pod.Spec.Domain != "" {
-			pod.Labels[rlarkv1alpha1.PodLabelDomain] = pod.Spec.Domain
+		// The name labels hold digests, so the names themselves go into the
+		// annotations paired with them.
+		names := map[string]string{
+			utils.ParentNameAnnotation(rlarkv1alpha1.PodLabelLocalPodName): local.Name,
+			utils.ParentNameAnnotation(rlarkv1alpha1.PodLabelTaskName):     task.Name,
 		}
+		if pod.Spec.Domain != "" {
+			pod.Labels[rlarkv1alpha1.PodLabelDomain] = utils.ParentLabelValue(pod.Spec.Domain)
+			names[utils.ParentNameAnnotation(rlarkv1alpha1.PodLabelDomain)] = pod.Spec.Domain
+		}
+		pod.Annotations = utils.MergeAnnotations(pod.Annotations, names)
 		return s.c.ManagementClient.Patch(ctx, pod, client.MergeFrom(original))
 	}, nil
 }

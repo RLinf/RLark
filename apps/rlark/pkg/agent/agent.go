@@ -74,6 +74,9 @@ func (a *Agent) init(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create server client: %w", err)
 	}
+	if a.config.RuntimeKind() != rlarkv1alpha1.AgentTypeKubernetes {
+		return nil
+	}
 
 	// Initialize Management Kube API client
 	a.managementConfig, err = a.config.ClientConfig.BuildRestConfig()
@@ -133,6 +136,9 @@ func validateTaskRuntimeResyncPeriod(mode string, period time.Duration) error {
 func (a *Agent) Run(ctx context.Context) error {
 	if err := a.init(ctx); err != nil {
 		return err
+	}
+	if a.config.RuntimeKind() != rlarkv1alpha1.AgentTypeKubernetes {
+		return a.runNodeService(ctx)
 	}
 	defer func() { _ = a.localListener.Close() }() // Process-owned in-memory listener; no persistent state is removed.
 	if err := a.localPreflight(ctx); err != nil {

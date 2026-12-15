@@ -4,14 +4,20 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/sync/errgroup"
+	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
@@ -23,7 +29,9 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/node"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/pod"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task"
+	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	rlarkmetrics "github.com/rlinf/rlark/apps/rlark/pkg/metrics"
 )
 
 // clusterAgent manages cluster-level operations (controller manager).
@@ -39,14 +47,24 @@ func (c *clusterAgent) Build(ctx context.Context) error {
 
 	agentType := string(c.a.config.RuntimeKind())
 	clusterID := c.a.config.ClientConfig.ServerNamespace
-	logger.Info(fmt.Sprintf("agentType=%s, clusterID=%s", agentType, clusterID))
+	logger.Info("agent configured", "agentType", agentType, "cluster", clusterID)
 	if clusterID == "" {
 		return fmt.Errorf("cluster ID is empty")
 	}
 
+	// Controller-runtime's metrics server uses its own registry (ctrlmetrics.Registry),
+	// which its init() populates with workqueue/controller metrics and the
+	// standard Go + Process collectors. RLark business packages register on
+	// rlarkmetrics.Registry (agent, nodeserver, sshdialer, server, …) — that
+	// registry deliberately omits the Go/Process collectors so merging it with
+	// ctrlmetrics.Registry does not produce duplicate families. We disable the
+	// built-in server here and start our own below that merges both registries
+	// via prometheus.Gatherers so a single scrape sees every metric emitted in
+	// the process.
 	mm, err := ctrl.NewManager(c.a.managementConfig, ctrl.Options{
-		Scheme:  controllers.MgmtScheme,
-		Metrics: metricsserver.Options{BindAddress: c.a.config.MetricsBindAddress},
+		Scheme:                 controllers.MgmtScheme,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: c.a.config.ProbeBindAddress,
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{
 				clusterID: {},
@@ -55,6 +73,22 @@ func (c *clusterAgent) Build(ctx context.Context) error {
 	})
 	if err != nil {
 		return fmt.Errorf("create management manager: %w", err)
+	}
+	// Liveness: 纯进程存活检查，不依赖任何外部资源
+	// —— 外部故障不能通过重启修复（和 control-plane controller-manager 同原则）。
+	if err := mm.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		return fmt.Errorf("setup health check: %w", err)
+	}
+	// Readiness: informer cache 必须已同步，controller 才能安全处理工作。
+	if err := mm.AddReadyzCheck("informer-cache-sync", func(req *http.Request) error {
+		ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+		defer cancel()
+		if !mm.GetCache().WaitForCacheSync(ctx) {
+			return fmt.Errorf("informer cache has not synced")
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("setup ready check: %w", err)
 	}
 	mclient, err := client.New(c.a.managementConfig, client.Options{Scheme: controllers.MgmtScheme})
 	if err != nil {
@@ -117,12 +151,22 @@ func (c *clusterAgent) Build(ctx context.Context) error {
 		return fmt.Errorf("unknown AgentType: %s", agentType)
 	}
 
+	// Resolve the version-dependent Runtime capability once, before any Task is
+	// realized, so that lowering stays a pure function of desired state and an
+	// already-resolved capability.
+	capabilities, err := c.resolveKubernetesCapabilities(ctx, bc.LocalKubeConfig)
+	if err != nil {
+		return err
+	}
+	execution := c.a.config.Execution
+	execution.RestartableInitContainers = capabilities.NativeSidecarContainers
+
 	// Setup Task controllers
 	taskAssembly, err := task.BuildKubernetesTaskAssembly(ctx, task.KubernetesTaskAssemblyInput{
 		ManagementClient: mclient, ManagementNamespace: clusterID,
 		LocalClient: bc.LocalKubeClient, LocalCachedClient: bc.LocalKubeCachedClient,
 		LocalHTTP: bc.LocalKubeHTTP, LocalAPIHost: bc.LocalKubeAPIHost, LocalConfig: bc.LocalKubeConfig,
-		Mapper: localManager.GetRESTMapper(), Execution: c.a.config.Execution,
+		Mapper: localManager.GetRESTMapper(), Execution: execution,
 		PullWorkers: c.a.config.ControllerConcurrency.TaskPull, PushWorkers: c.a.config.ControllerConcurrency.TaskRuntimePush,
 		ResyncPeriod: c.a.config.TaskRuntimeResyncPeriod,
 	})
@@ -163,6 +207,12 @@ func (c *clusterAgent) Build(ctx context.Context) error {
 	if err := pc.SetupPushController(lm); err != nil {
 		return fmt.Errorf("setup pod push controller: %w", err)
 	}
+	if err := pc.SetupSignalController(localManager, pod.SignalControllerConfig{
+		Enabled:   !capabilities.NativeSidecarContainers,
+		OwnerKind: batchv1.SchemeGroupVersion.WithKind("Job"),
+	}); err != nil {
+		return fmt.Errorf("setup pod signal controller: %w", err)
+	}
 
 	// Setup Addon controllers (pull-only: watches management Addon CRs and deploys to local cluster)
 	addonController := bc
@@ -191,10 +241,30 @@ func (c *clusterAgent) Build(ctx context.Context) error {
 		return fmt.Errorf("setup delivery controller: %w", err)
 	}
 
+	// mergedMetricsHandler exposes every metric collected in this process:
+	// controller-runtime's workqueue/controller metrics plus Go + Process
+	// collectors live in ctrlmetrics.Registry (populated by its init()), while
+	// RLark data-plane packages (agent, nodeserver, sshdialer, server, …)
+	// register their collectors against rlarkmetrics.Registry. RLark's
+	// registry does NOT include Go/Process collectors, so merging the two
+	// Gatherers produces no duplicate families — unlike the previous
+	// prometheus.DefaultGatherer merge which collided with ctrlmetrics.Registry's
+	// own Go/Process collectors.
+	mergedMetricsHandler := promhttp.HandlerFor(
+		prometheus.Gatherers{ctrlmetrics.Registry, rlarkmetrics.Registry},
+		promhttp.HandlerOpts{},
+	)
 	c.start = func(ctx context.Context) error {
 		eg, runCtx := errgroup.WithContext(ctx)
 		eg.Go(func() error { return mm.Start(runCtx) })
 		eg.Go(func() error { return lm.Start(runCtx) })
+		if bind := c.a.config.MetricsBindAddress; bind != "0" {
+			srv := &http.Server{Addr: bind, Handler: mergedMetricsHandler}
+			eg.Go(func() error {
+				logger.Info("cluster agent merged metrics listening", "address", bind)
+				return serveHTTP(runCtx, srv, srv.ListenAndServe)
+			})
+		}
 		return eg.Wait()
 	}
 	return nil
@@ -206,4 +276,40 @@ func (c *clusterAgent) Run(ctx context.Context) error {
 		return fmt.Errorf("cluster role must be built before starting")
 	}
 	return c.start(ctx)
+}
+
+// legacySidecarContainersEnv is the deprecated switch that predates the
+// --sidecar-containers option. It is still honored so that existing
+// deployments keep working, and only while the option is left at auto.
+const legacySidecarContainersEnv = "KUBERNETES_SUPPORT_SIDECAR_FEATURE"
+
+// resolveKubernetesCapabilities turns the configured sidecar containers mode
+// into the capability the Kubernetes Runtime lowering must assume. The
+// automatic mode discovers the local API Server version and fails instead of
+// guessing, because a wrong assumption silently changes realized Pod shape.
+func (c *clusterAgent) resolveKubernetesCapabilities(ctx context.Context, localConfig *rest.Config) (kubernetesruntime.Capabilities, error) {
+	logger := log.FromContext(ctx).WithName("clusterAgent")
+	mode, err := kubernetesruntime.ParseSidecarContainersMode(c.a.config.SidecarContainers)
+	if err != nil {
+		return kubernetesruntime.Capabilities{}, err
+	}
+	if mode == kubernetesruntime.SidecarContainersAuto && os.Getenv(legacySidecarContainersEnv) == "false" {
+		logger.Info("the "+legacySidecarContainersEnv+" environment variable is deprecated, use --sidecar-containers=disabled instead",
+			"sidecarContainersMode", string(kubernetesruntime.SidecarContainersDisabled))
+		mode = kubernetesruntime.SidecarContainersDisabled
+	}
+	var discoverer kubernetesruntime.ServerVersionDiscoverer
+	if mode == kubernetesruntime.SidecarContainersAuto {
+		discoverer, err = kubernetesruntime.NewServerVersionDiscoverer(localConfig)
+		if err != nil {
+			return kubernetesruntime.Capabilities{}, err
+		}
+	}
+	capabilities, err := kubernetesruntime.ResolveCapabilities(ctx, mode, discoverer)
+	if err != nil {
+		return kubernetesruntime.Capabilities{}, fmt.Errorf("resolve Kubernetes Runtime capabilities: %w", err)
+	}
+	logger.Info("resolved Kubernetes Runtime capabilities",
+		"sidecarContainersMode", string(mode), "nativeSidecarContainers", capabilities.NativeSidecarContainers)
+	return capabilities, nil
 }

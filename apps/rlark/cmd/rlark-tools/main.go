@@ -15,6 +15,7 @@ import (
 )
 
 func main() {
+	rlarklog.InitLogger(os.Getenv("LOG_LEVEL"), "rlark-tools")
 	cmd := &cobra.Command{
 		Use:     "rlark-tools",
 		Short:   "Utilities for RLark workloads",

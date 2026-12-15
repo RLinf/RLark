@@ -19,8 +19,8 @@ behaviours a change must respect.
 ## 1. Terminology
 
 Use these terms with exactly these meanings in code, API fields, commit
-messages, and documentation. The registered type list in
-`api/rlark.io/v1alpha1/groupversion_info.go` is authoritative; the API group is
+messages, and documentation. The registered type list under
+`api/rlark.io/v1alpha1/` is authoritative; the API group is
 `rlinf.io/v1alpha1` even though the directory is named `rlark.io`.
 
 | Term | Meaning | Explicit boundary |
@@ -83,39 +83,28 @@ than interpreted by each consumer:
 follow whenever a new split is introduced:
 
 - The data-plane cluster agent owns `status.phase`, `status.message`, and
-  `status.observedNodes`. It collects them
-  from the live workload as a `StatusIntent` — the Kubernetes runtime produces
-  one in `apps/rlark/pkg/agent/controllers/task/push_deployment.go` and
-  `lifecycle_kubernetes.go` — and the runtime-neutral task host in
-  `apps/rlark/pkg/agent/execution/host/host.go` merges the intents by priority
-  and performs the single status write. A runtime provider must never patch
-  Task status itself. It is also the owner of `status.observedGeneration`, which
-  it advances only on an accepted intent reporting a workload/lifecycle conclusion
-  (Phase or observed payload), even when those values are unchanged. Condition-only
-  and message-only writes preserve the top-level generation; each Spec-driven
+  `status.observedNodes`, which it derives from the live workload. A runtime
+  provider must never patch Task status itself: the runtime-neutral task host
+  merges the reports it receives and performs the single status write. The
+  agent is also the owner of `status.observedGeneration`, which it advances
+  only on an accepted report of a workload or lifecycle conclusion (Phase or
+  observed payload), even when those values are unchanged. Condition-only and
+  message-only writes preserve the top-level generation; each Spec-driven
   Condition records its own generation. Admission rejection must leave an older
   Running Phase recognizably stale (see [4.3](#43-observedgeneration)).
 - The control-plane Task controller owns `status.pullProgress` and
-  `status.events`, and aggregates them in
-  `apps/rlark/pkg/controllermanager/task/task_controller.go`. It is woken by a
-  Node watch that enqueues only the Pending Tasks whose observed Nodes actually
-  changed their reported progress or events, plus a leader-only jittered resync
-  that re-enqueues Pending Tasks so a lost watch event cannot keep an aggregated
-  value stale indefinitely. Each resync round visits every Task, and it waits
-  for the controller to keep up rather than skipping Tasks, so the staleness
-  bound is one resync period plus however long the controller needs to drain
-  the round. The controller never requeues itself on a fixed interval, so the
-  aggregated fields must always be recomputed from the current Node state
-  rather than from what a previous reconcile observed.
+  `status.events`, which it aggregates from the Nodes a Pending Task observes.
+  The aggregated fields must always be recomputed from the current Node state
+  rather than carried over from what a previous reconcile observed, and the
+  controller must bound how long a lost watch event can keep an aggregated
+  value stale. How the control-plane controller meets this is described in
+  [`pkg/controllermanager/task/README.md`](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/controllermanager/task/README.md).
 
-Both writers use merge status patches so that only their own fields are sent.
-The task host uses `MergeFromWithOptimisticLock`: concurrent API changes must
-conflict before publication, and retry must re-read and recompute the intent.
-Only successful publication may refresh the local resourceVersion for ordered
-claim/lifecycle writes. A full `Status().Update` from either side would reset the
-other side's fields on every reconcile. The task host also checks the intent's
-UID/generation against its snapshot; this local check does not replace the
-API-side resourceVersion precondition.
+Both writers use merge status patches so that only their own fields are sent; a
+full `Status().Update` from either side would reset the other side's fields on
+every reconcile. A status write carries an optimistic concurrency precondition,
+so a concurrent API change conflicts before publication and the writer re-reads
+and recomputes the value instead of republishing a stale one.
 
 For the remaining resources the owner is single:
 
@@ -142,16 +131,15 @@ For the remaining resources the owner is single:
   mutable `rlark.io/cluster-id` label.
 - The Gateway applies the same membership rule to `/nodes`, including when a
   `namespace` query is supplied. An unclaimed namespace returns an empty list
-  with `items: []`. If two Clusters claim the same agent namespace, the Gateway
-  lists that namespace once and logs a warning so that historical duplicate
-  claims do not make the Node list unavailable. Cluster writes currently use the
-  management API directly; the Gateway does not register Cluster create, update,
-  or patch routes. The authoritative owner must detect and report conflicting
-  claims. Because this list combines multiple
-  namespaces, its opaque `metadata.continue` token is issued and consumed only
-  by the Gateway rather than forwarded to the Kubernetes API. Aggregated Node
-  lists do not support `labelSelector` or `fieldSelector`; both parameters are
-  rejected with `400 INVALID_REQUEST`.
+  with `items: []`. A historical duplicate claim on one agent namespace must not
+  make the Node list unavailable; detecting and reporting the conflicting claim
+  is the authoritative owner's obligation, not the list endpoint's. Cluster
+  writes currently use the management API directly; the Gateway does not
+  register Cluster create, update, or patch routes. Because an aggregated Node
+  list combines multiple namespaces, its opaque `metadata.continue` token is
+  issued and consumed only by the Gateway rather than forwarded to the
+  Kubernetes API, and such a list does not support `labelSelector` or
+  `fieldSelector`; both parameters are rejected with `400 INVALID_REQUEST`.
 - Data-plane agents own `Pod` and `Addon` status, which is pure observation
   reported upward.
 
@@ -161,19 +149,19 @@ A status writer must produce byte-identical output for identical input, because
 every reconciler compares the computed status against the stored one and skips
 the write when they are equal. Aggregating over a Go map without sorting breaks
 this: the comparison never succeeds and the controller writes status on every
-reconcile. `aggregatePullProgress` therefore sorts node names, then sorts the
-result stably by image, then truncates to a fixed bound.
+reconcile. An aggregated field therefore sorts its inputs, sorts its result
+stably, and truncates to a fixed bound.
 
 The same requirement applies to the desired state a parent renders for a child.
 Comparing the whole child spec structurally makes the comparison depend on
 fields the parent does not own: a defaulted or data-plane-written field flips
 the result and the parent rewrites a child that is already correct. A parent
-therefore projects the fields it owns into a canonical form, hashes it with
-`reconcile.NewDigest`, and records the digest on the child:
+therefore projects the fields it owns into a canonical form, hashes that
+projection, and records the digest on the child:
 
-| Annotation | Constant | Meaning |
-| --- | --- | --- |
-| `rlark.io/desired-digest` | `job.DesiredDigestAnnotation` | The digest of the desired state the parent last rendered for this child. A child whose digest matches is up to date and must not be rewritten. |
+| Annotation | Meaning |
+| --- | --- |
+| `rlark.io/desired-digest` | The digest of the desired state the parent last rendered for this child. A child whose digest matches is up to date and must not be rewritten. |
 
 A child that carries no digest predates the annotation. The parent falls back to
 a structural comparison for that child only, and the next write stamps the
@@ -198,9 +186,9 @@ Three kinds of identity exist and must not be substituted for one another:
   is the handle every layer keys on: Gateway path parameters, the `namespace`
   and `name` columns the store indexes, and the names of derived children. A
   child derives its identity from its parent rather than from whichever child
-  object happens to exist: `utils.ChildName` builds a Task name as `<job
-  name>-<task template name>`, so a Task's identity is reproducible from its
-  Job's identity plus the template name.
+  object happens to exist: a Task is named `<job name>-<task template name>`,
+  so a Task's identity is reproducible from its Job's identity plus the
+  template name.
 - A **Kubernetes UID** (`metadata.uid`) identifies exactly one Kubernetes
   object instance. Use it to prove that a cached or child object is still the
   instance you observed. `rlark.io/task-uid` and `rlark.io/local-pod-uid` on
@@ -245,9 +233,7 @@ stand in for a name or a UID when proving ownership.
     without knowing whether the Job is in kcp or archived.
 
     The `PersistenceBackend` interface abstracts PostgreSQL and Kubernetes
-    Secret backends so Syncer and Gateway use the same contract. A new backend
-    type implements `Save`/`Load`/`List`/`Delete` and is registered in
-    `controller-manager.go` and `gateway.go`.
+    Secret backends so that Syncer and Gateway use the same contract.
 
 ### 3.1 Proving ownership of a child object
 
@@ -259,35 +245,100 @@ nothing.
 A parent stamps every child it creates with the same canonical metadata, so a
 later reconcile can prove ownership without guessing from names:
 
-| Metadata | Constant | Meaning |
-| --- | --- | --- |
-| Controller `OwnerReference` | — | The child instance is controlled by this parent instance. |
-| `rlark.io/parent-uid` annotation | `utils.ParentUIDAnnotation` | The UID of the parent instance that created the child, so a recreated parent of the same name cannot inherit it. |
-| `rlark.io/child-template` annotation | `utils.ChildTemplateAnnotation` | Which template in the parent's spec the child was rendered from. |
-| Parent label | `rlinf.io/workflow`, `rlinf.io/job`, `rlinf.io/domain` | Scope metadata used to narrow a list. Never ownership proof on its own. |
+| Metadata | Meaning |
+| --- | --- |
+| Controller `OwnerReference` | The child instance is controlled by this parent instance. |
+| `rlark.io/parent-uid` annotation | The UID of the parent instance that created the child, so a recreated parent of the same name cannot inherit it. |
+| `rlark.io/child-template` annotation | Which template in the parent's spec the child was rendered from. |
+| Parent label (`rlinf.io/workflow`, `rlinf.io/job`, `rlinf.io/domain`) | Scope metadata used to narrow a list. Never ownership proof on its own. |
+| Parent name annotation (`<parent label>` with a single `-name` suffix) | The verbatim parent name that the label only records as a digest. The one place a readable name is recovered from. |
 
-`utils.ClassifyChild` and `utils.ClassifyRemovedChild` are the only place this
-evidence is interpreted. They return one of four results:
+A Kubernetes object name is a DNS subdomain of up to 253 characters, but a label
+value is limited to 63 characters and a narrower character set. A parent name is
+therefore never written into a label verbatim. One shared helper produces every
+parent label value and **always** records the digest
+`sha256.<first 32 hex digits of sha256(name)>`, so the written form does not
+depend on how long a particular name happens to be and a short name and a long
+name behave identically. The same rule applies to the name-derived labels an
+Agent writes on a management Pod (`rlark.io/domain`, `rlark.io/task-name`,
+`rlark.io/local-pod-name`); a Task name is `<job name>-<template name>` and
+routinely exceeds 63 characters. Writing the raw name instead makes the API
+server reject the whole object, which silently breaks the feature that depends
+on it rather than degrading it.
+
+Because a digest is not reversible, every writer records the verbatim name in
+the matching parent name annotation in the same write, and the exact identity
+also remains available in the controller `OwnerReference` and the child's own
+spec fields. One shared helper derives that annotation key from the label key by
+ensuring exactly one `-name` suffix: it appends `-name` to a label key that does
+not already end in it, and leaves a key that does end in it unchanged. So
+`rlinf.io/job` pairs with the annotation `rlinf.io/job-name`, while the Agent's
+`rlark.io/task-name` and `rlark.io/local-pod-name` labels pair with annotations
+of the *same* key rather than a doubled `rlark.io/task-name-name`. A label and
+an annotation live in separate maps, so sharing a key is unambiguous: the label
+holds the digest and the annotation holds the name.
+
+Reading a parent name goes through one shared helper that reads the annotation
+first, then a controller `OwnerReference` of the expected kind, then a legacy
+label value that is not a digest. A digest is always treated as "name unknown":
+never parse, display, reverse-map, or `Get` by a label value.
+
+Proving ownership and carrying the retrieval metadata are two separate
+contracts, and a controller must not treat the first as evidence of the second.
+A child written by an earlier control plane can hold complete ownership
+evidence — controller reference, parent UID, and template — while its name
+label is still the verbatim name and its UID label and name annotation are
+absent. A controller therefore proves ownership first, and then converges the
+labels and annotations it owns on every reconcile, comparing each key against
+the wanted value so a child that has already caught up produces no write.
+Gating the metadata on the ownership decision leaves these children
+unretrievable for as long as they live.
+
+Searching for children goes through one shared helper as well. It always
+produces a selector on the digest, and additionally produces a selector on the
+verbatim name only when that name is itself a valid label value, so objects
+written before the digest form are still found; a name that could never have
+been stored in a label produces no such selector. The caller lists once per
+selector and merges the results by namespace and name.
+
+The web UI selects on the UID labels (`rlinf.io/job-uid`, `rlark.io/task-uid`)
+instead and reads names from the annotation. This is a deliberate choice to
+retrieve by identity, not a workaround for a browser being unable to compute a
+digest: a UID identifies one parent instance, whereas a name is reused after a
+parent is deleted and recreated, so a UID selector cannot return children of a
+previous parent of the same name. The cost is a stricter precondition. A UID
+selector matches only children that carry the UID label, so it finds an object
+written before that label existed only once a controller has converged its
+metadata. Children of a parent that is no longer reconciled — one whose
+controller never runs again — keep whatever labels they were last written with,
+and such an object is reachable only by its own name or namespace listing. A
+consumer that must also cover objects no controller will converge needs the
+name-based selectors from the shared helper, which means computing the digest.
+
+One shared classifier is the only place this evidence is interpreted, and it
+returns one of four results:
 
 | Result | Evidence | What the caller must do |
 | --- | --- | --- |
-| `Owned` | Controller reference, parent UID, and template all agree. | Act on the child. |
-| `Adoptable` | Only evidence that predates the canonical form, such as a controller reference without the annotations, or a label plus a name the parent itself recorded. | Act on the child and write the canonical metadata back once. |
+| `Owned` | Controller reference, parent UID, and template all agree. | Act on the child, and still converge the labels and annotations the parent owns. |
+| `Adoptable` | Only evidence that predates the canonical form, such as a controller reference without the annotations, or a label plus a name the parent itself recorded. | Write the controller reference, then act on the child and converge the owned metadata. |
 | `Foreign` | The evidence names a different parent, or names no parent at all. | Leave the child alone. This is a correct outcome, not an error. |
 | `Unproven` | The evidence is ambiguous or contradictory, for example a label-only child whose name the parent never recorded. | Return an error and reconcile nothing. Never fall back to a name prefix guess. |
 
 `Unproven` deliberately blocks the reconcile instead of skipping the object:
 silently ignoring an ambiguous child hides a leak, and guessing deletes data
-that may belong to someone else. The two functions therefore differ on purpose —
-`Foreign` is an error for `ClassifyChild` (a child the parent expects to manage
-must be attributable) but not for `ClassifyRemovedChild` (skipping another
-parent's object during pruning is the expected result).
+that may belong to someone else. Classification therefore differs on purpose
+between managing a child and pruning a removed one: `Foreign` is an error when
+the parent expects to manage the child, because such a child must be
+attributable, but it is the expected result when another parent's object is
+skipped during pruning.
 
 When a controller narrows a list with a field index instead of listing every
 object, the index must cover **every** evidence form the classifier accepts as
 proof. Indexing by label alone hides a child that carries only a controller
-reference from its own parent, which leaks it silently. `utils.ChildIndexKeys`
-emits all accepted keys and must be used by the index functions.
+reference from its own parent, which leaks it silently. The index must
+therefore be built from the same set of accepted evidence keys the classifier
+reads.
 
 Adoption is a one-shot convergence, not a repeated write: once the canonical
 metadata is present, a resync must detect that nothing changed and issue no
@@ -302,9 +353,9 @@ discharged, no matter which other finalizers are still present. Waiting for the
 finalizer list to be empty deadlocks two controllers that both wait for the
 other.
 
-| Finalizer | Constant | Obligation |
-| --- | --- | --- |
-| `domains.rlinf.io/peer-cleanup` | `domain.CleanupFinalizer` | The Domain's DomainPeers have been deleted under proven ownership. |
+| Finalizer | Obligation |
+| --- | --- |
+| `domains.rlinf.io/peer-cleanup` | The Domain's DomainPeers have been deleted under proven ownership. |
 
 Cleanup must be decided before it is executed: the rule that answers "is this
 Domain still responsible for peers" is a pure function over the current list, so
@@ -321,15 +372,13 @@ Ownership still has to be proven during deletion. A child whose ownership is
 parent is exactly when a wrong guess is unrecoverable.
 
 A pass that is still waiting for children to disappear schedules no timer, so it
-needs a child event to resume on. The Domain controller therefore watches
-DomainPeers through an explicit mapping rather than `Owns()`: a peer written
-before ownership metadata existed carries no `OwnerReference`, so `Owns()` would
-map its deletion back to no Domain at all and the finalizer would hold the
-Domain until the next full resync. The mapping, the field index and the orphan
-sweeper all read one helper, so they cannot disagree about which Domains a peer
-might belong to: the peer's name, its Domain label, and its controller
-`OwnerReference` are all candidates, and owned, legacy and renamed peers alike
-wake their Domain.
+needs a child event to resume on. The wake-up mapping, the field index, and the
+orphan sweeper must agree about which parents a child might belong to, and the
+mapping must cover every evidence form — a peer's name, its Domain label, and
+its controller `OwnerReference` are all candidates. A legacy peer written before
+ownership metadata existed carries no `OwnerReference`, so a mapping that only
+follows owner references would map its deletion back to no Domain at all and
+hold the Domain's finalizer until the next full resync.
 
 Those candidates are a search key, never proof. A peer is indexed under its own
 name as well as under its label, so looking up peers for a Domain that is
@@ -349,9 +398,9 @@ The sweeper recomputes from current state on every pass and never trusts what an
 earlier pass decided. It deletes in two phases, because a single missed parent
 read must not be enough to delete a child:
 
-| Annotation | Constant | Meaning |
-| --- | --- | --- |
-| `rlark.io/stale-since` | `sweep.StaleSinceAnnotation` | When the sweeper first observed this child as orphaned. |
+| Annotation | Meaning |
+| --- | --- |
+| `rlark.io/stale-since` | When the sweeper first observed this child as orphaned. |
 
 A child whose parent is gone is marked with the timestamp. It is deleted only
 once `--orphan-stale-ttl` has elapsed since the recorded mark, which gives an
@@ -375,10 +424,9 @@ verdict:
 
 A child that references no parent at all is left alone for the same reason:
 ownership cannot be proven, and the sweeper never guesses. Pages are bounded by
-`--orphan-sweep-page-size` and read through an uncached reader, because the
-controller-runtime cache rejects a paged List and an unpaged List over every
-child in the cluster is the failure this avoids. The sweeper requires leader
-election and jitters its period around `--orphan-sweep-interval`.
+`--orphan-sweep-page-size`, because an unpaged List over every child in the
+cluster is the failure this avoids. The sweeper requires leader election and
+jitters its period around `--orphan-sweep-interval`.
 
 ### 3.4 Terminal-state archiving
 
@@ -401,9 +449,9 @@ An object that is terminal but carries no `status.endTime` still has to be
 archived, and it is not deleted on the spot either. The first pass that sees it
 records the current time and keeps measuring from that instant:
 
-| Annotation | Constant | Meaning |
-| --- | --- | --- |
-| `rlark.io/archive-observed-since` | `archive.ArchiveObservedSinceAnnotation` | When this controller first saw a terminal object that carries no `status.endTime`. |
+| Annotation | Meaning |
+| --- | --- |
+| `rlark.io/archive-observed-since` | When this controller first saw a terminal object that carries no `status.endTime`. |
 
 The timestamp is written back onto the object rather than held in memory,
 because a requeue or a process restart would otherwise restart the clock and the
@@ -446,10 +494,9 @@ regenerated CRD manifests and with consumers that tolerate the new value.
 ### 4.2 Condition
 
 Conditions carry the machine-readable detail that `Phase` deliberately omits.
-All condition types are declared centrally in
-`api/rlark.io/v1alpha1/conditions.go`; a new type
-must be added there and documented here rather than defined ad hoc in an
-implementation package.
+All condition types are declared centrally with the API types under
+`api/rlark.io/v1alpha1/`; a new type must be added there and documented here
+rather than defined ad hoc in an implementation package.
 
 | Type | Meaning | Writer |
 | --- | --- | --- |
@@ -483,9 +530,8 @@ Rules for every `Conditions` field:
   `+listMapKey=type`, so a given type appears at most once.
 - Write through `apimeta.SetStatusCondition` so that `LastTransitionTime` keeps
   its meaning. Controllers that publish and withdraw conditions in the same
-  pass should go through `reconcile.ApplyConditionMutations`, which applies a
-  batch of set-or-remove mutations and reports whether anything changed, so a
-  status write is skipped when nothing did.
+  pass should apply a batch of set-or-remove mutations that reports whether
+  anything changed, so a status write is skipped when nothing did.
 - A condition that is no longer applicable is removed, not inverted. Only write
   `False` when `False` is a verdict the consumer needs ("the spec is invalid",
   "the resource is not usable").
@@ -520,10 +566,10 @@ honours.
 For the same reason it is absent from the observation-driven conditions,
 `Ready` and `Degraded`, which describe what the controller last saw rather than
 which spec generation produced it. The spec-driven conditions, `Validated` and
-`Progressing`, must carry it. `conditions.go` is the authoritative split, and
-`pkg/reconcile` enforces it with a lint test that rejects a spec-driven
-condition literal without an explicit `ObservedGeneration` and an
-observation-driven one with it.
+`Progressing`, must carry it. The central condition declarations are the
+authoritative split, and a static check enforces it: a spec-driven condition
+literal without an explicit `ObservedGeneration`, or an observation-driven one
+that sets it, is rejected.
 
 Writers advance it only after a reconcile pass has succeeded, never at the
 start of one. `metav1.Condition` additionally carries its own per-condition
@@ -538,19 +584,16 @@ built from an object name, a node name, or an error string turns one metric
 series into unboundedly many and makes conditions unmatchable by automation.
 The human-readable detail belongs in `Message`, which has no such constraint.
 
-`apps/rlark/pkg/reconcile` encodes this in two complementary checks, because
-neither one is sufficient alone:
+Two complementary checks enforce this, because neither one is sufficient alone:
 
-- `ValidateReason` constrains the shape of a value: non-empty,
-  UpperCamelCase, ASCII letters and digits only, at most
-  `MaxReasonLength` (63) characters.
-- `TestReasonFieldsAreConstantExpressions` constrains the shape of the
-  *expression* that produces the value. A reason assembled at runtime can
-  satisfy `ValidateReason` and still be unbounded, so cardinality has to be
-  checked statically. A `Reason` or `ReasonCode` field must be a string
-  literal, a declared constant, or a copy of the same field from another value
-  (`x.Reason`, `x.GetReason()`); calls, conversions, and concatenations are
-  rejected.
+- A value check constrains the shape of the reason itself: non-empty,
+  UpperCamelCase, ASCII letters and digits only, at most 63 characters.
+- A static check constrains the shape of the *expression* that produces the
+  value. A reason assembled at runtime can satisfy the value check and still be
+  unbounded, so cardinality has to be checked statically. A `Reason` or
+  `ReasonCode` field must be a string literal, a declared constant, or a copy of
+  the same field from another value (`x.Reason`, `x.GetReason()`); calls,
+  conversions, and concatenations are rejected.
 
 Field copies are allowed because they do not create a new reason. A transport
 decoder that writes `Reason: wire.GetReason()` passes a value through
@@ -567,10 +610,10 @@ which reasons exist.
 
 Tenant and creator identity live in `metadata`, not in `spec`:
 
-- Tenant: label `rlark.io/tenant-id` (`tenant.IDLabel`). An object without the
-  label is logically tenant `default`, which preserves objects created before
-  tenant metadata existed.
-- Owner: annotation `rlark.io/created-by` (`tenant.CreatedByAnnotation`).
+- Tenant: label `rlark.io/tenant-id`. An object without the label is logically
+  tenant `default`, which preserves objects created before tenant metadata
+  existed.
+- Owner: annotation `rlark.io/created-by`.
 
 Both values are assigned server-side from the authenticated identity and
 overwrite anything the client sent; a forged label or annotation in a create
@@ -599,15 +642,13 @@ writes at all.
 
 Enforcement applies to every entry point, including create, list, get, update,
 patch, delete, the Job start endpoint, Job tag and log endpoints, Pod events,
-the Pod terminal and the TensorBoard proxy. Update, patch, delete and start
-decide ownership by reading the stored object, because such a request carries no
-tenant identity of its own. The start endpoint reads it from the management API
-object it is about to patch, or, when the Job is already archived, from the
-snapshot it is about to restore; a restored Job keeps the tenant label of the
-snapshot, so restoring never moves an object between tenants. Create takes the
-first tenant of the scope unless the body names one the scope already allows.
-The Job tag vocabulary endpoint is scoped as well, so a tag key or value that
-only exists in another tenant never appears in the vocabulary.
+the Pod terminal and the TensorBoard proxy. A request that names an existing
+object carries no tenant identity of its own, so its ownership is decided from
+the stored object; an archived Job keeps the tenant label of the snapshot it is
+restored from, so a restore never moves an object between tenants. A create
+takes the first tenant of the scope unless the body names one the scope already
+allows. The Job tag vocabulary endpoint is scoped as well, so a tag key or value
+that only exists in another tenant never appears in the vocabulary.
 
 The failure modes are deliberately different:
 
@@ -634,15 +675,13 @@ not consume `tenant` as a filter today, so there an in-scope value leaves the
 result set unchanged.
 
 For persistence-backed lists the scope becomes a label selector, so `total` and
-`hasMore` describe the rows the caller may see. The PostgreSQL backend evaluates
-the selector in SQL; the Secret backend, used for test and CI deployments, has no
-query language of its own and evaluates the same selector in memory before it
-counts and pages the result, so both backends report the same visible set. The
-missing-label default is applied by the backend as well, since a label selector
-cannot express "value in (...) or label absent". For management-API-backed lists
-the scope is applied after the page is fetched, so the reported paging window no
-longer describes the returned set — the same caveat as the `tagSelector` filter
-and any other filter applied after the server window.
+`hasMore` describe the rows the caller may see, and every persistence backend
+must report the same visible set — including the "label absent means `default`"
+rule, which a label selector cannot express on its own. For
+management-API-backed lists the scope is applied after the page is fetched, so
+the reported paging window no longer describes the returned set — the same
+caveat as the `tagSelector` filter and any other filter applied after the server
+window.
 
 The Gateway is the enforcement point. Credentials that reach the management API
 directly are not covered; an admission webhook that protects tenant and owner
@@ -673,10 +712,9 @@ reason when there is one; `requestId` echoes the `X-Request-Id` request header,
 or the server-generated value when the client did not send one; `details` is
 optional structured context.
 
-The code set is closed and defined in
-`apps/rlark/pkg/gateway/apierror.go`. A `swagger_test.go` check keeps
-the OpenAPI enum and the Go constants aligned in both directions, so adding a
-code requires updating both.
+The code set is closed. An OpenAPI consistency check keeps the specification
+enum and the Go constants aligned in both directions, so adding a code requires
+updating both.
 
 | Code | Typical status |
 | --- | --- |
@@ -701,15 +739,14 @@ Kubernetes errors are mapped rather than wrapped: `NotFound` to 404,
 
 ### 6.2 Pagination
 
-Every list endpoint is bounded. `limit` defaults to and is capped at 500
-(`maxListLimit`), so a single request can never trigger an unbounded scan, and
-the response always makes truncation detectable.
+Every list endpoint is bounded. `limit` defaults to and is capped at 500, so a
+single request can never trigger an unbounded scan, and the response always
+makes truncation detectable.
 
 There are two list paths with deliberately different envelopes:
 
 - **Database-backed lists** return `items`, `total`, `limit`, `offset`, and
-  `hasMore` (`db.ListResult`). Ordering is stabilized by name so that paging is
-  repeatable.
+  `hasMore`. Ordering is stabilized by name so that paging is repeatable.
 - **Kubernetes-backed lists** return `limit`, `hasMore`, and `total` alongside
   the normalized list. They do **not** return `offset`: the Kubernetes
   `continue` token stays inside `metadata` because it is valid only for a
@@ -749,15 +786,14 @@ the name, so `fieldSelector` on `metadata.name` already expresses it.
 | `tagSelector` | Comma-separated `key=value` pairs. Values of the same key are ORed, different keys are ANDed. Applied after the server window. |
 | `continue` | Opaque Kubernetes continue token. Kubernetes path only. |
 
-Selector paths and label keys come from the query string and are therefore
-bound as statement arguments on the database path, never formatted into SQL.
-The pattern check above runs at the edge as defence in depth, so a nonsensical
-path is refused with 400 before it can reach the database.
+Selector paths and label keys come from the query string, so they are never
+formatted into a backend query; the pattern check above runs at the edge as
+defence in depth, and a nonsensical path is refused with 400 before it reaches a
+backend.
 
-`!=` matches an object whose field or label is **absent**, on both paths. The
-database path implements this with `IS DISTINCT FROM`; a plain `!=` comparison
-would evaluate to `NULL` for a missing key and silently drop exactly the
-objects the caller asked for.
+`!=` matches an object whose field or label is **absent**, on both paths. A
+backend must not let a missing key silently drop exactly the objects the caller
+asked for.
 
 ## 7. Schema validation boundary
 
@@ -839,13 +875,14 @@ So a change to any type under `api/rlark.io/` must be committed together with:
 - `apps/rlark/docs/reference/crd.md`
 - `charts/rlark-control-plane/files/crds/`
 
-The OpenAPI specification is gated in both directions by `swagger_test.go`:
+The OpenAPI specification is gated in both directions by an OpenAPI
+consistency test:
 
 - spec -> route: every documented operation must exist in the router, no `$ref`
   may dangle, and the error code enum must match the Go constants.
-- route -> spec: every route installed by `Gateway.RegisterRoutes` must be
-  described by `docs/api/swagger.yaml`, otherwise it must be listed in the
-  `routesUndocumentedInSwagger` baseline. The baseline may only shrink: the test
+- route -> spec: every route the Gateway installs must be described by
+  `docs/api/swagger.yaml`, otherwise it must be listed in the test's baseline of
+  undocumented routes. The baseline may only shrink: the test
   also fails when a listed route becomes documented or disappears from the
   router, so documenting an endpoint requires deleting its entry and a new
   endpoint cannot ship undocumented by accident.
@@ -896,6 +933,6 @@ version means regenerating and committing every file under `sdks/*/gen/` in the
 same change, and raising the runtime lower bounds in `requirements.txt` and
 `setup.py` to whatever the new stubs demand.
 
-Database migrations are gated by `pkg/db/migrations_test.go`, which fails when a
+Database migrations are gated by a migration registry test, which fails when a
 migration file does not register itself, when migration names are not unique and
 increasing, or when a migration has no down function.

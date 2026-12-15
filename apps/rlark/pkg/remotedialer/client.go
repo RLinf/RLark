@@ -91,7 +91,7 @@ func ConnectToProxyWithDialer(rootCtx context.Context, proxyURL string, headers 
 
 	select {
 	case <-ctx.Done():
-		logrus.WithField("url", proxyURL).WithField("err", ctx.Err()).Info("Proxy done")
+		logrus.WithField("url", proxyURL).WithField("error", ctx.Err()).Info("Proxy done")
 		return nil
 	case err := <-result:
 		return err

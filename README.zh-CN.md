@@ -69,6 +69,8 @@
 |------|------|
 | [Embodied Runtime](apps/embodied-runtime/README.md) | 端侧机器人/摄像头运行时管理 |
 | [Web UI](apps/rlark-ui/README.md) | 前端管理界面说明 |
+| [Gateway](apps/rlark-gateway/README.zh-CN.md) | 独立 REST API 应用 |
+| [管理工具](apps/rlarkadm/README.zh-CN.md) | 独立部署与升级工具 |
 | [Python SDK](sdks/embodied-runtime-python/README.md) | 机器人/摄像头 gRPC 客户端 |
 | [Go SDK](sdks/embodied-runtime-go/README.md) | Go 语言 gRPC 客户端 |
 | [Proto 定义](proto/embodied-runtime/README.md) | gRPC 服务接口定义 |

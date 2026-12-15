@@ -20,13 +20,14 @@ package v1alpha1
 // DomainPodInfoApplyConfiguration represents a declarative configuration of the DomainPodInfo type for use
 // with apply.
 type DomainPodInfoApplyConfiguration struct {
-	GlobalNamespace *string `json:"globalNamespace,omitempty"`
-	Namespace       *string `json:"namespace,omitempty"`
-	Name            *string `json:"name,omitempty"`
-	UID             *string `json:"uid,omitempty"`
-	Node            *string `json:"node,omitempty"`
-	IP              *string `json:"ip,omitempty"`
-	LocalIP         *string `json:"localIP,omitempty"`
+	GlobalNamespace *string  `json:"globalNamespace,omitempty"`
+	Namespace       *string  `json:"namespace,omitempty"`
+	Name            *string  `json:"name,omitempty"`
+	UID             *string  `json:"uid,omitempty"`
+	Node            *string  `json:"node,omitempty"`
+	IP              *string  `json:"ip,omitempty"`
+	LocalIP         *string  `json:"localIP,omitempty"`
+	Aliases         []string `json:"aliases,omitempty"`
 }
 
 // DomainPodInfoApplyConfiguration constructs a declarative configuration of the DomainPodInfo type for use with
@@ -88,5 +89,15 @@ func (b *DomainPodInfoApplyConfiguration) WithIP(value string) *DomainPodInfoApp
 // If called multiple times, the LocalIP field is set to the value of the last call.
 func (b *DomainPodInfoApplyConfiguration) WithLocalIP(value string) *DomainPodInfoApplyConfiguration {
 	b.LocalIP = &value
+	return b
+}
+
+// WithAliases adds the given value to the Aliases field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Aliases field.
+func (b *DomainPodInfoApplyConfiguration) WithAliases(values ...string) *DomainPodInfoApplyConfiguration {
+	for i := range values {
+		b.Aliases = append(b.Aliases, values[i])
+	}
 	return b
 }

@@ -3,15 +3,17 @@ package kubernetes
 import (
 	"fmt"
 	"os"
-	"sort"
-	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodeplacement"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
@@ -128,6 +130,51 @@ func BuildStatefulSet(task *rlarkv1alpha1.Task, namespace string, spec *rlarkv1a
 	return result
 }
 
+// BuildBatchJob compiles a Kubernetes Task spec into a batchv1.Job.
+func BuildBatchJob(task *rlarkv1alpha1.Task, namespace string, spec *rlarkv1alpha1.TaskWorkloadSpec, params taskapi.KubernetesBatchJobCarrierParametersV1) *batchv1.Job {
+	completions := int32(1)
+	if params.Completions != nil {
+		completions = *params.Completions
+	}
+	parallelism := completions
+	if params.Parallelism != nil {
+		parallelism = *params.Parallelism
+	}
+	completionMode := batchv1.IndexedCompletion
+	if params.CompletionMode == "NonIndexed" {
+		completionMode = batchv1.NonIndexedCompletion
+	}
+	ttl := params.TTLSecondsAfterFinished
+	if ttl == nil {
+		ttl = ptr.To(int32(3600))
+	}
+	template := *spec.Template.DeepCopy()
+	template.Spec.RestartPolicy = corev1.RestartPolicyNever
+	result := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        task.Name,
+			Namespace:   namespace,
+			Annotations: WorkloadAnnotations(task),
+		},
+		Spec: batchv1.JobSpec{
+			Completions:             &completions,
+			Parallelism:             &parallelism,
+			CompletionMode:          &completionMode,
+			BackoffLimit:            ptr.To(int32(0)),
+			TTLSecondsAfterFinished: ttl,
+			Template:                template,
+		},
+	}
+	if params.ActiveDeadlineSeconds != nil {
+		result.Spec.ActiveDeadlineSeconds = params.ActiveDeadlineSeconds
+	}
+	if params.BackoffLimit != nil {
+		result.Spec.BackoffLimit = params.BackoffLimit
+	}
+	tenant.Inherit(task, result)
+	return result
+}
+
 // BuildRayHeadService returns the Task-incarnation-owned Service used to discover a Ray head.
 func BuildRayHeadService(namespace string, task *rlarkv1alpha1.Task) *corev1.Service {
 	annotations := WorkloadAnnotations(task)
@@ -171,102 +218,25 @@ func applyAntiAffinity(template *corev1.PodTemplateSpec) {
 }
 
 func applyUnschedulableNodeExclusion(podSpec *corev1.PodSpec) {
-	if podSpec.Affinity == nil {
-		podSpec.Affinity = &corev1.Affinity{}
-	}
-	if podSpec.Affinity.NodeAffinity == nil {
-		podSpec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
-	}
-	selector := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	created := false
-	if selector == nil {
-		selector = &corev1.NodeSelector{}
-		podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = selector
-		created = true
-	}
 	requirement := corev1.NodeSelectorRequirement{
 		Key:      "rlark.io/unschedulable",
 		Operator: corev1.NodeSelectorOpNotIn,
 		Values:   []string{"true"},
 	}
-	if len(selector.NodeSelectorTerms) == 0 {
-		if created {
-			selector.NodeSelectorTerms = []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{requirement}}}
-		}
-		return
-	}
-	// Required node affinity terms are ORed. Adding an independent term would
-	// bypass any existing constraint, so merge the requirement into every term.
-	for i := range selector.NodeSelectorTerms {
-		term := &selector.NodeSelectorTerms[i]
-		if hasNodeSelectorRequirement(*term, requirement) {
-			continue
-		}
-		term.MatchExpressions = append(term.MatchExpressions, requirement)
-	}
-}
-
-func hasNodeSelectorRequirement(term corev1.NodeSelectorTerm, requirement corev1.NodeSelectorRequirement) bool {
-	for _, existing := range term.MatchExpressions {
-		if existing.Key != requirement.Key || existing.Operator != requirement.Operator || len(existing.Values) != len(requirement.Values) {
-			continue
-		}
-		matched := true
-		for i := range existing.Values {
-			if existing.Values[i] != requirement.Values[i] {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
-		}
-	}
-	return false
+	nodeplacement.AndRequired(podSpec, []corev1.NodeSelectorRequirement{requirement}, nil)
 }
 
 func applyNodeSelector(podSpec *corev1.PodSpec, selector map[string]string) {
-	if podSpec.NodeSelector == nil {
-		podSpec.NodeSelector = map[string]string{}
-	}
-	podSpec.NodeSelector["rlark.io/enabled"] = "true"
-	for key, value := range selector {
-		podSpec.NodeSelector[key] = value
-	}
-	// A multi-value placement selector can only be expressed through
-	// nodeAffinity: a comma separated value is not a valid Kubernetes label
-	// value, so leaving it in NodeSelector makes the API server reject the
-	// whole Pod template. Normalize every such key currently on the template,
-	// because the compatibility decode may already have merged the Task
-	// placement into it before this mutation runs.
-	keys := make([]string, 0, len(podSpec.NodeSelector))
-	for key, value := range podSpec.NodeSelector {
-		if strings.Contains(value, ",") {
-			keys = append(keys, key)
+	// DecodeTask validates placement before the adapter. Keep this mutation
+	// fail-closed for callers that bypass decode rather than broadening it.
+	if err := nodeplacement.ApplyNativeSelector(podSpec, selector); err != nil {
+		if podSpec.Affinity == nil {
+			podSpec.Affinity = &corev1.Affinity{}
 		}
-	}
-	if len(keys) == 0 {
-		return
-	}
-	sort.Strings(keys)
-	requirements := make([]corev1.NodeSelectorRequirement, 0, len(keys))
-	for _, key := range keys {
-		values := strings.Split(podSpec.NodeSelector[key], ",")
-		for i := range values {
-			values[i] = strings.TrimSpace(values[i])
+		if podSpec.Affinity.NodeAffinity == nil {
+			podSpec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
 		}
-		requirements = append(requirements, corev1.NodeSelectorRequirement{Key: key, Operator: corev1.NodeSelectorOpIn, Values: values})
-		delete(podSpec.NodeSelector, key)
-	}
-	if podSpec.Affinity == nil {
-		podSpec.Affinity = &corev1.Affinity{}
-	}
-	if podSpec.Affinity.NodeAffinity == nil {
-		podSpec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
-	}
-	if podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
 		podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{}
 	}
-	required := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	required.NodeSelectorTerms = append(required.NodeSelectorTerms, corev1.NodeSelectorTerm{MatchExpressions: requirements})
+	_ = nodeplacement.ApplyNativeSelector(podSpec, map[string]string{"rlark.io/enabled": "true"}) // fixed valid native requirement
 }

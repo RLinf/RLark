@@ -191,11 +191,12 @@ test("mock topology exposes a real disk warning on gpu-cloud-01", () => {
 test("node detail separates scheduling resources from monitored usage", () => {
   assert.match(clustersSource, /label: zh \? "磁盘" : "Storage"/);
   assert.match(clustersSource, /getNodeDiskUsage\(node\)/);
-  // Disk alerts come from node status and monitored usage, not a client-side
-  // resource-pressure conclusion.
+  // Disk alerts come from node status and monitored usage, and the threshold
+  // lives in the shared helper so the node detail page and the job detail page
+  // reach the same conclusion for the same node.
   assert.match(
     clustersSource,
-    /node\.status\?\.diskPressure === true \|\|\s*\(diskPercent !== null && diskPercent >= 90\)/,
+    /isDiskUsageWarning\(node\) \|\|\s*\(diskPercent !== null && diskPercent >= DISK_USAGE_WARNING_PERCENT\)/,
   );
   assert.match(
     clustersSource,
@@ -447,7 +448,7 @@ test("stopping a job returns after setting the stop marker", () => {
   assert.doesNotMatch(jobsSource, /waitForJobWorkersStopped/);
   assert.match(
     backendSource,
-    /setStopped\(name: string, stopped: boolean\)[\s\S]*?body: \{ spec: \{ suspended: stopped \} \}/,
+    /setStopped\(name: string, stopped: boolean\)[\s\S]*?body: \{ spec: \{ suspended: true \} \}/,
   );
   assert.match(jobsSource, /\.\.\.j,[\s\S]*?stopped,/);
   assert.match(
@@ -502,14 +503,50 @@ test("worker details show cluster and link node names", () => {
   );
 });
 
-test("cloning a job without a node selector preserves automatic placement", () => {
-  assert.match(createJobSource, /sourceJob\.resources\s*\.filter/);
+test("cloning a job restores the persisted placement mode before guessing", () => {
+  assert.match(
+    createJobSource,
+    /const persisted = sourceJob\.placementModes\?\.\[resource\.role\]/,
+  );
   assert.match(
     createJobSource,
     /parseNodeSelectorStr\(resource\.nodeSelector\)/,
   );
+  assert.match(createJobSource, /modes\[resource\.role\] = "model"/);
+});
+
+// 网络域被删除后 Pod 仍能启动，但控制器不会再为它分配网络域 IP，界面上没有任何
+// 报错。详情页必须按周期比对现存的网络域，把这种静默失效暴露出来。判定逻辑本身
+// 的行为由 tests/domain-availability.test.mjs 逐轮驱动；这里只校验页面把它接到了
+// 周期刷新上，并保留告警与「编辑后重启」入口。
+test("job detail flags a deleted network domain and offers edit and restart", () => {
   assert.match(
-    createJobSource,
-    /\.map\(\(resource\) => \[resource\.role, "model" as const\]\)/,
+    jobsSource,
+    /const \[domainAvailability, setDomainAvailability\] =\s*useState<DomainAvailability>\(NONE_DOMAIN_AVAILABILITY\)/,
+  );
+  // Job 刷新不会改变域名，所以必须按周期重新查询 Domain，而不是只在打开时查一次。
+  assert.match(jobsSource, /useAutoRefresh\(/);
+  assert.match(jobsSource, /domainsApi\.list\(\)/);
+  assert.match(jobsSource, /nextDomainAvailability\(/);
+  assert.match(
+    jobsSource,
+    /isDomainMissing\(domainAvailability, job\.domain\)/,
+  );
+  // 查询失败不能被当成“已删除”，必须显式传 null 让判定保留上一轮结论。
+  assert.match(jobsSource, /domains = null;/);
+  assert.match(jobsSource, /该网络域已被删除/);
+  assert.match(jobsSource, /This network domain was deleted/);
+  assert.match(jobsSource, /label: zh \? "编辑后重启" : "Edit and restart"/);
+  assert.match(jobsSource, /onClick: lifecycleActions\.onRestart/);
+  assert.match(jobsSource, /className="public-config-value-warning"/);
+  // 告警文案是配置行的第三个网格子项，必须跨满整行才不会被挤进标签列。
+  assert.match(
+    jobsStyles,
+    /\.public-basic-config-list \.public-config-value-warning \{[\s\S]*grid-column: 1 \/ -1/,
+  );
+  assert.match(jobsStyles, /\.public-config-value-warning-action \{/);
+  assert.match(
+    jobsStyles,
+    /\.public-basic-config-list code\.public-config-value-invalid \{/,
   );
 });

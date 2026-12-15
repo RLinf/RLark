@@ -22,4 +22,6 @@ const (
 	RayHeadTaskNameAnnotation  = "rlark.io/ray-head-task-name"
 	RayTotalNodesAnnotation    = "rlark.io/ray-total-nodes"
 	RayNodeRankStartAnnotation = "rlark.io/ray-node-rank-start"
+
+	PodAliasesAnnotation = "rlark.io/aliases"
 )

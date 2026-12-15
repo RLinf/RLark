@@ -662,7 +662,9 @@ export function NodeResourceBrowser({
                   )}
                   {onToggleScheduling ? (
                     <span className="node-scheduling-actions">
-                      {onUnmanageNode ? (
+                      {onUnmanageNode &&
+                      node.spec.runtime?.type !== "Docker" &&
+                      node.spec.runtime?.type !== "Raw" ? (
                         <AdminNodeRowMenu
                           node={node}
                           schedulingKind={scheduling.kind}

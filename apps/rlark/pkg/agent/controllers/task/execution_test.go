@@ -13,6 +13,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,13 +31,15 @@ import (
 	kubernetesssh "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/environment/kubernetes/ssh"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	raykubernetes "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/binding"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination/coordinator"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/observability"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/binding"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination/coordinator"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/observability"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/workload"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
@@ -245,7 +248,9 @@ func TestKubernetesExecutionCoordinatorUsesConfiguredTensorBoardImage(t *testing
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
-	execution, err := newKubernetesExecutionCoordinator(context.Background(), executionFakeBuilder(scheme).Build(), KubernetesExecutionConfigFromEnvironment("rlark:test"))
+	config := KubernetesExecutionConfigFromEnvironment("rlark:test")
+	config.RestartableInitContainers = true
+	execution, err := newKubernetesExecutionCoordinator(context.Background(), executionFakeBuilder(scheme).Build(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1028,6 +1033,476 @@ func TestStopWaitsForOriginMainWorkloadDeletion(t *testing.T) {
 	}
 }
 
+func claimedBatchJobTask(phase rlarkv1alpha1.TaskPhase) *rlarkv1alpha1.Task {
+	task := claimedExecutionTask(phase)
+	task.Spec.Workload.Carrier.Type = taskapi.CarrierTypeKubernetesBatchJob
+	task.Annotations[host.TaskClaimedCarrierTypeAnnotation] = taskapi.CarrierTypeKubernetesBatchJob
+	task.Spec.Workload.Carrier.Parameters.Raw = []byte(`{}`)
+	task.Spec.Workload.Parameters.Raw = []byte(`{"role":"head","totalNodes":1}`)
+	task.Spec.Workload.Template.Spec.Containers = []corev1.Container{{Name: "main", Image: "example:v1"}}
+	return task
+}
+
+func TestBatchJobConfigurationChangeWaitsForDeletionAndRecreates(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(*rlarkv1alpha1.Task)
+		check  func(*batchv1.Job) bool
+	}{
+		{"image", func(task *rlarkv1alpha1.Task) { task.Spec.Workload.Template.Spec.Containers[0].Image = "example:v2" }, func(job *batchv1.Job) bool { return job.Spec.Template.Spec.Containers[0].Image == "example:v2" }},
+		{"same generation image", func(task *rlarkv1alpha1.Task) { task.Spec.Workload.Template.Spec.Containers[0].Image = "example:v2" }, func(job *batchv1.Job) bool { return job.Spec.Template.Spec.Containers[0].Image == "example:v2" }},
+		{"script", func(task *rlarkv1alpha1.Task) {
+			task.Spec.Workload.Parameters.Raw = []byte(`{"role":"head","totalNodes":1,"run":{"inline":"echo updated"}}`)
+		}, func(job *batchv1.Job) bool {
+			return slices.ContainsFunc(job.Spec.Template.Spec.Containers[0].Env, func(env corev1.EnvVar) bool { return env.Name == "RLARK_RUN_SCRIPT" && env.Value == "echo updated" })
+		}},
+		{"ttl", func(task *rlarkv1alpha1.Task) {
+			task.Spec.Workload.Carrier.Parameters.Raw = []byte(`{"ttlSecondsAfterFinished":120}`)
+		}, func(job *batchv1.Job) bool {
+			return job.Spec.TTLSecondsAfterFinished != nil && *job.Spec.TTLSecondsAfterFinished == 120
+		}},
+		{"deadline", func(task *rlarkv1alpha1.Task) {
+			task.Spec.Workload.Carrier.Parameters.Raw = []byte(`{"activeDeadlineSeconds":60}`)
+		}, func(job *batchv1.Job) bool {
+			return job.Spec.ActiveDeadlineSeconds != nil && *job.Spec.ActiveDeadlineSeconds == 60
+		}},
+		{"retry", func(task *rlarkv1alpha1.Task) {
+			task.Spec.Workload.Carrier.Parameters.Raw = []byte(`{"backoffLimit":2}`)
+		}, func(job *batchv1.Job) bool { return job.Spec.BackoffLimit != nil && *job.Spec.BackoffLimit == 2 }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := executionScheme(t)
+			task := claimedBatchJobTask(rlarkv1alpha1.TaskPhasePending)
+			management := executionFakeBuilder(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+			local := &batchJobDefaultingClient{operationCountingClient: &operationCountingClient{Client: executionFakeBuilder(scheme).WithStatusSubresource(&batchv1.Job{}).Build()}}
+			execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller := newHostedTestController(t, base.Controller{AgentType: string(rlarkv1alpha1.AgentTypeKubernetes), ManagementNamespace: "cluster", ManagementClient: management, LocalKubeClient: local}, execution)
+			key := client.ObjectKeyFromObject(task)
+			rootKey := client.ObjectKey{Namespace: tenant.DefaultNamespace, Name: task.Name}
+			if _, err := controller.host.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			var root batchv1.Job
+			if err := local.Get(ctx, rootKey, &root); err != nil {
+				t.Fatal(err)
+			}
+			root.UID = "old-job-uid"
+			root.Finalizers = []string{"test/hold-deletion"}
+			if err := local.Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			root.Status.Active = 1
+			if err := local.Status().Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			local.creates, local.updates, local.deletes = 0, 0, 0
+			if _, err := controller.host.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			if local.deletes != 0 {
+				t.Fatal("unchanged execution was deleted")
+			}
+			if err := management.Get(ctx, key, task); err != nil {
+				t.Fatal(err)
+			}
+			tt.mutate(task)
+			if tt.name != "same generation image" {
+				task.Generation++
+			}
+			if err := management.Update(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := controller.host.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			if err := local.Get(ctx, rootKey, &root); err != nil {
+				t.Fatal(err)
+			}
+			if root.DeletionTimestamp.IsZero() || local.deletes != 1 || local.creates != 0 {
+				t.Fatalf("replacement not requested: deletes=%d creates=%d", local.deletes, local.creates)
+			}
+			// An old Job's completion during foreground deletion must not protect the new generation.
+			root.Status = batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}
+			if err := local.Status().Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				result, err := controller.host.Reconcile(ctx, key)
+				if err != nil || result.Reason == "BatchJobFinished" {
+					t.Fatalf("replacement blocked: result=%#v err=%v", result, err)
+				}
+			}
+			var reported rlarkv1alpha1.Task
+			if err := management.Get(ctx, key, &reported); err != nil {
+				t.Fatal(err)
+			}
+			if reported.Status.Phase == rlarkv1alpha1.TaskPhaseSucceeded || reported.Status.Phase == rlarkv1alpha1.TaskPhaseFailed || local.creates != 0 {
+				t.Fatalf("old execution completed new generation: %#v creates=%d", reported.Status, local.creates)
+			}
+			// Fake clients have no GC; releasing this finalizer confirms old Job removal.
+			if err := local.Get(ctx, rootKey, &root); err != nil {
+				t.Fatal(err)
+			}
+			root.Finalizers = nil
+			if err := local.Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := controller.host.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			if err := local.Get(ctx, rootKey, &root); err != nil {
+				t.Fatal(err)
+			}
+			if root.UID == "old-job-uid" || root.Annotations[ManagementTaskGenerationAnnotation] != fmt.Sprint(task.Generation) || !tt.check(&root) {
+				t.Fatalf("new configuration not applied: %#v", root.Spec)
+			}
+			deletes := local.deletes
+			for i := 0; i < 3; i++ {
+				if _, err := controller.host.Reconcile(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if local.deletes != deletes {
+				t.Fatal("new execution repeatedly deleted")
+			}
+		})
+	}
+}
+
+func TestBatchJobDeletingRootBypassesFastObservation(t *testing.T) {
+	ctx := context.Background()
+	scheme := executionScheme(t)
+	task := claimedBatchJobTask(rlarkv1alpha1.TaskPhasePending)
+	management := executionFakeBuilder(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+	local := &batchJobDefaultingClient{operationCountingClient: &operationCountingClient{Client: executionFakeBuilder(scheme).WithStatusSubresource(&batchv1.Job{}).Build()}}
+	execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := newHostedTestController(t, base.Controller{AgentType: string(rlarkv1alpha1.AgentTypeKubernetes), ManagementNamespace: "cluster", ManagementClient: management, LocalKubeClient: local}, execution)
+	key := client.ObjectKeyFromObject(task)
+	if _, err := controller.host.Reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	var root batchv1.Job
+	rootKey := client.ObjectKey{Namespace: tenant.DefaultNamespace, Name: task.Name}
+	if err := local.Get(ctx, rootKey, &root); err != nil {
+		t.Fatal(err)
+	}
+	root.UID = "job-uid"
+	root.Finalizers = []string{"test/hold-deletion"}
+	if err := local.Update(ctx, &root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controller.host.Reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	ref := agentruntime.ObjectRef{RuntimeID: kubernetesruntime.DefaultID, ID: batchv1.SchemeGroupVersion.WithKind("Job").String(), Namespace: root.Namespace, Name: root.Name, UID: string(root.UID), LogicalTask: agentruntime.LogicalTaskID{Namespace: task.Namespace, Name: task.Name}}
+	hints := trigger.Set{Key: trigger.Key{Namespace: key.Namespace, Name: key.Name}, Kinds: map[trigger.Kind]struct{}{trigger.RuntimeState: {}}, RuntimeID: kubernetesruntime.DefaultID, ObjectUID: string(task.UID), Generation: task.Generation, Roots: []agentruntime.ObjectRef{ref}}
+	if _, ok := controller.fastCandidate(ctx, key, hints); !ok {
+		t.Fatal("unchanged Job did not qualify for fast observation")
+	}
+	if err := local.Delete(ctx, &root); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Get(ctx, rootKey, &root); err != nil {
+		t.Fatal(err)
+	}
+	root.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if err := local.Status().Update(ctx, &root); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := controller.fastCandidate(ctx, key, hints); ok {
+		t.Fatal("deleting Job qualified for fast observation")
+	}
+	if _, err := controller.dispatch(ctx, key, hints); err != nil {
+		t.Fatal(err)
+	}
+	var reported rlarkv1alpha1.Task
+	if err := management.Get(ctx, key, &reported); err != nil {
+		t.Fatal(err)
+	}
+	if reported.Status.Phase != rlarkv1alpha1.TaskPhasePending {
+		t.Fatalf("deleting Job published terminal result: %#v", reported.Status)
+	}
+}
+
+func TestBatchJobTerminalProtectionScope(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		carrier string
+		phase   rlarkv1alpha1.TaskPhase
+		stale   bool
+		want    bool
+	}{
+		{"success", taskapi.CarrierTypeKubernetesBatchJob, rlarkv1alpha1.TaskPhaseSucceeded, false, true},
+		{"failure", taskapi.CarrierTypeKubernetesBatchJob, rlarkv1alpha1.TaskPhaseFailed, false, true},
+		{"stale success", taskapi.CarrierTypeKubernetesBatchJob, rlarkv1alpha1.TaskPhaseSucceeded, true, false},
+		{"stale failure", taskapi.CarrierTypeKubernetesBatchJob, rlarkv1alpha1.TaskPhaseFailed, true, false},
+		{"pending", taskapi.CarrierTypeKubernetesBatchJob, rlarkv1alpha1.TaskPhasePending, false, false},
+		{"running", taskapi.CarrierTypeKubernetesBatchJob, rlarkv1alpha1.TaskPhaseRunning, false, false},
+		{"stopped", taskapi.CarrierTypeKubernetesBatchJob, rlarkv1alpha1.TaskPhaseStopped, false, false},
+		{"deployment", taskapi.CarrierTypeKubernetesDeployment, rlarkv1alpha1.TaskPhaseFailed, false, false},
+		{"statefulset", taskapi.CarrierTypeKubernetesStatefulSet, rlarkv1alpha1.TaskPhaseSucceeded, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			task := claimedBatchJobTask(tt.phase)
+			task.Spec.Workload.Carrier.Type = tt.carrier
+			task.Status.ObservedGeneration = task.Generation
+			if tt.stale {
+				task.Status.ObservedGeneration--
+			}
+			if got := batchJobTaskFinished(task); got != tt.want {
+				t.Fatalf("finished = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// batchJobDefaultingClient supplies the Job selector normally defaulted by the API server.
+type batchJobDefaultingClient struct {
+	*operationCountingClient
+}
+
+func (c *batchJobDefaultingClient) Create(ctx context.Context, object client.Object, options ...client.CreateOption) error {
+	if job, ok := object.(*batchv1.Job); ok && job.Spec.Selector == nil {
+		job.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{ManagementTaskUIDLabel: job.Annotations[ManagementTaskUIDAnnotation]}}
+	}
+	return c.operationCountingClient.Create(ctx, object, options...)
+}
+
+func TestBatchJobTerminalResultSurvivesTTLAndAgentRestart(t *testing.T) {
+	for _, phase := range []rlarkv1alpha1.TaskPhase{rlarkv1alpha1.TaskPhaseSucceeded, rlarkv1alpha1.TaskPhaseFailed} {
+		t.Run(string(phase), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := executionScheme(t)
+			task := claimedBatchJobTask(rlarkv1alpha1.TaskPhasePending)
+			management := executionFakeBuilder(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+			local := &batchJobDefaultingClient{operationCountingClient: &operationCountingClient{Client: executionFakeBuilder(scheme).WithStatusSubresource(&batchv1.Job{}).Build()}}
+			newController := func() *Controller {
+				execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return newHostedTestController(t, base.Controller{AgentType: string(rlarkv1alpha1.AgentTypeKubernetes), ManagementNamespace: "cluster", ManagementClient: management, LocalKubeClient: local}, execution)
+			}
+			controller := newController()
+			key := client.ObjectKeyFromObject(task)
+			if _, err := controller.host.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			rootKey := client.ObjectKey{Namespace: tenant.DefaultNamespace, Name: task.Name}
+			var root batchv1.Job
+			if err := local.Get(ctx, rootKey, &root); err != nil {
+				t.Fatal(err)
+			}
+			root.UID = "job-uid"
+			if err := local.Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			if phase == rlarkv1alpha1.TaskPhaseSucceeded {
+				root.Status.Succeeded = 1
+				root.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+			} else {
+				root.Status.Failed = 1
+				root.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			}
+			if err := local.Status().Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := controller.host.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			var reported rlarkv1alpha1.Task
+			if err := management.Get(ctx, key, &reported); err != nil {
+				t.Fatal(err)
+			}
+			if reported.Status.Phase != phase || reported.Status.ObservedGeneration != reported.Generation {
+				t.Fatalf("completion not reported: %#v", reported.Status)
+			}
+			before := reported.Status.DeepCopy()
+			// A late root hint must not overwrite the persisted terminal result.
+			root.Status = batchv1.JobStatus{Active: 1}
+			if err := local.Status().Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			ref := agentruntime.ObjectRef{RuntimeID: kubernetesruntime.DefaultID, ID: batchv1.SchemeGroupVersion.WithKind("Job").String(), Namespace: root.Namespace, Name: root.Name, UID: string(root.UID)}
+			hints := trigger.Set{Key: trigger.Key{Namespace: key.Namespace, Name: key.Name}, Kinds: map[trigger.Kind]struct{}{trigger.RuntimeState: {}}, RuntimeID: kubernetesruntime.DefaultID, ObjectUID: string(task.UID), Generation: task.Generation, Roots: []agentruntime.ObjectRef{ref}}
+			if _, err := controller.dispatch(ctx, key, hints); err != nil {
+				t.Fatal(err)
+			}
+			// Fake clients do not run Kubernetes TTL: deletion simulates its effect.
+			if err := local.Delete(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			local.creates, local.updates, local.deletes = 0, 0, 0
+			for _, current := range []*Controller{controller, controller, newController()} {
+				result, err := current.host.Reconcile(ctx, key)
+				if err != nil || result.Reason != "BatchJobFinished" {
+					t.Fatalf("terminal reconciliation: result=%#v err=%v", result, err)
+				}
+			}
+			if local.creates != 0 || local.updates != 0 || local.deletes != 0 {
+				t.Fatalf("terminal Task wrote Runtime resources: %#v", local)
+			}
+			if err := management.Get(ctx, key, &reported); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(&reported.Status, before) {
+				t.Fatalf("terminal result changed: %#v", reported.Status)
+			}
+			// Restart deletes the old Task before creating a new incarnation.
+			if err := management.Delete(ctx, &reported); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 3; i++ {
+				if _, err := controller.host.Reconcile(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restarted := claimedBatchJobTask(rlarkv1alpha1.TaskPhasePending)
+			restarted.UID = "restart-uid"
+			if err := management.Create(ctx, restarted); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newController().host.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			if err := local.Get(ctx, rootKey, &root); err != nil {
+				t.Fatalf("new Task did not recreate Job: %v", err)
+			}
+			if root.Annotations[ManagementTaskUIDAnnotation] != string(restarted.UID) {
+				t.Fatal("restarted Job belongs to the old Task")
+			}
+		})
+	}
+}
+
+func TestBatchJobRecoversBeforeTerminalProtection(t *testing.T) {
+	ctx := context.Background()
+	scheme := executionScheme(t)
+	task := claimedBatchJobTask(rlarkv1alpha1.TaskPhasePending)
+	task.Spec.Workload.Carrier.Parameters.Raw = []byte(`{"backoffLimit":1}`)
+	management := executionFakeBuilder(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+	local := &batchJobDefaultingClient{operationCountingClient: &operationCountingClient{Client: executionFakeBuilder(scheme).WithStatusSubresource(&batchv1.Job{}, &corev1.Pod{}).Build()}}
+	execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := newHostedTestController(t, base.Controller{AgentType: string(rlarkv1alpha1.AgentTypeKubernetes), ManagementNamespace: "cluster", ManagementClient: management, LocalKubeClient: local}, execution)
+	key := client.ObjectKeyFromObject(task)
+	if _, err := controller.host.Reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	var root batchv1.Job
+	if err := local.Get(ctx, client.ObjectKey{Namespace: tenant.DefaultNamespace, Name: task.Name}, &root); err != nil {
+		t.Fatal(err)
+	}
+	root.UID = "job-uid"
+	if err := local.Update(ctx, &root); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: root.Namespace, UID: "pod-uid", Labels: root.Spec.Selector.MatchLabels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&root, batchv1.SchemeGroupVersion.WithKind("Job"))}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "example:v1"}}}}
+	if err := local.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		name   string
+		status batchv1.JobStatus
+		state  corev1.ContainerState
+		phase  rlarkv1alpha1.TaskPhase
+	}{
+		{"image pull", batchv1.JobStatus{Active: 1}, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}, rlarkv1alpha1.TaskPhaseRunning},
+		{"container config", batchv1.JobStatus{Active: 1}, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CreateContainerConfigError"}}, rlarkv1alpha1.TaskPhaseRunning},
+		{"retry running", batchv1.JobStatus{Failed: 1, Active: 1}, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}}, rlarkv1alpha1.TaskPhaseRunning},
+		{"recovered", batchv1.JobStatus{Active: 1}, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, rlarkv1alpha1.TaskPhaseRunning},
+		{"complete", batchv1.JobStatus{Succeeded: 1, Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Completed"}}, rlarkv1alpha1.TaskPhaseSucceeded},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			root.Status = step.status
+			if err := local.Status().Update(ctx, &root); err != nil {
+				t.Fatal(err)
+			}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: step.state}}
+			if err := local.Status().Update(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			result, err := controller.host.Reconcile(ctx, key)
+			if err != nil || result.Reason == "BatchJobFinished" {
+				t.Fatalf("observation blocked: result=%#v err=%v", result, err)
+			}
+			var reported rlarkv1alpha1.Task
+			if err := management.Get(ctx, key, &reported); err != nil {
+				t.Fatal(err)
+			}
+			if reported.Status.Phase != step.phase || reported.Status.ObservedGeneration != reported.Generation {
+				t.Fatalf("unexpected observation: %#v", reported.Status)
+			}
+			if step.state.Waiting != nil && !strings.Contains(reported.Status.Message, step.state.Waiting.Reason) {
+				t.Fatalf("diagnostic lost: %q", reported.Status.Message)
+			}
+		})
+	}
+}
+
+func TestBatchJobStaleTerminalStatusDoesNotBlockExecution(t *testing.T) {
+	ctx := context.Background()
+	scheme := executionScheme(t)
+	task := claimedBatchJobTask(rlarkv1alpha1.TaskPhaseSucceeded)
+	task.Status.ObservedGeneration = task.Generation - 1
+	management := executionFakeBuilder(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+	local := &batchJobDefaultingClient{operationCountingClient: &operationCountingClient{Client: executionFakeBuilder(scheme).Build()}}
+	execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := newHostedTestController(t, base.Controller{AgentType: string(rlarkv1alpha1.AgentTypeKubernetes), ManagementNamespace: "cluster", ManagementClient: management, LocalKubeClient: local}, execution)
+	result, err := controller.host.Reconcile(ctx, client.ObjectKeyFromObject(task))
+	if err != nil || result.Reason == "BatchJobFinished" || local.creates == 0 {
+		t.Fatalf("stale status blocked execution: result=%#v creates=%d err=%v", result, local.creates, err)
+	}
+}
+
+func TestBatchJobTerminalProtectionAllowsCleanup(t *testing.T) {
+	for _, action := range []string{"suspend", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := executionScheme(t)
+			task := claimedBatchJobTask(rlarkv1alpha1.TaskPhaseSucceeded)
+			task.Status.ObservedGeneration = task.Generation
+			if action == "suspend" {
+				task.Spec.Suspended = true
+			}
+			management := executionFakeBuilder(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+			if action == "delete" {
+				if err := management.Delete(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+			}
+			root := raykubernetes.BuildBatchJob(task, tenant.DefaultNamespace, &task.Spec.Workload, taskapi.KubernetesBatchJobCarrierParametersV1{})
+			root.UID = "job-uid"
+			local := &operationCountingClient{Client: executionFakeBuilder(scheme).WithObjects(root).Build()}
+			execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller := newHostedTestController(t, base.Controller{AgentType: string(rlarkv1alpha1.AgentTypeKubernetes), ManagementNamespace: "cluster", ManagementClient: management, LocalKubeClient: local}, execution)
+			for i := 0; i < 3; i++ {
+				if _, err := controller.host.Reconcile(ctx, client.ObjectKeyFromObject(task)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if local.deletes == 0 || local.creates != 0 {
+				t.Fatalf("cleanup did not remove completed Job: %#v", local)
+			}
+		})
+	}
+}
+
 func TestKubernetesLifecycleResetsStaleStoppedStatus(t *testing.T) {
 	task := claimedExecutionTask(rlarkv1alpha1.TaskPhaseStopped)
 	decision, err := (kubernetesLifecycle{}).BeforeReconcile(context.Background(), host.LifecycleInput{External: task})
@@ -1389,6 +1864,86 @@ func TestRuntimeTriggerUsesVerifiedFastObservationAfterFullReconcile(t *testing.
 	}
 }
 
+// TestFullReconcileReportsObservedWorkloadPhase asserts a full reconcile
+// reports the observed Workload Phase. The targeted fast observation path is an
+// optimization, not the only writer: when every wakeup is forced onto the full
+// path (a desired-state or periodic hint, or several Runtime roots), an
+// observed transition would otherwise never be reported and the Task would stay
+// Pending while its Runtime is already running.
+func TestFullReconcileReportsObservedWorkloadPhase(t *testing.T) {
+	scheme := executionScheme(t)
+	task := claimedExecutionTask(rlarkv1alpha1.TaskPhasePending)
+	task.Spec.Workload.Template.Spec.Containers = []corev1.Container{{Name: "main", Image: "origin-main:v1"}}
+	management := executionFakeBuilder(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+	local := executionFakeBuilder(scheme).Build()
+	execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := newHostedTestController(t, base.Controller{AgentType: string(rlarkv1alpha1.AgentTypeKubernetes), ManagementNamespace: "cluster", ManagementClient: management, LocalKubeClient: local}, execution)
+	pull := &pullReconciler{c: controller}
+	key := client.ObjectKeyFromObject(task)
+	// First full reconcile creates the Runtime root, which cannot be ready yet.
+	if _, err := pull.Reconcile(context.Background(), reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var root appsv1.Deployment
+	if err := local.Get(context.Background(), client.ObjectKey{Namespace: tenant.DefaultNamespace, Name: task.Name}, &root); err != nil {
+		t.Fatal(err)
+	}
+	// The Runtime now observes the root as fully available, exactly as a cluster
+	// reports it once every replica is running.
+	root.Status = appsv1.DeploymentStatus{ObservedGeneration: root.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
+	if err := local.Status().Update(context.Background(), &root); err != nil {
+		t.Fatal(err)
+	}
+	// A second full reconcile must report the observed transition. No Runtime
+	// trigger is consumed here, so only the full path can write it.
+	if _, err := pull.Reconcile(context.Background(), reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var reported rlarkv1alpha1.Task
+	if err := management.Get(context.Background(), key, &reported); err != nil {
+		t.Fatal(err)
+	}
+	if reported.Status.Phase != rlarkv1alpha1.TaskPhaseRunning {
+		t.Fatalf("reported Task phase=%q message=%q, want %q", reported.Status.Phase, reported.Status.Message, rlarkv1alpha1.TaskPhaseRunning)
+	}
+	if reported.Status.ObservedGeneration != task.Generation {
+		t.Fatalf("reported ObservedGeneration=%d, want %d", reported.Status.ObservedGeneration, task.Generation)
+	}
+}
+
+func TestKubernetesWorkloadStatusIntent(t *testing.T) {
+	snapshot := coordination.TaskSnapshot{Identity: agentruntime.TaskIdentity{Logical: agentruntime.LogicalTaskID{Namespace: "cluster", Name: "task"}, ObjectUID: "uid", Generation: 3}}
+	instances := agentruntime.InstanceSnapshot{Instances: []agentruntime.Instance{{Conditions: []agentruntime.InstanceCondition{{Source: "kubernetes", Scope: "node", Subject: "node-a"}}}}}
+	result := coordinator.ReconcileResult{Evaluation: coordinator.Result{
+		Observation: workload.Observation{Phase: workload.Phase(rlarkv1alpha1.TaskPhaseRunning), Message: "all replicas available"},
+		Instances:   instances,
+	}}
+	intent := kubernetesWorkloadStatusIntent(result, snapshot)
+	if intent == nil {
+		t.Fatal("an observed Workload Phase must be projected into a Status intent")
+	}
+	if intent.ObjectUID != "uid" || intent.Generation != 3 {
+		t.Fatalf("intent is not fenced to the observed Task incarnation: %#v", intent)
+	}
+	if intent.Phase != string(rlarkv1alpha1.TaskPhaseRunning) || !intent.MessageSet || intent.Message != "all replicas available" {
+		t.Fatalf("intent=%#v", intent)
+	}
+	if !intent.ObservedSet || !slices.Equal(intent.Observed.Nodes, []string{"node-a"}) {
+		t.Fatalf("intent observed nodes=%#v", intent.Observed.Nodes)
+	}
+	if intent.Priority != host.StatusPriorityWorkload {
+		t.Fatalf("intent priority=%d, want the compatibility Workload priority so lifecycle intents still win", intent.Priority)
+	}
+	// An evaluation without a projected Phase carries no observed result. Writing
+	// the zero value would clear the previously reported observation.
+	if got := kubernetesWorkloadStatusIntent(coordinator.ReconcileResult{Evaluation: coordinator.Result{Instances: instances}}, snapshot); got != nil {
+		t.Fatalf("intent=%#v, want no Status write without an observed Phase", got)
+	}
+}
+
 func TestPullReconcileRequeuesTriggerWakeupPressureWithoutError(t *testing.T) {
 	scheme := executionScheme(t)
 	task := claimedExecutionTask(rlarkv1alpha1.TaskPhasePending)
@@ -1455,6 +2010,9 @@ func executionScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := batchv1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	if err := corev1.AddToScheme(scheme); err != nil {

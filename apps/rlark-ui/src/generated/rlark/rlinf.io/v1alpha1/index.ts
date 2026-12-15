@@ -9,5 +9,6 @@ export * from "./Job.js";
 export * from "./Node.js";
 export * from "./Pod.js";
 export * from "./Task.js";
+export * from "./UniversalPod.js";
 export * from "./UpgradeJob.js";
 export * from "./Workflow.js";

@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        module: [api, apps/rlark, apps/embodied-runtime]
+        module: [api, apps/rlark, apps/rlark-gateway, apps/rlarkadm, apps/embodied-runtime]
     steps:
       - uses: actions/checkout@v5
 
@@ -132,6 +132,11 @@ jobs:
 
       - name: Build documentation
         run: mkdocs build --strict --config-file apps/rlark/mkdocs.yml
+
+      # mkdocs build --strict only checks that every nav: entry resolves to a
+      # page. This check also fails on pages that exist but are unreachable.
+      - name: Check documentation navigation coverage
+        run: make test-docs-nav check-docs-nav
 
       - name: Check Markdown internal links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2

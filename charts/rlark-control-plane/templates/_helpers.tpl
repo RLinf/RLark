@@ -116,6 +116,17 @@ Usage: include "rlark-control-plane.managementArgs" .
 {{- end }}
 
 {{/*
+Return the in-cluster address of the control-plane Server.
+Components that call the Server API (signing, proxying) must reach the Server
+deployed by this release, so the address is derived from the release namespace.
+Set `serverAddress` to override it with an externally reachable address.
+Usage: include "rlark-control-plane.serverAddress" .
+*/}}
+{{- define "rlark-control-plane.serverAddress" -}}
+{{- default (printf "https://rlark-server.%s.svc:8443" .Release.Namespace) .Values.serverAddress }}
+{{- end }}
+
+{{/*
 Return volumes for management API connection.
 Usage: include "rlark-control-plane.managementVolumes" .
 */}}

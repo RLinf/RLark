@@ -67,8 +67,8 @@ func (realResyncTimer) Wait(ctx context.Context, duration time.Duration) error {
 	}
 }
 
-// resync periodically re-enqueues Pending Tasks so a lost Node watch event
-// cannot keep Task.status.pullProgress or Task.status.events stale forever.
+// resync periodically re-enqueues Pending Tasks and all UniversalPod Tasks so
+// lost Node/child watch events cannot indefinitely prevent state repair.
 //
 // It carries no memory of previous rounds: every scan recomputes the candidate
 // set from current management state, and the reconciler re-derives the
@@ -149,7 +149,7 @@ func (r *resync) scan(ctx context.Context) error {
 		}
 		for i := range tasks.Items {
 			task := &tasks.Items[i]
-			if task.Status.Phase != rlarkv1alpha1.TaskPhasePending {
+			if task.Status.Phase != rlarkv1alpha1.TaskPhasePending && !isUniversalPodTask(task) {
 				continue
 			}
 			if err := r.enqueue(ctx, task); err != nil {

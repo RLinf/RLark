@@ -26,6 +26,7 @@ export interface IPod {
    * PodSpec 包含 Pod 的标识和引用信息，由数据面上报时设置。
    */
   "spec"?: {
+    "aliases"?: Array<string>;
     "domain"?: string;
     "podName"?: string;
     "podNamespace"?: string;

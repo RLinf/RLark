@@ -7,6 +7,7 @@ import (
 )
 
 const metaSSHExtKey = "x-rlark-meta@rlark.io"
+const identitySSHExtKey = "x-rlark-identity@rlark.io"
 
 // SetSSHCertMeta sets the sSHCertMeta.
 func SetSSHCertMeta(template *gossh.Certificate, meta map[string]string) {
@@ -24,6 +25,13 @@ func SetSSHCertMeta(template *gossh.Certificate, meta map[string]string) {
 func GetSSHCertMeta(cert *gossh.Certificate) (map[string]string, bool) {
 	if cert == nil || cert.Extensions == nil {
 		return nil, false
+	}
+	if data, exists := cert.Extensions[identitySSHExtKey]; exists {
+		meta, ok := decodeIdentity([]byte(data))
+		if !ok || (meta["cert-role"] != "domain" && meta["cert-role"] != "ssh-guest") {
+			return nil, false
+		}
+		return meta, true
 	}
 	metaStr, ok := cert.Extensions[metaSSHExtKey]
 	if !ok {

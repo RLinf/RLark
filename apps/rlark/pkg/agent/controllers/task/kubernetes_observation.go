@@ -12,8 +12,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/observation"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 type kubernetesObservation struct {

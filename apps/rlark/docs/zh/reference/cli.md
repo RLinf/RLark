@@ -45,7 +45,11 @@ rlarkadm uninstall -f deploy-control-plane.yaml --purge -y
 
 ## rlarkctl (rlark-server-cli)
 
-Server 命令行工具。用于证书管理和代理访问。
+运维专用 Server CLI，用于证书管理和代理诊断，维护在
+`apps/rlarkadm/cmd/rlarkctl` 和 `apps/rlarkadm/pkg/servercli` 中，
+不是面向平台用户的 CLI。通过 `make -C apps/rlarkadm rlarkctl` 构建；
+现有帮助中的命令名 `rlark-server-cli`、参数和行为保持不变。
+移动 CLI 不会授予额外权限或改变 Server 授权前提。
 
 ### 全局参数
 
@@ -78,7 +82,8 @@ rlarkctl sign \
 
 ### rlarkctl revoke
 
-吊销证书。
+通过 Gateway 转发至 admin 专用核心接口吊销证书。要求核心 PostgreSQL，未配置存储返回 `503`。
+吊销影响后续认证检查，不终止已建立的会话。
 
 | 参数 | 缩写 | 类型 | 默认值 | 说明 |
 |------|------|------|--------|------|

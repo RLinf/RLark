@@ -5,26 +5,54 @@ apiVersion: rlark.io/v1alpha1
 kind: DeployConfig
 plane: control
 
-#db:
-#  host: 192.168.1.10
-#  port: 5432
-#  database: rlark
-#  user: rlark
-#  password: rlark123
-
-# --- 三选一 ---
+# Replace every password; restrict this file to the deploying operator (chmod 600).
+# Preserve the existing core database name and endpoint during upgrades.
+db:
+  host: postgresql
+  port: 5432
+  database: rlark_core
+  user: rlark_core
+  password: REPLACE_CORE_RUNTIME_PASSWORD
+  ssl-mode: disable
+gateway-db:
+  host: postgresql
+  port: 5432
+  database: rlark_gateway
+  user: rlark_gateway
+  password: REPLACE_GATEWAY_RUNTIME_PASSWORD
+  ssl-mode: disable
+db-migration:
+  host: postgresql
+  port: 5432
+  database: rlark_core
+  user: rlark_core_migration
+  password: REPLACE_CORE_MIGRATION_PASSWORD
+  ssl-mode: disable
+gateway-db-migration:
+  host: postgresql
+  port: 5432
+  database: rlark_gateway
+  user: rlark_gateway_migration
+  password: REPLACE_GATEWAY_MIGRATION_PASSWORD
+  ssl-mode: disable
+# Set enabled=false for externally provisioned PostgreSQL and update all connection endpoints.
+postgresql:
+  enabled: true
+  user: postgres
+  password: REPLACE_POSTGRES_BOOTSTRAP_PASSWORD
 
 kubernetes:
   kubeconfig: ~/.kube/config # kubeconfig for the target cluster
   # 使用目标 Kubernetes API 存储 RLark 资源且不部署 kcp/etcd：
   # management-api: kubernetes
-  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
-  server-image: ghcr.io/rlinf/rlark:v0.1.0
+  # Use matching builds supporting automatic startup database initialization.
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
+  server-image: ghcr.io/rlinf/rlark:v0.1.1
   kcp-image: kcp:v0.30.0
   # etcd-image: etcd:3.5.15-0
   postgresql-image: postgres:15
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
 
   # 组件镜像拉取策略：Always | IfNotPresent | Never，默认 Always
   #image-pull-policy: IfNotPresent
@@ -65,21 +93,4 @@ kubernetes:
   #    storage-class: ""
   #    size: 30Gi
 
-#docker:
-#  gateway-image: rlark-gateway:latest
-#  controller-manager-image: rlark-controller-manager:latest
-#  server-image: rlark-server:latest
-#  kcp-image: kcp:v0.30.0
-#  etcd-image: etcd:3.5
-#  postgresql-image: postgres:15
-#  ui-image: rlark-ui:latest
-#  # 组件镜像拉取策略：Always | IfNotPresent | Never，默认 Always
-#  image-pull-policy: IfNotPresent
-
-#raw:
-#  gateway-artifact: https://github.com/rlinf/rlark/releases/download/v0.1.0/rlark-gateway
-#  controller-manager-artifact: https://github.com/rlinf/rlark/releases/download/v0.1.0/rlark-controller-manager
-#  server-artifact: https://github.com/rlinf/rlark/releases/download/v0.1.0/rlark-server
-#  kcp-artifact: https://github.com/kcp-dev/kcp/releases/download/v0.30.0/kcp
-#  etcd-artifact: https://github.com/etcd-io/etcd/releases/download/v3.5.0/etcd
-#  postgresql-artifact: https://github.com/rlinf/rlark/releases/download/v0.1.0/rlark-postgresql
+# Automated control-plane storage initialization is Kubernetes-only.

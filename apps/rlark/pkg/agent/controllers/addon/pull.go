@@ -69,7 +69,12 @@ type pullReconciler struct {
 
 // Reconcile reconciles the resource.
 func (r *pullReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	logger := log.FromContext(ctx).WithValues("addon", req.NamespacedName)
+	logger := log.FromContext(ctx).WithValues(
+		"controller", "addon",
+		"resource", "Addon",
+		"namespace", req.Namespace,
+		"name", req.Name,
+	)
 
 	var mgmtAddon rlarkv1alpha1.Addon
 	if err := r.c.ManagementClient.Get(ctx, req.NamespacedName, &mgmtAddon); err != nil {
@@ -174,13 +179,16 @@ func (r *pullReconciler) Reconcile(ctx context.Context, req reconcile.Request) (
 }
 
 func (r *pullReconciler) applyObject(ctx context.Context, obj *unstructured.Unstructured, mgmtAddon *rlarkv1alpha1.Addon) error {
-	logger := log.FromContext(ctx).WithValues("kind", obj.GetKind(), "name", obj.GetName())
-
 	gvk := obj.GroupVersionKind()
 	// For namespaced resources, set namespace to the addon's namespace (cluster ID)
 	if obj.GetNamespace() == "" && isNamespaced(gvk) {
 		obj.SetNamespace(apis.Namespace)
 	}
+	logger := log.FromContext(ctx).WithValues(
+		"resource", obj.GetKind(),
+		"namespace", obj.GetNamespace(),
+		"name", obj.GetName(),
+	)
 
 	key := types.NamespacedName{Name: obj.GetName(), Namespace: obj.GetNamespace()}
 

@@ -41,6 +41,8 @@ type Interface interface {
 	Pods() PodInformer
 	// Tasks returns a TaskInformer.
 	Tasks() TaskInformer
+	// UniversalPods returns a UniversalPodInformer.
+	UniversalPods() UniversalPodInformer
 	// UpgradeJobs returns a UpgradeJobInformer.
 	UpgradeJobs() UpgradeJobInformer
 	// Workflows returns a WorkflowInformer.
@@ -101,6 +103,11 @@ func (v *version) Pods() PodInformer {
 // Tasks returns a TaskInformer.
 func (v *version) Tasks() TaskInformer {
 	return &taskInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// UniversalPods returns a UniversalPodInformer.
+func (v *version) UniversalPods() UniversalPodInformer {
+	return &universalPodInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // UpgradeJobs returns a UpgradeJobInformer.

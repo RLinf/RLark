@@ -11,7 +11,6 @@ import { Overview } from "./pages/Overview";
 import { ClustersPage } from "./pages/Clusters";
 import { ClusterManagementPage } from "./pages/ClusterManagement";
 import { JobsPage } from "./pages/Jobs";
-import { WorkflowsPage } from "./pages/Workflows";
 import {
   StorageClassesPage,
   StorageClassCreatePage,
@@ -368,16 +367,6 @@ export default function App() {
             onBack={() =>
               navigate("storageClass", undefined, { replace: true })
             }
-          />
-        )}
-        {page === "workflows" && (
-          <WorkflowsPage
-            copy={c}
-            selectedName={sub}
-            onSelect={(name?: string) =>
-              navigate("workflows", name, { replace: !name })
-            }
-            onJobClick={(name) => navigate("jobs", name)}
           />
         )}
         {page === "ssh-keys" && <SSHKeysPage copy={c} userName={userName} />}

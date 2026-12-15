@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"slices"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -37,14 +38,22 @@ type genericReconciler[T client.Object] struct {
 }
 
 func (r *genericReconciler[T]) saveToBackend(ctx context.Context, obj T) error {
+	start := time.Now()
 	m, err := r.handler.ToPersistedLastestModelObject(obj)
 	if err != nil {
+		r.shell.Metrics.ObserveSyncPersist(r.kind, "error", time.Since(start))
 		return err
 	}
 	if m == nil {
 		return nil
 	}
-	return r.backend.Save(ctx, m)
+	err = r.backend.Save(ctx, m)
+	if err != nil {
+		r.shell.Metrics.ObserveSyncPersist(r.kind, "error", time.Since(start))
+	} else {
+		r.shell.Metrics.ObserveSyncPersist(r.kind, "success", time.Since(start))
+	}
+	return err
 }
 
 func (r *genericReconciler[T]) syncResource(ctx context.Context, obj T) error {
@@ -105,7 +114,7 @@ func (r *genericReconciler[T]) reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	if r.handler != nil && !r.handler.ShouldSyncObject(obj) {
 		if err := r.removeFinalizer(ctx, obj); err != nil {
-			return finalizerFailure(err), err
+			return finalizerFailure(r.shell.Metrics, r.kind, err), err
 		}
 		return controller.Result{
 			Outcome: sharedreconcile.OutcomeDropped,
@@ -121,11 +130,12 @@ func (r *genericReconciler[T]) reconcile(ctx context.Context, req ctrl.Request) 
 		// The backend is the only external effect here and it is retried
 		// through the workqueue, so the finalizer must stay until the snapshot
 		// is actually persisted.
+		r.shell.Metrics.ObserveSyncFinalizerBlocked(r.kind, reasonPersistFailed)
 		return controller.Result{Reason: reasonPersistFailed}, err
 	}
 	if obj.GetDeletionTimestamp() == nil {
 		if err := r.ensureFinalizer(ctx, obj); err != nil {
-			return finalizerFailure(err), err
+			return finalizerFailure(r.shell.Metrics, r.kind, err), err
 		}
 		return controller.Result{
 			Outcome: sharedreconcile.OutcomeSucceeded,
@@ -135,7 +145,7 @@ func (r *genericReconciler[T]) reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if err := r.handleFinalizer(ctx, obj); err != nil {
-		return finalizerFailure(err), err
+		return finalizerFailure(r.shell.Metrics, r.kind, err), err
 	}
 	return controller.Result{
 		Outcome: sharedreconcile.OutcomeSucceeded,
@@ -144,12 +154,16 @@ func (r *genericReconciler[T]) reconcile(ctx context.Context, req ctrl.Request) 
 	}, nil
 }
 
-// finalizerFailure classifies a failed finalizer write. A conflict is the
-// expected outcome of racing another writer on the same metadata and is kept
-// distinct from a genuine write failure.
-func finalizerFailure(err error) controller.Result {
+// finalizerFailure classifies a failed finalizer write and also records it
+// as a finalizer-blocked event for metrics. A conflict is the expected,
+// benign case of another writer having won a race and is kept distinct from a
+// genuine write failure — but both mean the finalizer stayed, so both count.
+// metrics may be nil (observe call becomes a no-op, used by unit tests).
+func finalizerFailure(metrics *controller.Metrics, kind string, err error) controller.Result {
 	if apierrors.IsConflict(err) {
+		metrics.ObserveSyncFinalizerBlocked(kind, controller.ReasonStatusWriteConflict)
 		return controller.Result{Reason: controller.ReasonStatusWriteConflict}
 	}
+	metrics.ObserveSyncFinalizerBlocked(kind, reasonFinalizerWrite)
 	return controller.Result{Reason: reasonFinalizerWrite}
 }

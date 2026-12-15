@@ -219,8 +219,8 @@ clusters:
 versions:                      # 可选：多版本与升级，见“多版本与升级”
   initial: target
   definitions:
-    base:   {ref: main@<base-sha>,   images: {rlark: rlark:baseline, ui: rlark-ui:baseline}}
-    target: {ref: main@<target-sha>, images: {rlark: rlark:target,   ui: rlark-ui:target}}
+    base:   {ref: main@<base-sha>,   images: {rlark: rlark:baseline, gateway: rlark-gateway:baseline, ui: rlark-ui:baseline}}
+    target: {ref: main@<target-sha>, images: {rlark: rlark:target, gateway: rlark-gateway:target, ui: rlark-ui:target}}
   rollout:
     data:
       - {kind: deploy, name: rlark-agent, container: rlark-agent, slot: rlark, args: ["--image="]}
@@ -264,14 +264,14 @@ versions:
   definitions:                 # 一个版本 = ref + 若干命名镜像（不同组件不同镜像）
     base:
       ref: main@aaaaaaa
-      images: {rlark: rlark:baseline-aaaaaaa, ui: rlark-ui:baseline}
+      images: {rlark: rlark:baseline-aaaaaaa, gateway: rlark-gateway:baseline-aaaaaaa, ui: rlark-ui:baseline}
     target:
       ref: main@bbbbbbb
-      images: {rlark: rlark:target-bbbbbbb, ui: rlark-ui:target}
+      images: {rlark: rlark:target-bbbbbbb, gateway: rlark-gateway:target-bbbbbbb, ui: rlark-ui:target}
   rollout:                     # 切换版本时滚动哪些负载，以及各自用哪个镜像槽
     control:                   # 控制集群内
       - {kind: deploy, name: rlark-controller-manager, container: rlark-controller-manager, slot: rlark}
-      - {kind: deploy, name: rlark-gateway, container: rlark-gateway, slot: rlark}
+      - {kind: deploy, name: rlark-gateway, container: rlark-gateway, slot: gateway}
       - {kind: deploy, name: rlark-server, container: rlark-server, slot: rlark}
       - {kind: deploy, name: rlark-ui, container: rlark-ui, slot: ui}
     data:                      # 每个数据集群内

@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -17,9 +18,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	"github.com/rlinf/rlark/api/kubeclients/clientset/versioned"
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	executionruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	universalprovider "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime/universalpod"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/universalpod"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
@@ -67,12 +73,17 @@ type Reconciler struct {
 	// Resync configures the periodic fallback scan that bounds how long a lost
 	// watch event can keep an aggregated Task status stale.
 	Resync ResyncOptions
+	// UniversalPods is a trusted control-plane store, never a node API.
+	UniversalPods universalpod.Store
 }
 
 // +kubebuilder:rbac:groups=rlinf.io,resources=tasks,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rlinf.io,resources=tasks/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=rlinf.io,resources=tasks/finalizers,verbs=update
 // +kubebuilder:rbac:groups=rlinf.io,resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=rlinf.io,resources=universalpods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rlinf.io,resources=universalpods/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=rlinf.io,resources=universalpods/finalizers,verbs=update
 
 // Reconcile aggregates image pull progress and node events for a Task.
 //
@@ -99,7 +110,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 }
 
 func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controller.Result, error) {
-	logger := log.FromContext(ctx).WithValues("task", req.NamespacedName)
+	logger := log.FromContext(ctx).WithValues(
+		"controller", "task",
+		"resource", "Task",
+		"namespace", req.Namespace,
+		"name", req.Name,
+	)
 
 	var task rlarkv1alpha1.Task
 	if err := r.Get(ctx, req.NamespacedName, &task); err != nil {
@@ -111,6 +127,51 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 			}, nil
 		}
 		return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+	}
+	claimant := task.Annotations[host.TaskClaimantAnnotation]
+	if isUniversalPodTask(&task) {
+		if r.UniversalPods == nil {
+			return controller.Result{Reason: controller.ReasonReconcileFailed}, fmt.Errorf("UniversalPod store is not configured")
+		}
+		id := executionruntime.ID(task.Spec.Runtime.Name)
+		if id == "" {
+			id = "docker"
+		}
+		if claimant == universalPodClaimantIdentity {
+			id = executionruntime.ID(task.Annotations[universalPodRuntimeAnnotation])
+			if id == "" {
+				return controller.Result{Reason: controller.ReasonReconcileFailed}, fmt.Errorf("claimed UniversalPod Task has no frozen runtime identity")
+			}
+		} else if claimant == "" && task.Annotations[universalPodRuntimeAnnotation] != string(id) {
+			before := task.DeepCopy()
+			if task.Annotations == nil {
+				task.Annotations = map[string]string{}
+			}
+			task.Annotations[universalPodRuntimeAnnotation] = string(id)
+			if err := r.Patch(ctx, &task, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+			}
+		}
+		h, err := newUniversalPodHost(ctx, r.Client, r.UniversalPods, id)
+		if err != nil {
+			return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+		}
+		result, err := h.Reconcile(ctx, req.NamespacedName)
+		if errors.Is(err, universalprovider.ErrObservationPending) {
+			var current rlarkv1alpha1.Task
+			if err := r.Get(ctx, req.NamespacedName, &current); err != nil {
+				return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+			}
+			if current.UID != task.UID || current.Generation != task.Generation {
+				return controller.Result{Outcome: sharedreconcile.OutcomeRetrying, Reason: "TaskChangedDuringObservation", Retry: sharedreconcile.RetryDirective{Class: sharedreconcile.RetryConflict}}, nil
+			}
+			intent := host.IntentForTask(&current, rlarkv1alpha1.TaskPhasePending, "Awaiting node runtime observation", nil, host.StatusPriorityLifecycle)
+			if err := (host.KubernetesStatusWriter{Client: r.Client}).WriteStatus(ctx, &current, intent); err != nil {
+				return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+			}
+			return controller.Result{Outcome: sharedreconcile.OutcomeWaitingForChange, Reason: "AwaitingRuntimeObservation", Retry: sharedreconcile.RetryDirective{Class: sharedreconcile.RetryOnChange}}, nil
+		}
+		return controller.Result{Outcome: result.Outcome, Reason: result.Reason, Retry: result.Retry}, err
 	}
 
 	// Only aggregate while Pending. Once the task leaves Pending, any
@@ -156,8 +217,10 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 		return controller.Result{Reason: controller.ReasonStatusWriteFailed}, err
 	}
 
-	logger.Info(fmt.Sprintf("updated Task status: pullProgress=%d events=%d phase=%s",
-		len(aggregatedProgress), len(aggregatedEvents), task.Status.Phase))
+	logger.Info("updated Task status",
+		"pullProgress", len(aggregatedProgress),
+		"events", len(aggregatedEvents),
+		"phase", task.Status.Phase)
 	// The aggregation just converged. Do not requeue: the next Node report or
 	// the periodic resync provides the next wakeup.
 	return controller.Result{
@@ -347,6 +410,17 @@ func nodeEventsEqual(a, b []rlarkv1alpha1.NodeEvent) bool {
 //   - a leader-elected periodic resync, so a dropped watch event cannot keep an
 //     aggregated status stale forever.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.UniversalPods == nil {
+		apiClient, err := versioned.NewForConfig(mgr.GetConfig())
+		if err != nil {
+			return fmt.Errorf("create UniversalPod management client: %w", err)
+		}
+		store, err := universalpod.NewStore(apiClient)
+		if err != nil {
+			return err
+		}
+		r.UniversalPods = store
+	}
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(), &rlarkv1alpha1.Task{}, taskObservedNodeField, indexTaskByObservedNodes,
 	); err != nil {
@@ -360,6 +434,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&rlarkv1alpha1.Task{}).
+		Owns(&rlarkv1alpha1.UniversalPod{}).
 		Named("task").
 		Watches(
 			&rlarkv1alpha1.Node{},

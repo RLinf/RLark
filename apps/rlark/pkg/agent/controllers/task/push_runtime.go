@@ -11,7 +11,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 // pushRuntimeReconciler converts a trusted registered workload-root change into
@@ -34,7 +34,12 @@ func newPushRuntimeReconciler(c *Controller, observation kubernetesObservation, 
 }
 
 func (r *pushRuntimeReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	logger := log.FromContext(ctx).WithValues("runtimeRoot", req.NamespacedName, "gvk", r.observation.GVK.String())
+	logger := log.FromContext(ctx).WithValues(
+		"resource", r.observation.GVK.Kind,
+		"namespace", req.Namespace,
+		"name", req.Name,
+		"gvk", r.observation.GVK.String(),
+	)
 	object := r.observation.newObject()
 	if req.Namespace != r.scope.Namespace {
 		return reconcile.Result{}, nil

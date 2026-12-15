@@ -51,7 +51,7 @@ func (p *Proxy) handleConnection(conn *utils.WrapConn) {
 
 	network, host, port, _, err := utils.ReadTargetFromConn(conn)
 	if err != nil {
-		logger.Error(nil, "Failed to read target from connection", "err", err)
+		logger.Error(err, "Failed to read target from connection")
 		return
 	}
 	switch network {
@@ -86,7 +86,7 @@ func (p *Proxy) handleTCP(conn *utils.WrapConn, host, port string) {
 	logger := log.GetLogger()
 	tunConn, err := net.Dial("tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		logger.Error(nil, "Failed to connect to tcp target", "host", host, "port", port, "err", err)
+		logger.Error(err, "Failed to connect to tcp target", "host", host, "port", port)
 		return
 	}
 	defer func() { _ = tunConn.Close() }()
@@ -105,12 +105,12 @@ func (p *Proxy) handleUDP(conn *utils.WrapConn, host, port string) {
 	logger := log.GetLogger()
 	raddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, port))
 	if err != nil {
-		logger.Error(nil, "Failed to resolve udp target", "host", host, "port", port, "err", err)
+		logger.Error(err, "Failed to resolve udp target", "host", host, "port", port)
 		return
 	}
 	udpConn, err := net.DialUDP("udp", nil, raddr)
 	if err != nil {
-		logger.Error(nil, "Failed to dial udp target", "host", host, "port", port, "err", err)
+		logger.Error(err, "Failed to dial udp target", "host", host, "port", port)
 		return
 	}
 	defer func() { _ = udpConn.Close() }()
@@ -155,12 +155,12 @@ func (p *Proxy) handleICMP(conn *utils.WrapConn, dst string) {
 	logger := log.GetLogger()
 	dstAddr, err := net.ResolveIPAddr("ip4", dst)
 	if err != nil {
-		logger.Error(nil, "Failed to resolve icmp target", "dst", dst, "err", err)
+		logger.Error(err, "Failed to resolve icmp target", "dst", dst)
 		return
 	}
 	icmpConn, err := net.DialIP("ip4:icmp", nil, dstAddr)
 	if err != nil {
-		logger.Error(nil, "Failed to dial icmp target", "dst", dst, "err", err)
+		logger.Error(err, "Failed to dial icmp target", "dst", dst)
 		return
 	}
 	defer func() { _ = icmpConn.Close() }()

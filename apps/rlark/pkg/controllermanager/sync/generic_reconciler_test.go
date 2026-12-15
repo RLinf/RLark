@@ -198,10 +198,10 @@ func TestReconcileReturnsErrorWhenFinalizerWriteFails(t *testing.T) {
 // distinct from a write that failed for any other cause.
 func TestFinalizerFailureClassification(t *testing.T) {
 	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "jobs"}, "job", errors.New("stale"))
-	if got := finalizerFailure(conflict).Reason; got != controller.ReasonStatusWriteConflict {
+	if got := finalizerFailure(nil, "", conflict).Reason; got != controller.ReasonStatusWriteConflict {
 		t.Fatalf("conflict reason = %q, want %q", got, controller.ReasonStatusWriteConflict)
 	}
-	if got := finalizerFailure(errors.New("boom")).Reason; got != reasonFinalizerWrite {
+	if got := finalizerFailure(nil, "", errors.New("boom")).Reason; got != reasonFinalizerWrite {
 		t.Fatalf("generic failure reason = %q, want %q", got, reasonFinalizerWrite)
 	}
 }

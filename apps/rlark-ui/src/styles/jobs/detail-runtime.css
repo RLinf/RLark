@@ -1557,3 +1557,122 @@
 .ssh-modal .modal-body {
   padding: 20px 24px;
 }
+
+/* Runtime Mode Selection - iOS Style Cards */
+.runtime-mode-select {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.runtime-mode-option {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border: 2px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  cursor: pointer;
+  transition: all 0.2s ease;
+  text-align: left;
+}
+
+.runtime-mode-option:hover {
+  border-color: var(--blue);
+  background: var(--canvas);
+}
+
+.runtime-mode-option.active {
+  border-color: var(--blue);
+  background: linear-gradient(
+    135deg,
+    rgba(99, 102, 241, 0.08) 0%,
+    rgba(139, 92, 246, 0.04) 100%
+  );
+  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.15);
+}
+
+.runtime-mode-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--canvas);
+  font-size: 20px;
+  flex-shrink: 0;
+}
+
+.runtime-mode-option.active .runtime-mode-icon {
+  background: var(--blue);
+  color: white;
+}
+
+.runtime-mode-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.runtime-mode-content strong {
+  display: block;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.runtime-mode-content small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.runtime-mode-option > svg {
+  flex-shrink: 0;
+  color: var(--blue);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.runtime-mode-option.active > svg {
+  opacity: 1;
+}
+
+/* Dark mode support */
+.theme-dark .runtime-mode-option {
+  background: var(--panel);
+  border-color: var(--line);
+}
+
+.theme-dark .runtime-mode-option:hover {
+  background: var(--canvas);
+  border-color: var(--blue);
+}
+
+.theme-dark .runtime-mode-option.active {
+  background: linear-gradient(
+    135deg,
+    rgba(99, 102, 241, 0.15) 0%,
+    rgba(139, 92, 246, 0.08) 100%
+  );
+  border-color: var(--blue);
+}
+
+.theme-dark .runtime-mode-icon {
+  background: var(--canvas);
+}
+
+.theme-dark .runtime-mode-option.active .runtime-mode-icon {
+  background: var(--blue);
+  color: white;
+}
+
+/* Responsive */
+@media (max-width: 640px) {
+  .runtime-mode-select {
+    grid-template-columns: 1fr;
+  }
+}

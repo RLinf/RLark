@@ -31,6 +31,8 @@ type PodSpecApplyConfiguration struct {
 	PodNamespace *string `json:"podNamespace,omitempty"`
 	// 数据面 Pod 所在的命名空间
 	PodName *string `json:"podName,omitempty"`
+	// 数据面 Pod 的名称
+	Aliases []string `json:"aliases,omitempty"`
 }
 
 // PodSpecApplyConfiguration constructs a declarative configuration of the PodSpec type for use with
@@ -76,5 +78,15 @@ func (b *PodSpecApplyConfiguration) WithPodNamespace(value string) *PodSpecApply
 // If called multiple times, the PodName field is set to the value of the last call.
 func (b *PodSpecApplyConfiguration) WithPodName(value string) *PodSpecApplyConfiguration {
 	b.PodName = &value
+	return b
+}
+
+// WithAliases adds the given value to the Aliases field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Aliases field.
+func (b *PodSpecApplyConfiguration) WithAliases(values ...string) *PodSpecApplyConfiguration {
+	for i := range values {
+		b.Aliases = append(b.Aliases, values[i])
+	}
 	return b
 }

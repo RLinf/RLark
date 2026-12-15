@@ -19,22 +19,26 @@ package v1alpha1
 
 import (
 	rlarkiov1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
+	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	metav1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
 // JobStatusApplyConfiguration represents a declarative configuration of the JobStatus type for use
 // with apply.
 type JobStatusApplyConfiguration struct {
 	Phase *rlarkiov1alpha1.JobPhase `json:"phase,omitempty"`
+	// LastStatusChangeTime 记录 Job status phase 最近一次变更的时间。
+	// 与 Node status.LastStatusChangeTime 语义一致，用于 phase_duration_seconds
+	// 指标计算阶段耗时；同时也是消费者判断 status 是否有过更新的时间锚点。
+	LastStatusChangeTime *v1.Time `json:"lastStatusChangeTime,omitempty"`
 	// ObservedGeneration 是 Job 控制器最近一次完成调谐时所观测到的
 	// metadata.generation。它是控制器契约而非 API Server 保证：消费者在读取
 	// phase / conditions 之前，应比较本字段与 metadata.generation 以识别过期状态。
-	ObservedGeneration *int64                            `json:"observedGeneration,omitempty"`
-	Tasks              []JobTaskStatusApplyConfiguration `json:"tasks,omitempty"`
-	Conditions         []v1.ConditionApplyConfiguration  `json:"conditions,omitempty"`
-	StartTime          *metav1.Time                      `json:"startTime,omitempty"`
-	EndTime            *metav1.Time                      `json:"endTime,omitempty"`
+	ObservedGeneration *int64                               `json:"observedGeneration,omitempty"`
+	Tasks              []JobTaskStatusApplyConfiguration    `json:"tasks,omitempty"`
+	Conditions         []metav1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	StartTime          *v1.Time                             `json:"startTime,omitempty"`
+	EndTime            *v1.Time                             `json:"endTime,omitempty"`
 }
 
 // JobStatusApplyConfiguration constructs a declarative configuration of the JobStatus type for use with
@@ -48,6 +52,14 @@ func JobStatus() *JobStatusApplyConfiguration {
 // If called multiple times, the Phase field is set to the value of the last call.
 func (b *JobStatusApplyConfiguration) WithPhase(value rlarkiov1alpha1.JobPhase) *JobStatusApplyConfiguration {
 	b.Phase = &value
+	return b
+}
+
+// WithLastStatusChangeTime sets the LastStatusChangeTime field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LastStatusChangeTime field is set to the value of the last call.
+func (b *JobStatusApplyConfiguration) WithLastStatusChangeTime(value v1.Time) *JobStatusApplyConfiguration {
+	b.LastStatusChangeTime = &value
 	return b
 }
 
@@ -75,7 +87,7 @@ func (b *JobStatusApplyConfiguration) WithTasks(values ...*JobTaskStatusApplyCon
 // WithConditions adds the given value to the Conditions field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the Conditions field.
-func (b *JobStatusApplyConfiguration) WithConditions(values ...*v1.ConditionApplyConfiguration) *JobStatusApplyConfiguration {
+func (b *JobStatusApplyConfiguration) WithConditions(values ...*metav1.ConditionApplyConfiguration) *JobStatusApplyConfiguration {
 	for i := range values {
 		if values[i] == nil {
 			panic("nil value passed to WithConditions")
@@ -88,7 +100,7 @@ func (b *JobStatusApplyConfiguration) WithConditions(values ...*v1.ConditionAppl
 // WithStartTime sets the StartTime field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the StartTime field is set to the value of the last call.
-func (b *JobStatusApplyConfiguration) WithStartTime(value metav1.Time) *JobStatusApplyConfiguration {
+func (b *JobStatusApplyConfiguration) WithStartTime(value v1.Time) *JobStatusApplyConfiguration {
 	b.StartTime = &value
 	return b
 }
@@ -96,7 +108,7 @@ func (b *JobStatusApplyConfiguration) WithStartTime(value metav1.Time) *JobStatu
 // WithEndTime sets the EndTime field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the EndTime field is set to the value of the last call.
-func (b *JobStatusApplyConfiguration) WithEndTime(value metav1.Time) *JobStatusApplyConfiguration {
+func (b *JobStatusApplyConfiguration) WithEndTime(value v1.Time) *JobStatusApplyConfiguration {
 	b.EndTime = &value
 	return b
 }

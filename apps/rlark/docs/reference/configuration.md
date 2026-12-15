@@ -2,7 +2,8 @@
 
 ## Database Configuration
 
-PostgreSQL connection configuration loaded via `--db-config` flag. Used by rlark-server, rlark-gateway, and rlark-controller-manager.
+Core PostgreSQL connection configuration is loaded via `--db-config` by Server and Controller Manager.
+Gateway uses core HTTPS services; its legacy nonempty `--db-config` selects core archive access without reading the file.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
@@ -11,6 +12,7 @@ PostgreSQL connection configuration loaded via `--db-config` flag. Used by rlark
 | `database` | string | `rlark` | Database name |
 | `user` | string | `rlark` | Database user |
 | `password` | string | `rlark` | Database password |
+| `sslMode` | string | `disable` | `disable`, `require`, `verify-ca`, or `verify-full`; use TLS for remote services |
 | `maxOpenConns` | int | `25` | Maximum open connections |
 | `maxIdleConns` | int | `5` | Maximum idle connections |
 | `connMaxLifetime` | duration | `30m` | Connection maximum lifetime |
@@ -35,6 +37,83 @@ connMaxIdleTime: 5m
 debug: false
 ```
 
+## Gateway application database
+
+Gateway's `--application-db-config` selects PostgreSQL for system settings and default login accounts.
+Standalone compatibility mode permits an empty path and Secret-backed application data. Formal deployments require
+this configuration, independent of the core database, and enable core archive/security services.
+
+The application file accepts the database fields above and `sslMode` (`disable`, `require`, `verify-ca`, or
+`verify-full`, default `disable`). It rejects unknown fields, invalid port/pool values, and empty host, database,
+user, or password. `debug` is accepted but application queries are not logged. Defaults match the legacy file;
+use an explicit Gateway-only database/account, replace the password, and choose TLS for remote connections.
+
+```yaml
+host: postgresql
+port: 5432
+database: rlark_gateway
+user: rlark_gateway
+password: CHANGE_ME
+sslMode: require
+```
+
+Migration accounts own schema/table creation; serving accounts need application read/write privileges, not DDL.
+See [storage deployment and migration](../admin-guide/upgrade.md#control-plane-storage-deployment-and-recovery).
+
+## Managed control-plane storage
+
+`rlarkadm` control-plane install/upgrade and the control-plane Helm chart require PostgreSQL. Automated control-plane
+storage deployment supports Kubernetes only; Docker/Raw installers reject control-plane configurations because their
+storage bootstrap lifecycle is incomplete. Manually supervised binaries retain explicit initialization commands and
+development compatibility modes; these do not constitute an automated formal deployment.
+
+| DeployConfig field | Helm value | Contract |
+| --- | --- | --- |
+| `db` | `db` | Core runtime connection; preserve an existing core database name/location |
+| `gateway-db` | `gatewayDB` | Gateway runtime connection; a different database and user from core |
+| `db-migration` | `dbMigration` | Core schema owner connection to exactly the same host/port/database/TLS mode as `db` |
+| `gateway-db-migration` | `gatewayDBMigration` | Gateway schema owner connection to the Gateway database |
+| `postgresql.enabled` | `postgresql.enabled` | Explicitly deploy an installer-owned PostgreSQL instance; false/absent means external PostgreSQL |
+| `postgresql.user`, `postgresql.password` | Same | Bootstrap credentials, distinct from all application accounts; required only for installer-owned PostgreSQL |
+
+Each connection requires `host`, `port`, `database`, `user`, and `password`. DeployConfig uses `ssl-mode`; the generated
+connection files and Helm values use `sslMode`. Empty mode means `disable`. Database/user names use lowercase SQL
+identifiers of at most 63 characters; passwords cannot contain NUL or line breaks. All four application usernames
+must be distinct. Core/Gateway may share a PostgreSQL instance, but not a database. Migration users must not be shared
+with serving processes. External PostgreSQL is provisioned by its administrator, including object ownership and grants.
+
+Installer-owned PostgreSQL uses host `postgresql`, port `5432`, one replica, and defaults to a 30Gi PVC when no storage
+override applies. It does not configure replication or PostgreSQL TLS. Explicit `emptyDir` is ephemeral and is not a
+durable deployment. Bootstrap SQL runs only for a fresh data directory: changing Secrets or configuration does not
+rotate existing database passwords, rename databases, transfer ownership, or migrate a populated volume.
+
+Kubernetes credentials use separate `rlark-core-db`, `rlark-gateway-db`, `rlark-core-db-migration`, and
+`rlark-gateway-db-migration` Secrets. Server and Gateway mount only their own runtime and initialization credentials;
+Controller Manager mounts only core runtime credentials. Owner connections are closed after startup initialization.
+Bootstrap credentials are available to PostgreSQL, not application containers. Kubernetes
+RBAC/encryption-at-rest and restricted operator access remain necessary; a Secret is not an authorization redesign.
+
+Server, Controller Manager, and Gateway use `--storage-managed` in generated deployments, which requires PostgreSQL.
+Server and Gateway initialize their own storage before serving; Controller Manager verifies core migration state. Gateway also
+requires `--core-security` and `--core-archive`. `/readyz` checks the configured database with a two-second timeout;
+database failure makes readiness unavailable without changing liveness or selecting a Secret fallback.
+
+Server uses `--db-migration-config=<owner-file>` at startup to initialize core tables. Existing public-key tables are
+used unchanged; only missing tables are created and populated from legacy SSH data. Gateway uses `--application-db-migration-config=<owner-file>` to initialize application tables and
+import legacy settings and fixed-account password hashes only when its settings table is missing. Existing tables skip legacy reads, including empty tables; absent legacy data produces fresh
+initial state. Gateway creates random initial credentials in `rlark-ui-auth` when it is absent. Read errors and conflicts
+fail startup and can be retried, rather than being treated as empty data. Existing core databases remain in use; there
+is no database-copy step or application initialization marker. Without
+owner connection flags, standalone startup uses its configured database account for initialization.
+
+Gateway uses only `rlark_gateway_settings`: `key` (text primary key), `value` (JSONB) and `revision` (bigint,
+default 1). Each concrete setting has a dotted key, for example `ssh.jumpHost`; arrays, null and empty objects
+remain JSON values. Nonempty objects are split recursively. Literal dots and empty field names are rejected.
+Only the fixed `admin`/`user` identities are supported; their password hashes are settings named
+`auth.admin.passwordHash` and `auth.user.passwordHash`. The `auth` namespace is not exposed or writable through
+ordinary system configuration APIs. Missing or invalid password hashes fail startup/login; existing tables are
+not repaired by reading legacy Secrets. There is no user table or user-management capability.
+
 ## rlark-server
 
 Control plane server. Manages TLS/SSH certificates, agent registration, and the Gateway API.
@@ -49,6 +128,8 @@ Control plane server. Manages TLS/SSH certificates, agent registration, and the 
 | `--auto-sign-tls-ca-cert` | bool | `false` | Auto-sign TLS CA certificate if not present |
 | `--tls-domains` | strings | `["localhost"]` | TLS certificate domain list |
 | `--db-config` | string | `""` | Database configuration file path |
+| `--storage-managed` | bool | `false` | Require core PostgreSQL |
+| `--db-migration-config` | string | empty | Core owner connection used and closed during startup initialization |
 | `--peer-service` | string | `""` | Cluster peer service DNS name |
 | `--peers` | strings | `[]` | Cluster peer server addresses |
 | `--kubeconfig` | string | `$KUBECONFIG` | kubeconfig file path |
@@ -80,7 +161,12 @@ API gateway. Handles all REST API requests including cluster management, job man
 | Flag | Type | Default | Description |
 | ------ | ------ | --------- | ------------- |
 | `--addr` | string | `:8080` | API gateway bind address; `rlarkadm` overrides it to `:8090` |
-| `--db-config` | string | `""` | Database configuration file path |
+| `--db-config` | string | `""` | Legacy archive marker; nonempty selects core services, file is not read |
+| `--application-db-config` | string | `""` | Gateway-only PostgreSQL connection; standalone compatibility startup imports legacy Secrets |
+| `--storage-managed` | bool | `false` | Require application PostgreSQL and core services |
+| `--application-db-migration-config` | string | empty | Gateway owner connection used and closed during startup initialization |
+| `--core-security` | bool | `false` | Forward SSH key APIs to Server; requires core database and completed legacy key import |
+| `--core-archive` | bool | `false` | Use core snapshot query and synchronous Job restore; requires Server PostgreSQL |
 | `--server-address` | string | `https://rlark-server.rlark-system.svc:8443` | RLark server address for certificate signing |
 | `--kubeconfig` | string | `$KUBECONFIG` | kubeconfig file path |
 | `--master` | string | `""` | Kubernetes API server address |
@@ -95,7 +181,7 @@ API gateway. Handles all REST API requests including cluster management, job man
 ```bash
 rlark-gateway \
   --addr=:8080 \
-  --db-config=/etc/rlark/db-config.yaml \
+  --core-archive=true \
   --server-address=https://rlark-server:8443
 ```
 
@@ -107,11 +193,13 @@ Controller manager. Reconciles Jobs and Domain resources.
 | ------ | ------ | --------- | ------------- |
 | `--server-address` | string | `https://rlark-server.rlark-system.svc:8443` | RLark server address |
 | `--db-config` | string | `""` | Database configuration file path |
+| `--storage-managed` | bool | `false` | Require migrated PostgreSQL and reject Secret persistence; no startup DDL |
 | `--leader-election` | bool | `true` | Enable leader election for HA |
 | `--leader-election-key` | string | `rlark-controller-manager` | Leader election lock key (`name` or `namespace/name`) |
 | `--leader-election-id` | string | `""` | Reserved participant identity; controller-runtime currently generates its own identity |
 | `--metrics-bind-address` | string | `:8080` | Metrics endpoint bind address |
 | `--health-probe-bind-address` | string | `:8081` | Health probe endpoint bind address |
+| `--management-unreachable-grace-period` | duration | `5m` | How long the management API may stay unreachable before `/healthz` fails and the kubelet restarts the container; the kubeconfig is mounted with `subPath`, so a restarted container still reads the same address and endpoint or CA changes require updating the configuration and recreating the Pod. `0` disables the check and negative values are invalid |
 | `--job-controller-workers` | int | `8` | Maximum concurrent Job reconciles |
 | `--task-controller-workers` | int | `8` | Maximum concurrent Task reconciles |
 | `--workflow-controller-workers` | int | `8` | Maximum concurrent Workflow reconciles |
@@ -163,13 +251,15 @@ Data plane agent. Deployed on each cluster or node. Manages node registration, T
 | `--client-key` | string | `""` | Client TLS private key path |
 | `--ca-cert` | string | `""` | CA certificate path |
 | `--insecure-skip-tls-verify` | bool | `false` | Skip TLS certificate verification |
-| `--agent-type` | string | `kubernetes` | Startup runtime: kubernetes/docker/raw; case-insensitive legacy input accepted, Docker/Raw unsupported |
+| `--agent-type` | string | `kubernetes` | Startup runtime: kubernetes/docker/raw; case-insensitive legacy input accepted; Docker/Raw have a development-stage node-only service path, not workload execution |
+| `--node-state-dir` | string | `/var/lib/rlark/agent` | Docker/Raw private persistent labels directory (0700); Linux service processes only |
+| `--docker-endpoint` | string | `""` | Optional Docker-only local `unix:///path` endpoint for bounded read-only version probes; no execution capability implied |
 | `--mode` | string | `cluster` | Agent role: cluster or node |
 | `--node-startup` | string | `external` | Cluster-only node responsibility: external or embedded; managed unsupported |
 | `--embedded-node-metrics-bind-address` | string | `:8082` | Cluster+embedded only; node health/metrics/pprof, separate port from cluster metrics; `0` disables |
 | `--config` | string | `""` | Startup-only v1 YAML file; explicit CLI overrides file |
 | `--tensorboard-image` | string | `rlinf/tensorboard:2.15.1-rc1` | Cluster-only trusted image; legacy environment default supported |
-| `--restartable-init-containers` | bool | `true` | Cluster-only Kubernetes capability; legacy environment default supported |
+| `--sidecar-containers` | string | `auto` | Cluster-only selection of how declared sidecars are realized (`auto`/`enabled`/`disabled`); see [Agent sidecar containers mode](#agent-sidecar-containers-mode) |
 | `--leader-election` | bool | `false` | Legacy accepted option; not wired to current Agent managers (does not enforce leadership) |
 | `--leader-election-key` | string | `default/rlark-agent` | Leader election key (namespace/name) |
 | `--leader-election-id` | string | `$HOSTNAME` / `$POD_NAME` / `node` | Leader election participant identity; use a unique value per participant |
@@ -221,9 +311,27 @@ rlark-agent \
   --client-cert=/etc/rlark/agent-cert.pem \
   --client-key=/etc/rlark/agent-key.pem \
   --ca-cert=/etc/rlark/ca-cert.pem \
-  --image=ghcr.io/rlinf/rlark:v0.1.0 \
+  --image=ghcr.io/rlinf/rlark:v0.1.1 \
   --node-name=worker-01
 ```
+
+### Agent sidecar containers mode
+
+`--sidecar-containers` selects how the cluster Agent realizes the sidecars it declares for Kubernetes Tasks. It is a desired-behavior switch, not a report of what the data plane actually supports. An empty value is equivalent to `auto`.
+
+| Value | Resolution | Resulting form |
+| --- | --- | --- |
+| `auto` (default) | Reads the data-plane API Server version once | `>= 1.29` keeps restartable init containers; a lower version lowers every declared sidecar into an ordinary container. A version that cannot be read or parsed fails startup instead of guessing |
+| `enabled` | No version read | Always restartable init containers |
+| `disabled` | No version read | Always the lowered form |
+
+`auto` infers the expected behavior from the version at which the `SidecarContainers` feature gate is enabled by default; it does not verify that the gate is actually in effect. A v1.29 or later cluster that disables the gate on the API Server, or whose kubelet or nodes do not honor `Container.restartPolicy`, can still ignore the declared restart policy. Pin `disabled` on such clusters.
+
+The mode is resolved once while the cluster Agent assembles its runtime and is then frozen, so changing the value requires an Agent restart. The `auto` version read follows the startup context and is additionally bounded by a 15-second probe timeout; a context that is already cancelled fails without issuing a request. `enabled` and `disabled` never contact the API Server.
+
+The option is cluster-only: an explicit value is rejected in node mode. `rlarkadm` exposes the same setting as `kubernetes.sidecar-containers` in DeployConfig and renders it as the cluster Agent argument. The deprecated `KUBERNETES_SUPPORT_SIDECAR_FEATURE` environment variable is honored only while the resolved mode is `auto`, where exactly `false` forces the lowered form; migrate to `--sidecar-containers=disabled`.
+
+For the operational consequences of each choice and the recovery procedure, see the [Agent guide](../admin-guide/agent.md). For how the resolved capability is applied during Task lowering, see the [Kubernetes Task Runtime documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes/README.md).
 
 ### Agent startup file and validation
 
@@ -240,12 +348,12 @@ options:
   client-key: certs/agent-key.pem
   ca-cert: certs/ca.pem
   kubeconfig: kubeconfig
-  image: ghcr.io/rlinf/rlark:v0.1.0
-  restartable-init-containers: false
+  image: ghcr.io/rlinf/rlark:v0.1.1
+  sidecar-containers: disabled
   task-runtime-resync-period: 0s
 ```
 
-Run `rlark-agent check-config --config agent.yaml` to validate locally, or `rlark-agent print-config --config agent.yaml` to validate and print redacted effective options and sources. Both subcommands accept the same configuration flags as normal startup, before or after the subcommand; neither connects or starts workers. The old diagnostic flags are not accepted. File paths resolve relative to the config directory; CLI/environment paths resolve against startup working directory. No shell/environment interpolation or file reload is performed: changing configuration requires restart. `managed` deployment, file watching and shared rollout desired state are deferred to MR 4.2, not supported by this loader.
+Run `rlark-agent check-config --config agent.yaml` to validate locally, or `rlark-agent print-config --config agent.yaml` to validate and print redacted effective options and sources. Both subcommands accept the same configuration flags as normal startup, before or after the subcommand; neither connects or starts workers. The old diagnostic flags are not accepted. File paths resolve relative to the config directory; CLI/environment paths resolve against startup working directory. No shell/environment interpolation or file reload is performed: changing configuration requires restart. `managed` deployment, file watching and shared rollout desired state are not supported by this loader.
 
 Priority is explicit CLI > file > the following compatibility environment defaults > built-in defaults. Diagnostics identify these layers but redact arbitrary strings (including paths, identity and SSH key material); only validated role/runtime enums and typed numeric/boolean/duration values are displayed. The output is not a reusable configuration file.
 
@@ -255,7 +363,7 @@ Priority is explicit CLI > file > the following compatibility environment defaul
 | `NODE_NAME` | `node-name` | Node/embedded local Kubernetes node name |
 | `HOSTNAME`, then `POD_NAME` | `leader-election-id` | Cluster participant identity; otherwise `node` |
 | `RLARK_TENSORBOARD_IMAGE` | `tensorboard-image` | Cluster; trimmed non-empty value, otherwise built-in image |
-| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | `restartable-init-containers` | Cluster; exactly `false` disables, every other value preserves historical enabled default |
+| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | `sidecar-containers` | Deprecated. Cluster; honored only while the resolved mode is `auto`, where exactly `false` forces the lowered form; every other value leaves the automatic version comparison untouched |
 
 Explicit new cluster-only options are rejected in node mode, including `node-startup: external`; an explicit embedded metrics address additionally requires embedded. Historical shared flags remain accepted where unused (for example Task resync in node mode and image pre-pull in external cluster mode); this does not enable their services. Kubernetes cluster requires trusted tools and TensorBoard images. Node/embedded requires `node-name`, a socket and positive drain timeout, positive SSH connection limit, and containerd configuration when pre-pull is enabled. `in-cluster` cannot coexist with kubeconfig/master; Kubernetes QPS/burst must be finite positive values and timeout non-negative. Bind addresses must be host:numeric-port or `0`; embedded listeners require separate nonzero ports. Certificates and an HTTPS Server endpoint are required; omitted CA retains existing system-root trust behavior, and insecure TLS remains an explicit unsafe opt-in.
 
@@ -307,12 +415,19 @@ rlark-tools sshd \
   --authorized-key-file=/etc/rlark/admin_authorized_keys
 ```
 
+## Cluster management mode
+
+Agent role (`--mode=cluster|node`) and runtime (`--agent-type`) do not select Cluster
+management topology. The resource field contract is in the
+[CRD reference](crd.md); enrollment and explicit configuration are in
+[node service access](../admin-guide/node-service-access.md).
+
 ## Agent Task Execution Environment Variables
 
 | Variable | Default | Description |
 | ---------- | --------- | ------------- |
 | `RLARK_TENSORBOARD_IMAGE` | `rlinf/tensorboard:2.15.1-rc1` | Trusted TensorBoard image, resolved once at Agent startup and injected into Task assembly. Empty/blank values use the default; non-empty values are trimmed. The environment variable remains a transitional operator configuration interface. |
-| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | enabled unless exactly `false` | Resolved once at Agent startup and injected into Kubernetes Task lowering. Exactly `false` lowers restartable init sidecars into regular containers; other values retain restartable init containers. This is a trusted configuration switch, not automatic cluster capability detection. |
+| `KUBERNETES_SUPPORT_SIDECAR_FEATURE` | unset | Deprecated override for `--sidecar-containers`, read only when the mode is `auto`. Exactly `false` lowers restartable init sidecars into regular containers and logs a deprecation warning; every other value keeps the automatic API Server version comparison. Use `--sidecar-containers=disabled` instead. |
 | `RLARK_ENABLE_UNSAFE_TASK_PRIVILEGES` | `false` | Set to exactly `true` to enable the legacy unsafe Task mode. |
 
 The unsafe Task mode grants privileged access during Workload compilation to the containers and init containers already declared in the Task Pod template. It also enables host networking for tasks other than Ray heads. Containers added later by Environment binding are not covered by this legacy privilege override; each trusted Environment Handler declares its own required security context. In particular, the cross-domain network sidecar remains privileged with `NET_ADMIN` through its trusted Network profile, while RLark Tools and TensorBoard retain their own declared permissions. Enable this mode only in trusted clusters.
@@ -348,6 +463,7 @@ These names are the exact YAML keys accepted by `rlarkadm`.
 | `kind` | string | — | Must be `DeployConfig` |
 | `plane` | string | — | Required: `control` or `data` |
 | `control-plane-address` | string | `""` | Server HTTPS/WSS address; required for the data plane |
+| `server-address` | string | `https://rlark-server.<namespace>.svc:8443` | Address Gateway and Controller Manager use to reach the Server; defaults to the Server Service in the deployment namespace |
 | `db` | DBConfig | unset | Database configuration; enables PostgreSQL components in `rlarkadm` deployments |
 | `kubernetes` | KubernetesEnv | unset | Kubernetes deployment environment |
 | `docker` | DockerEnv | unset | Docker deployment environment |
@@ -390,6 +506,7 @@ These names are the exact YAML keys accepted by `rlarkadm`.
 | `etcd` | EtcdConfig | unset | etcd component config. An empty `address` deploys etcd; a non-empty value selects external etcd |
 | `postgresql` | ComponentConfig | unset | PostgreSQL component config |
 | `containerd-socket` | string | `/run/containerd/containerd.sock` | Node Agent containerd socket path |
+| `sidecar-containers` | string | `""` (resolved to `auto`) | Cluster Agent sidecar form: `auto`, `enabled` or `disabled`; see [Agent sidecar containers mode](#agent-sidecar-containers-mode) |
 
 !!! tip "Image priority"
     A component-specific image such as `gateway-image` takes priority over `image`.
@@ -469,12 +586,12 @@ apiVersion: rlark.io/v1alpha1
 kind: DeployConfig
 plane: control
 kubernetes:
-  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
-  server-image: ghcr.io/rlinf/rlark:v0.1.0
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
+  server-image: ghcr.io/rlinf/rlark:v0.1.1
   kcp-image: kcp:v0.30.0
   postgresql-image: postgres:15
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
   replicas: 1
 db:
   host: postgresql
@@ -497,6 +614,6 @@ cert:
   agent-key: /path/to/agent-key.pem
 kubernetes:
   kubeconfig: ~/.kube/config
-  agent-image: ghcr.io/rlinf/rlark:v0.1.0
-  image: ghcr.io/rlinf/rlark:v0.1.0
+  agent-image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.1
 ```

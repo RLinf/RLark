@@ -10,15 +10,19 @@ global:
     size: 10Gi
     nodeSelector: {}
 
+# Address of the control-plane Server used by Gateway and Controller Manager.
+# Empty = https://rlark-server.<release namespace>.svc:8443
+serverAddress: ""
+
 # Management API mode: kcp | kubernetes
 # kcp: deploy kcp + etcd as the management API server (default)
 # kubernetes: use the target cluster's Kubernetes API directly, no kcp/etcd deployed
 managementApi: kcp
 
-# Component images. RLark's own images default to the local `make docker-build-*`
-# tags; override them with your registry when installing from a remote registry.
+# Component images use unprefixed chart defaults. `make docker-build-*` defaults
+# to rlinf/<image>:latest; override these values with the exact built/loaded or published tags.
 images:
-  gateway: rlark:latest
+  gateway: rlark-gateway:latest
   controllerManager: rlark:latest
   server: rlark:latest
   kcp: ghcr.io/kcp-dev/kcp:v0.30.0
@@ -32,14 +36,12 @@ hookImage: bitnami/kubectl:1.33.1
 # Global default replica count (per component)
 replicas: 1
 
-# External database configuration; null = no external DB
+# Required independent runtime and migration PostgreSQL configurations.
+# Supply secrets through a restricted values file; do not put passwords in --set.
 db: null
-# db:
-#   host: postgresql
-#   port: 5432
-#   database: rlark
-#   user: rlark
-#   password: rlark123
+gatewayDB: null
+dbMigration: null
+gatewayDBMigration: null
 
 kcp:
   # Enabled by default; auto-disabled when managementApi=kubernetes
@@ -60,12 +62,36 @@ etcd:
     hostPath: /data/rlark/etcd
 
 postgresql:
-  # Disabled: no database configured
+  # false uses externally provisioned PostgreSQL; true bootstraps a fresh instance.
   enabled: false
+  user: ""
+  password: ""
   replicas: 1
-  storage: {}
+  storage:
+    type: pvc
+    size: 30Gi
 
 server: {}
 gateway: {}
 controllerManager: {}
 ui: {}
+
+# Prometheus Operator integration. Disabled by default because it requires the
+# Prometheus Operator CRDs (monitoring.coreos.com) to be installed in the
+# cluster. When enabled, the chart creates monitor objects so an Operator-managed
+# Prometheus scrapes the control-plane /metrics endpoints:
+#   rlark-server             :8888/metrics  ServiceMonitor (Service port "metrics")
+#   rlark-gateway            :8090/metrics  PodMonitor
+#   rlark-controller-manager :8080/metrics  PodMonitor
+# kcp is not covered: it serves metrics only on its authenticated secure API
+# port, not on a scrapeable plain port. This requires a Prometheus whose
+# serviceMonitorSelector/podMonitorSelector and their namespace selectors match
+# these objects.
+monitoring:
+  enabled: false
+  # Scrape interval and timeout applied to every generated monitor.
+  interval: 30s
+  scrapeTimeout: 10s
+  # Extra labels added to the generated monitor objects, for a Prometheus that
+  # uses a non-empty selector.
+  labels: {}

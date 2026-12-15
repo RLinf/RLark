@@ -9,9 +9,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
-	unitaccessor "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime/unit"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	unitaccessor "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime/unit"
 )
 
 // MutatePodSpec decodes one declared Pod or PodTemplate unit, invokes mutate on

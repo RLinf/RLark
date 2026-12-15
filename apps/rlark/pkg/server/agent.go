@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -10,10 +11,12 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
 )
 
 func (s *Server) registerAgent(ctx context.Context, agentID string) error {
@@ -114,6 +117,7 @@ func (s *Server) registerAgent(ctx context.Context, agentID string) error {
 	clusterRole := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: clusterRoleName},
 		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{"rlinf.io"}, Resources: []string{"clusters"}, Verbs: []string{"get", "list", "watch"}},
 			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list"}},
 		},
 	}
@@ -183,14 +187,14 @@ func (s *Server) ensureCluster(ctx context.Context, agentID string) error {
 		if matchingClusters[0].Name == clusterID {
 			return s.migrateClusterNodes(ctx, matchingClusters[0])
 		}
-		log.FromContext(ctx).Info("Reusing legacy Cluster for agent namespace", "agentID", agentID, "cluster", matchingClusters[0].Name, "agentNamespace", clusterID)
+		log.FromContext(ctx).Info("Reusing legacy Cluster for agent namespace", "agentID", agentID, "cluster", matchingClusters[0].Name, log.FieldAgentNamespace, clusterID)
 		return s.migrateClusterNodes(ctx, matchingClusters[0])
 	default:
 		matchingNames := make([]string, 0, len(matchingClusters))
 		for _, cluster := range matchingClusters {
 			matchingNames = append(matchingNames, cluster.Name)
 		}
-		log.FromContext(ctx).Error(nil, "Conflicting Clusters share an agent namespace", "agentID", agentID, "agentNamespace", clusterID, "clusters", matchingNames)
+		log.FromContext(ctx).Error(nil, "Conflicting Clusters share an agent namespace", "agentID", agentID, log.FieldAgentNamespace, clusterID, "clusters", matchingNames)
 		return fmt.Errorf("conflicting Clusters for agent namespace %q: %v", clusterID, matchingNames)
 	}
 
@@ -198,6 +202,7 @@ func (s *Server) ensureCluster(ctx context.Context, agentID string) error {
 		ObjectMeta: metav1.ObjectMeta{Name: clusterID},
 		Spec: rlarkv1alpha1.ClusterSpec{
 			AgentNamespace: clusterID,
+			ManagementMode: rlarkv1alpha1.ClusterManagementModeClusterAgent,
 		},
 	}, metav1.CreateOptions{})
 	if err != nil {
@@ -217,9 +222,24 @@ func (s *Server) ensureCluster(ctx context.Context, agentID string) error {
 }
 
 func (s *Server) migrateClusterNodes(ctx context.Context, cluster *rlarkv1alpha1.Cluster) error {
+	// Check before any Node migration or Kubernetes namespace/RBAC effects.
+	if cluster.Spec.EffectiveManagementMode() != rlarkv1alpha1.ClusterManagementModeClusterAgent {
+		return fmt.Errorf("%w: Cluster %s does not permit Kubernetes Agents", errClusterManagementModeMismatch, cluster.Name)
+	}
 	managementNamespace := cluster.Spec.AgentNamespace
 	if managementNamespace == "" {
 		return nil
+	}
+	all, err := s.rlarkClient.RlinfV1alpha1().Clusters().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("resolve Node migration scope: %w", err)
+	}
+	scope, err := nodemetadata.ClusterForNamespace(all.Items, managementNamespace)
+	if err != nil {
+		return err
+	}
+	if scope.UID != cluster.UID || scope.Name != cluster.Name {
+		return fmt.Errorf("cluster migration scope instance changed")
 	}
 	nodes, err := s.rlarkClient.RlinfV1alpha1().Nodes(managementNamespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -227,16 +247,17 @@ func (s *Server) migrateClusterNodes(ctx context.Context, cluster *rlarkv1alpha1
 	}
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		labels := make(map[string]string, len(node.Labels))
-		for key, value := range node.Labels {
-			labels[key] = value
+		if err := nodemetadata.ValidateKubernetesScope(node, scope); err != nil {
+			return fmt.Errorf("validate Node %s/%s: %w", node.Namespace, node.Name, err)
 		}
-		if labels[rlarkv1alpha1.LabelClusterID] == cluster.Name {
+		if node.Labels[rlarkv1alpha1.LabelClusterID] == cluster.Name {
 			continue
 		}
-		labels[rlarkv1alpha1.LabelClusterID] = cluster.Name
-		node.Labels = labels
-		if _, err := s.rlarkClient.RlinfV1alpha1().Nodes(node.Namespace).Update(ctx, node, metav1.UpdateOptions{}); err != nil {
+		data, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": node.UID, "resourceVersion": node.ResourceVersion, "labels": map[string]string{rlarkv1alpha1.LabelClusterID: cluster.Name}}})
+		if err != nil {
+			return err
+		}
+		if _, err := s.rlarkClient.RlinfV1alpha1().Nodes(node.Namespace).Patch(ctx, node.Name, types.MergePatchType, data, metav1.PatchOptions{}); err != nil {
 			return fmt.Errorf("migrate Node %s/%s: %w", node.Namespace, node.Name, err)
 		}
 	}

@@ -4,7 +4,7 @@
 
 接入 Kubernetes 数据面需要 Agent 证书及供 `rlarkadm` 使用的 `DeployConfig`。当前管理表单用于签发证书，不要求填写集群类型或区域，也不会生成 Shell 安装命令。
 
-`rlarkadm` 仍安装独立 cluster/node 工作负载，使用规范的 `--agent-type=kubernetes`，节点启动责任默认 external。手工 Agent 启动文件是不同 schema，不是这里的 DeployConfig。本机 embedded 组合及启动校验/脱敏诊断见 [Agent 指南](agent.md) 和 [配置参考](../reference/configuration.md#agent-startup-file-and-validation)。managed 部署和 Docker/Raw 执行仍不支持。
+`rlarkadm` 仍安装独立 cluster/node 工作负载，使用规范的 `--agent-type=kubernetes`，节点启动责任默认 external。手工 Agent 启动文件是不同 schema，不是这里的 DeployConfig。本机 embedded 组合及启动校验/脱敏诊断见 [Agent 指南](agent.md) 和 [配置参考](../reference/configuration.md)。managed 部署和 Docker/Raw 执行仍不支持。
 
 ## 通过 UI 获取证书
 
@@ -12,8 +12,12 @@
 
 1. 登录管理平台 `http://<host>:5173/admin`。
 2. 打开**集群管理** → **创建集群**。
-3. 只需输入集群名称，例如 `my-cluster-01`。
+3. 输入集群 ID，例如 `my-cluster-01`：1–57 个小写字母、数字或连字符，首尾必须为字母或数字。
 4. 选择**签发证书**。
+
+该值是 Agent 的证书身份，不是任意格式的展示名称。统一 Agent 和 NodeOnly 创建都会校验，
+后端也会在签发前拒绝非法 ID。详见[证书 API 契约](../api/reference.md)。已有凭据含非法 ID 时，
+请选择合法 ID 重新签发并更新对应 Agent 配置，不要直接修改证书或依赖自动大小写转换。
 
 > **截图说明：** 截图来自示例环境，资源名称和数据仅供说明，实际环境会有所不同。
 
@@ -52,8 +56,8 @@ cert:
 
 kubernetes:
   kubeconfig: ~/.kube/config
-  agent-image: ghcr.io/rlinf/rlark:v0.1.0
-  image: ghcr.io/rlinf/rlark:v0.1.0
+  agent-image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.1
 ```
 
 将 `kubernetes.kubeconfig` 替换为可向目标集群部署资源的 kubeconfig，并设置可用的 Agent 和 RLark tools 镜像。`kubernetes.image` 提供必需 Task tools 及可选网络/SSH 功能；Kubernetes cluster Agent 会在启动时拒绝为空或纯空白的值。仅设置 `kubernetes.agent-image` 不会提供 tools 镜像。所有可用字段参见[配置参考](../reference/configuration.md)。

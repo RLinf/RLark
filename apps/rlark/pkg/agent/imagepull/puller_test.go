@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -11,8 +12,14 @@ import (
 	"github.com/go-logr/logr/testr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
+
+	clientfeatures "k8s.io/client-go/features"
+	clientfeaturestesting "k8s.io/client-go/features/testing"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 )
@@ -29,6 +36,7 @@ func newTestPuller(t *testing.T, runtime ImagePuller, agentType rlarkv1alpha1.Ag
 		nodeName:    nodeName,
 		localKube:   kube,
 		states:      make(map[types.UID]*taskState),
+		inflight:    make(map[string]struct{}),
 		jobs:        make(chan pullJob, jobsBuffer),
 		progressMap: make(map[string]*imageProgressState),
 	}
@@ -107,13 +115,18 @@ func TestRuntimeKindMatchesAgent(t *testing.T) {
 	}
 }
 
+// mkTask builds a Task whose ResourceVersion and spec Generation both advance
+// with rev, which is what a spec change looks like. Status-only writes bump
+// only ResourceVersion; tests that need one set Generation explicitly.
 func mkTask(uid, rv string, agentType rlarkv1alpha1.AgentType, images []string, selector map[string]string) *rlarkv1alpha1.Task {
+	generation, _ := strconv.ParseInt(rv, 10, 64)
 	task := &rlarkv1alpha1.Task{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "t-" + uid,
 			Namespace:       "rlark-system",
 			UID:             types.UID(uid),
 			ResourceVersion: rv,
+			Generation:      generation,
 		},
 		Spec: rlarkv1alpha1.TaskSpec{
 			Runtime:   rlarkv1alpha1.TaskRuntimeSpec{Kind: rlarkv1alpha1.RuntimeKind(agentType)},
@@ -226,16 +239,23 @@ func TestHandle_KubernetesNodeSelectorMatchPulls(t *testing.T) {
 	}
 }
 
-func TestHandle_KubernetesEmptyNodeNamePullsAllWithWarning(t *testing.T) {
+func TestHandle_KubernetesMissingIdentitySkipsAndRecovers(t *testing.T) {
 	rt := &fakeExecPuller{}
-	// No local kube client / node name: falls back to pull-all.
+	// Unknown local identity cannot justify broadening placement.
 	p := newTestPuller(t, rt, rlarkv1alpha1.AgentTypeKubernetes, "", nil)
 
 	p.handle(mkTask("u1", "1", rlarkv1alpha1.AgentTypeKubernetes, []string{"nginx:alpine"}, map[string]string{"disktype": "ssd"}))
 	drain(t, p)
 
+	if got := sortedPulled(rt); len(got) != 0 {
+		t.Errorf("expected no pulls without node identity, got %v", got)
+	}
+	p.nodeName = "node"
+	p.localKube = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node", Labels: map[string]string{"disktype": "ssd"}}})
+	p.handle(mkTask("u1", "1", rlarkv1alpha1.AgentTypeKubernetes, []string{"nginx:alpine"}, map[string]string{"disktype": "ssd"}))
+	drain(t, p)
 	if got := sortedPulled(rt); !equalStrings(got, []string{"nginx:alpine"}) {
-		t.Errorf("expected pull-all fallback when node name empty, got %v", got)
+		t.Fatalf("recovery pulls=%v", got)
 	}
 }
 
@@ -696,5 +716,245 @@ func TestProgressMapCleanupOnProcessJobFailure(t *testing.T) {
 
 	if count != 0 {
 		t.Errorf("expected progressMap to be empty after cleanup on failure, got %d entries", count)
+	}
+}
+
+func TestDispatchDeduplicatesInflightImage(t *testing.T) {
+	rt := &fakeExecPuller{}
+	p := newTestPuller(t, rt, rlarkv1alpha1.AgentTypeDocker, "", nil)
+
+	// Two Task events (e.g. an update followed by an informer resync) arrive
+	// before the first monitor runs. Only one monitor may be queued, otherwise
+	// resyncs exhaust the worker pool with duplicate monitors for one image.
+	p.handle(mkTask("u1", "1", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil))
+	p.handle(mkTask("u1", "2", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil))
+
+	if got := len(p.jobs); got != 1 {
+		t.Fatalf("queued jobs = %d, want 1", got)
+	}
+
+	drain(t, p)
+
+	p.mu.Lock()
+	inflight := len(p.inflight)
+	p.mu.Unlock()
+	if inflight != 0 {
+		t.Errorf("inflight = %d after the job finished, want 0", inflight)
+	}
+	if got := countOccurrences(rt.pulled, "nginx:alpine"); got != 1 {
+		t.Errorf("nginx:alpine monitored %d times, want 1", got)
+	}
+}
+
+func TestProcessJob_IdleMonitorClearsProgressAndCanBeRearmed(t *testing.T) {
+	attempts := 0
+	rt := &fakeExecPuller{pullFn: func(string) error {
+		attempts++
+		return fmt.Errorf("stopped monitoring: %w", ErrPullMonitorIdle)
+	}}
+	p := newTestPuller(t, rt, rlarkv1alpha1.AgentTypeDocker, "node1", nil)
+	p.patcher = &fakeProgressPatcher{}
+	p.mgmtNS = "test-ns"
+
+	p.handle(mkTask("u1", "1", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil))
+	drain(t, p)
+
+	// An abandoned monitor must not leave a stale "pulling" entry behind, and
+	// must not claim the image was pulled.
+	p.progressMu.Lock()
+	count := len(p.progressMap)
+	p.progressMu.Unlock()
+	if count != 0 {
+		t.Errorf("progressMap has %d entries after an idle monitor, want 0", count)
+	}
+	if pulledFor(t, p, "u1", "nginx:alpine") {
+		t.Error("expected image NOT marked pulled after an idle monitor")
+	}
+
+	// A later Task event re-arms monitoring for the same image.
+	p.handle(mkTask("u1", "2", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil))
+	drain(t, p)
+	if attempts != 2 {
+		t.Errorf("pull attempts = %d, want 2 (monitoring re-armed by a later event)", attempts)
+	}
+}
+
+func TestHandle_RearmingIsBoundedPerTaskGeneration(t *testing.T) {
+	attempts := 0
+	rt := &fakeExecPuller{pullFn: func(string) error {
+		attempts++
+		return fmt.Errorf("stopped monitoring: %w", ErrPullMonitorIdle)
+	}}
+	p := newTestPuller(t, rt, rlarkv1alpha1.AgentTypeDocker, "node1", nil)
+	p.patcher = &fakeProgressPatcher{}
+	p.mgmtNS = "test-ns"
+
+	// Re-evaluating the same Task generation keeps re-arming monitoring, but only
+	// up to the budget: an image that nothing pulls on this node must not flap
+	// its Node status entry forever.
+	task := mkTask("u1", "1", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil)
+	for i := 0; i < maxMonitorRearms+3; i++ {
+		p.handle(task)
+		drain(t, p)
+	}
+	if attempts != maxMonitorRearms {
+		t.Fatalf("pull attempts = %d, want %d", attempts, maxMonitorRearms)
+	}
+
+	// A status-only write bumps ResourceVersion but not the spec generation. The
+	// budget must stay exhausted, otherwise a long-lived task whose status is
+	// rewritten continuously keeps re-arming monitoring forever.
+	statusUpdate := task.DeepCopy()
+	statusUpdate.ResourceVersion = "2"
+	for i := 0; i < 5; i++ {
+		statusUpdate.ResourceVersion = statusUpdate.ResourceVersion + "0"
+		p.handle(statusUpdate)
+		drain(t, p)
+	}
+	if attempts != maxMonitorRearms {
+		t.Fatalf("pull attempts = %d after status-only updates, want %d", attempts, maxMonitorRearms)
+	}
+
+	// A new spec generation is new desired state and resets the budget.
+	p.handle(mkTask("u1", "3", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil))
+	drain(t, p)
+	if attempts != maxMonitorRearms+1 {
+		t.Errorf("pull attempts = %d, want %d after a new spec generation", attempts, maxMonitorRearms+1)
+	}
+}
+
+// --- informer-driven recovery ---
+
+// taskListerWatcher is a minimal ListerWatcher so tests can drive a real
+// SharedIndexInformer. Recovery after monitoring was abandoned has to be
+// observable through the informer entry points the agent actually uses, not
+// only through a direct handle() call.
+type taskListerWatcher struct {
+	initial *rlarkv1alpha1.TaskList
+	watcher *watch.FakeWatcher
+}
+
+func (lw *taskListerWatcher) List(options metav1.ListOptions) (runtime.Object, error) {
+	return lw.initial.DeepCopy(), nil
+}
+
+func (lw *taskListerWatcher) Watch(options metav1.ListOptions) (watch.Interface, error) {
+	return lw.watcher, nil
+}
+
+// idleMonitorCounter is a runtime whose monitoring always ends at the end of its
+// window, which is what happens when nothing pulls the image on this node.
+type idleMonitorCounter struct {
+	mu       sync.Mutex
+	attempts int
+}
+
+func (c *idleMonitorCounter) Pull(ctx context.Context, image string, reporter ProgressReporter) error {
+	c.mu.Lock()
+	c.attempts++
+	c.mu.Unlock()
+	return fmt.Errorf("stopped monitoring: %w", ErrPullMonitorIdle)
+}
+
+func (c *idleMonitorCounter) ImageExists(ctx context.Context, image string) (bool, error) {
+	return false, nil
+}
+
+func (c *idleMonitorCounter) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.attempts
+}
+
+// startInformerPuller runs a Puller wired to a real SharedIndexInformer that
+// already holds task, and returns the watcher driving further Task events.
+func startInformerPuller(t *testing.T, rt ImagePuller, task *rlarkv1alpha1.Task, resync, reeval time.Duration) *watch.FakeWatcher {
+	t.Helper()
+	// The streaming WatchList path waits for an initial-events bookmark that
+	// this fake ListerWatcher does not send, so use the list+watch path.
+	clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, false)
+	fw := watch.NewFake()
+	lw := &taskListerWatcher{
+		initial: &rlarkv1alpha1.TaskList{
+			ListMeta: metav1.ListMeta{ResourceVersion: task.ResourceVersion},
+			Items:    []rlarkv1alpha1.Task{*task},
+		},
+		watcher: fw,
+	}
+	informer := cache.NewSharedIndexInformer(lw, &rlarkv1alpha1.Task{}, resync, cache.Indexers{})
+	p := NewPuller(PullerConfig{
+		Runtime:             rt,
+		AgentType:           rlarkv1alpha1.AgentTypeDocker,
+		NodeName:            "node1",
+		ProgressPatcher:     &fakeProgressPatcher{},
+		ManagementNamespace: "test-ns",
+	}, informer, testr.New(t))
+	p.reevalInterval = reeval
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go informer.Run(ctx.Done())
+	go func() {
+		defer close(stopped)
+		_ = p.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		fw.Stop()
+		<-stopped
+	})
+	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+		t.Fatal("informer cache did not sync")
+	}
+	return fw
+}
+
+func waitForAttempts(t *testing.T, rt *idleMonitorCounter, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if rt.count() >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pull attempts = %d, want at least %d", rt.count(), want)
+}
+
+func TestInformerResyncRearmsAbandonedMonitor(t *testing.T) {
+	rt := &idleMonitorCounter{}
+	task := mkTask("u1", "1", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil)
+	// An informer resync delivers an update whose ResourceVersion is unchanged.
+	// It must still re-arm monitoring that was abandoned, otherwise recovery
+	// would depend on the Task being written again. One second is the smallest
+	// resync period a SharedIndexInformer accepts.
+	fw := startInformerPuller(t, rt, task, time.Second, 0)
+
+	waitForAttempts(t, rt, maxMonitorRearms)
+
+	// The budget bounds re-arming: further resyncs change nothing.
+	time.Sleep(500 * time.Millisecond)
+	if got := rt.count(); got != maxMonitorRearms {
+		t.Fatalf("pull attempts = %d, want exactly %d", got, maxMonitorRearms)
+	}
+
+	// A new Task revision is new desired state and resets the budget.
+	fw.Modify(mkTask("u1", "2", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil))
+	waitForAttempts(t, rt, maxMonitorRearms+1)
+}
+
+func TestPeriodicReevaluationRearmsAbandonedMonitor(t *testing.T) {
+	rt := &idleMonitorCounter{}
+	task := mkTask("u1", "1", rlarkv1alpha1.AgentTypeDocker, []string{"nginx:alpine"}, nil)
+	// Resync is disabled here, which is a supported informer configuration. The
+	// periodic re-evaluation of cached Tasks is then the only thing that can
+	// recover monitoring, so a pull starting later is still reported.
+	startInformerPuller(t, rt, task, 0, 200*time.Millisecond)
+
+	waitForAttempts(t, rt, maxMonitorRearms)
+
+	time.Sleep(500 * time.Millisecond)
+	if got := rt.count(); got != maxMonitorRearms {
+		t.Fatalf("pull attempts = %d, want exactly %d", got, maxMonitorRearms)
 	}
 }

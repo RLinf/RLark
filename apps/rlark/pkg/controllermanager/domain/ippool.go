@@ -74,6 +74,14 @@ func (p *IPPool) MarkAllocated(ip string) {
 	p.allocated[ip] = true
 }
 
+// ContainsUsable checks whether a persisted address remains assignable under
+// the current CIDR, including network/broadcast and excluded IPv4 addresses.
+func (p *IPPool) ContainsUsable(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && p.prefix.Contains(addr) && addr.Compare(p.first) >= 0 &&
+		addr.Compare(p.last) <= 0 && isAutoAssignable(addr) && addr.String() == ip
+}
+
 // Allocate returns the next free IP from the pool (linear scan from first).
 // Returns an error when every IP is exhausted.
 func (p *IPPool) Allocate() (string, error) {

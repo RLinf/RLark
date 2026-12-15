@@ -1,13 +1,41 @@
 {{- if .Values.postgresql.enabled }}
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: rlark-postgres-init
   namespace: {{ .Release.Namespace }}
   labels:
     app: postgresql
-data:
+type: Opaque
+stringData:
   init-db.sql: |
-    CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-    GRANT ALL PRIVILEGES ON DATABASE rlark TO postgres;
+    \set ON_ERROR_STOP on
+    SET standard_conforming_strings = on;
+    {{- range $pair := list (list .Values.db .Values.dbMigration) (list .Values.gatewayDB .Values.gatewayDBMigration) }}
+    {{- $runtime := index $pair 0 }}
+    {{- $migration := index $pair 1 }}
+    CREATE ROLE "{{ $runtime.user }}" LOGIN PASSWORD '{{ $runtime.password | replace "'" "''" }}' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    CREATE ROLE "{{ $migration.user }}" LOGIN PASSWORD '{{ $migration.password | replace "'" "''" }}' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    CREATE DATABASE "{{ $runtime.database }}" OWNER "{{ $migration.user }}";
+    REVOKE ALL ON DATABASE "{{ $runtime.database }}" FROM PUBLIC;
+    GRANT CONNECT ON DATABASE "{{ $runtime.database }}" TO "{{ $runtime.user }}";
+    \connect "{{ $runtime.database }}"
+    SET standard_conforming_strings = on;
+    ALTER SCHEMA public OWNER TO "{{ $migration.user }}";
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    GRANT USAGE ON SCHEMA public TO "{{ $runtime.user }}";
+    ALTER DEFAULT PRIVILEGES FOR ROLE "{{ $migration.user }}" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "{{ $runtime.user }}";
+    ALTER DEFAULT PRIVILEGES FOR ROLE "{{ $migration.user }}" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "{{ $runtime.user }}";
+    \connect postgres
+    {{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rlark-postgres-bootstrap
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+stringData:
+  user: {{ .Values.postgresql.user | quote }}
+  password: {{ .Values.postgresql.password | quote }}
 {{- end }}

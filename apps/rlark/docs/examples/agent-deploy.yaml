@@ -30,7 +30,7 @@ spec:
       - name: agent
         image: ${IMAGE}
         imagePullPolicy: IfNotPresent
-        command: ["/rlark-agent"]
+        command: ["/usr/local/bin/agent"]
         args:
         - "--mode=cluster"
         - "--server-address=https://rlark-server:8443"
@@ -82,7 +82,7 @@ spec:
       - name: agent-node
         image: ${IMAGE}
         imagePullPolicy: IfNotPresent
-        command: ["/rlark-agent"]
+        command: ["/usr/local/bin/agent"]
         securityContext:
           privileged: true
         args:

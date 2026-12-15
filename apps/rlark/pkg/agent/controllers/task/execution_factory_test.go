@@ -5,7 +5,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination/coordinator"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination/coordinator"
 )
 
 // newTestKubernetesExecutionCoordinator bypasses complete assembly validation.

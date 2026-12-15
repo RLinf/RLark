@@ -17,7 +17,12 @@ Job 是面向用户的工作负载。创建任务时选择模板或配置 Task �
    - **指定节点**：单击符合条件的节点或拖拽框选。每张节点卡片展示与节点列表一致的可用性判断：**可用**、**不可用**或**服务降级**。**可用**和**服务降级**节点的 `Schedulable` 均为 `True`，自动选择和手动指定都可选中；**服务降级**仅用于诊断，因为 `Degraded` 不会阻断放置。只有**不可用**节点（`Schedulable` 不为 `True`）会被禁用并默认隐藏；勾选网格上方的“查看不可用节点”后，这些节点以不可选中的卡片形式展示，悬停可用性徽标或状态旁的告警图标可查看控制器写入的 `Schedulable` Reason；服务降级节点还会显示 `Degraded` 原因。每个选中节点创建一个 Worker；再次单击或框选已选节点可取消选择。之后修改单 Worker 资源数量时，空闲容量仍然满足新数量的已选节点会保留，只有不再满足的节点会被移除。
 4. 检查统一的资源总结，然后配置镜像、准备脚本、环境变量和存储挂载。
 
-复制任务时会保留原任务的调度方式。未指定具体节点的角色仍使用自动选择，不会被转换为指定节点。
+所选调度方式会以注解 `rlark.io/placement-modes` 记录在 Job 对象上，取值是一个
+JSON 对象，把角色名映射为 `model`（自动选择）或 `manual`（指定节点）。两种方式
+写出的 `spec.placement.nodeSelector` 完全相同，因此真正区分两者的就是这个注解。
+复制任务、以及编辑后重启时的预填，都会从该注解还原调度方式。注解出现之前创建的
+任务不带该注解，此时沿用原有推断：未固定主机名的角色视为自动选择。该注解仅供控
+制台展示，控制面与 Agent 不会消费它。
 
 最后一步会展示即将提交的 Job 的 YAML 预览。预览按 Kubernetes 工具链使用的 YAML 1.1 序列化，解析回来的取值与表单中填写的一致，可以直接复制出来原样使用。准备脚本、运行命令等多行取值以字面量块标量呈现；当取值需要显式的缩进或截断指示符才能无损还原时，会带上相应的指示符（`|2-`、`|`、`|+`）。本身是字符串、但 YAML 1.1 会解析成其他类型的取值（例如 `true`、`1.0`、`1_000`、`2026-11-23`、`1:2:3`）会加引号。
 
@@ -25,7 +30,7 @@ Job 是面向用户的工作负载。创建任务时选择模板或配置 Task �
 
 选择角色后，资源规格会直接展示实际节点上配置的 GPU 或具身设备型号与申请数量，例如 `NVIDIA RTX 4090 · 1 GPU`。Worker 尚未上报实际运行节点时，控制台会根据该角色选择的候选节点解析型号。
 
-Worker 处于等待中时，可悬停或聚焦其状态旁的信息图标。RLark 会查询该 Worker 对应的数据面 Pod、Task 或节点事件，并按当前界面语言将已识别的 Kubernetes 事件归类为用户可读的等待原因。映射覆盖常见的调度、节点压力与可用性、镜像拉取、存储卷、运行环境、容器创建及健康检查问题；未识别事件显示通用等待提示，不直接展示底层原始消息。镜像拉取进度仍会单独展示，且只有运行时实际上报字节进度时才显示百分比；展示范围仅限该任务声明的镜像，不会混入同节点其他任务的历史拉取进度。单击信息图标可固定提示框：固定后鼠标移入提示框仍会保留内容，便于阅读和复制；再次单击图标、点击提示框外区域或按 `Esc` 即可关闭。
+Worker 处于等待中时，可悬停或聚焦其状态旁的信息图标。RLark 会查询该 Worker 对应的数据面 Pod、Task 或节点事件，并按当前界面语言将已识别的 Kubernetes 事件归类为用户可读的等待原因。映射覆盖常见的调度、节点压力与可用性、镜像拉取、存储卷、运行环境、容器创建及健康检查问题；未识别事件显示通用等待提示，不直接展示底层原始消息。镜像拉取进度仍会单独展示，且只有运行时实际上报字节进度时才显示百分比；展示范围仅限该任务声明的镜像，不会混入同节点其他任务的历史拉取进度。该进度只反映节点当前仍观测到的拉取：若某节点连续 30 分钟未观测到任何拉取活动（例如 Pod 已调度到其他节点或已被删除），节点会清除该条目，提示随之消失，而不会持续累加等待时长。单击信息图标可固定提示框：固定后鼠标移入提示框仍会保留内容，便于阅读和复制；再次单击图标、点击提示框外区域或按 `Esc` 即可关闭。
 
 提示框展示的是当前的阻塞原因，而不是原始事件流水：
 
@@ -90,11 +95,13 @@ RLark 支持以下任务类型，每种类型预配置了适合该工作负载�
 
 - **Header 角色** — 选择一个角色作为 Header。Ray 任务中的 Header 角色必须恰好配置 1 个 Worker；它负责协调分布式训练，其 IP 地址会通知所有其他 Worker。副本数大于 1 的角色在该选择器中不可选；若之后把已选 Header 角色的副本数改大，控制台会回退到第一个单 Worker 角色，保证向导仍可修正。
 
-- **跨集群网络域** — 如果后台配置了网络域，控制台会按名称选择第一个网络域，并为所有任务自动启用，不受 Worker 是否跨集群影响；未配置时不会写入网络域。
+- **跨集群网络域** — 如果后台配置了网络域，控制台会按名称选择第一个网络域，并为所有任务自动启用，不受 Worker 是否跨集群影响；未配置时不会写入网络域。控制面不会重新校验已记录的网络域：如果管理员之后删除了它，任务仍然能正常启动 Worker，但这些 Worker 不会再获得网络域 IP，跨集群网络不可用。任务详情页打开期间会持续把已记录的名称与当前存在的网络域比对，该名称消失后把**网络域**一行标记为失效，并提供**编辑后重启**，让任务重新落到现存的网络域上。比对是周期性的：打开页面之后才被删除的网络域同样会触发告警，删除后以同名重建则告警自动消失；查询网络域失败时既不新增也不清除告警，下一轮查询成功后会重新校准。不经编辑直接重启会保留已删除的名称。
 
 - **SSH 公钥** — 选择写入 Job workload SSH 配置的公钥。内置 Ray-on-Kubernetes workload 会通过 Task-owned Secret 交付，挂载到每个 Worker main container 的 `/var/run/rlark/ssh/authorized_key`，并启动 optional `rlark-tools sshd` 服务。SSH 故障不会使 Task 失败；其他 workload implementation 不会仅因设置此字段而自动获得 SSH 能力。
 
-- **运行命令** — 主训练脚本或入口命令。在所有准备脚本完成后执行。Header 节点执行完运行命令后不会退出，而是继续阻塞保持 Ray 集群运行，直到任务被手动停止或删除。
+- **运行模式** — **常驻任务**在 Header 命令成功结束后继续保持 Ray 集群运行，直到任务被停止或删除。**一次性任务**使用 BatchJob，脚本执行结束后退出；已完成的 Kubernetes Job 和 Pod 按下文的 TTL 回收。
+
+- **运行命令** — 主训练脚本或入口命令，在准备脚本完成后由 Header 执行。根据命令成功结束后是否需要继续保留 Ray 集群选择运行模式。
 
 - **TensorBoard** — 为任务启用 TensorBoard 监控。配置日志目录路径和 TensorBoard 服务端口。
 
@@ -117,7 +124,7 @@ RLark 支持以下任务类型，每种类型预配置了适合该工作负载�
 
 - **实例名称** — 自动生成的名称（如 `myjob-actor-0`）
 - **角色** — 该 Worker 所属角色
-- **节点** — 承载该 Worker 的物理节点
+- **节点** — 承载该 Worker 的物理节点。当该节点的 `ResourcePressure` 为 `True`、上报了 `status.diskPressure=true`，或监控采样的文件系统使用率达到 90% 时，节点名称旁会出现磁盘提醒。它与节点详情页使用同一条判定规则，因此两处结论一致，详见[查找计算资源](clusters-nodes.md)。
 - **集群** — Worker 所属的数据面集群；节点名称可点击并跳转到对应节点详情页
 - **IP** — Pod IP 地址
 - **状态** — 每个 Worker 的状态（Pending、ContainerCreating、Running、Terminated）
@@ -208,6 +215,73 @@ WebTerminal 支持文件上传和下载：
 
 任务列表的每一行直接提供复制、重启和启动/停止文字按钮，删除操作收纳在相邻的更多操作菜单中；重启与详情页一样支持“一键重启”或“编辑后重启”。Worker 展开详情聚焦集群、角色、节点和 GPU 信息，不展示 CPU 与内存申请卡片。
 
+### BatchJob 配置修改
+
+同步到非终态 BatchJob Task 的执行配置变更会发起新一次执行：Agent 删除旧 Kubernetes Job，等待其消失，再按期望配置创建 Job。镜像、脚本、TTL、超时和重试参数变更都采用替换，而不是原地修改运行中的 Pod。配置保存成功不代表新执行已经启动，应查看 Task 状态和新的 Worker。
+
+需要按保存的配置显式发起新一次执行时，请使用**编辑后重启**，成功或失败的任务也适用。Task 替换和清理流程见**生命周期操作**。已完成 Task 在重启前保留已上报结果。
+
+请通过 RLark 管理执行配置，不要直接修改原生 Kubernetes Job。记录的执行 revision 未变时，原生资源的直接修改不会自动修复。实现机制见 [Task controller README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/README.zh-CN.md)。
+
+### BatchJob 的 Sidecar 要求
+
+Kubernetes 原生 sidecar 以可重启 init container 运行，不会在主 workload 退出后阻止 Job 完成。请确认实际集群的 kubelet 和 feature gate 支持。默认的 `--sidecar-containers=auto` 按 API Server 版本判断，以 Kubernetes 1.29 为阈值；强制 `enabled` 不能补足集群能力。详见 [Agent sidecar 模式](../reference/configuration.md)。
+
+非 native sidecar 模式下，Agent 将声明的 sidecar 降级为普通容器，并在 `main` 结束后向仍运行的辅助容器发送 SIGTERM。该兼容路径有以下使用前提：
+
+- **仅非 native 模式生效：** Agent 必须将原生 sidecar 能力解析为 false，包括旧集群上的 `auto` 或显式选择 `disabled`。native 模式不启用这条路径，也不处理已有的普通容器 Pod。
+- **仅受管 Job：** Pod 必须属于 RLark 管理的 Kubernetes Job，使用 `restartPolicy: Never` 且未进入删除流程。只通知 `spec.containers` 中仍运行的非 main 容器；init container、StatefulSet 和 Deployment 不参与。这条路径不支持 host 或共享 Pod PID namespace。
+- **镜像工具与信号处理：** 每个目标辅助容器镜像必须提供 `sh`、`kill`；其 PID 1 必须处理或转发 SIGTERM 并退出。发送信号不保证容器结束。
+- **Agent 权限：** Agent 的本地 Kubernetes 凭据需要对 `pods/exec` 的 `create` 权限，以及所需的 Pod / Job 和管理 Task 读取权限。业务 Pod 的 ServiceAccount 不需要该权限。
+- **辅助容器约定：** 所有非 main 普通容器都按跟随 main 收尾处理，不负责独立工作容器的完成协调。其他容器需要先完成自己的工作、再停止网络等辅助容器时，不应使用这条路径。
+
+Kubernetes 仍根据所有普通容器的真实退出结果决定完成状态。即使 main 成功，辅助容器非零退出也可能使 Job 失败；忽略 TERM 或无法启动的容器可能继续阻塞完成。完成 TTL 只在 Job 进入终态后开始计时，无法解除阻塞；active deadline 则可能使执行以 `Failed` 结束。权限检查与排查步骤见[运维与故障排查](../admin-guide/operations.md)，实现细节见 [Agent README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.zh-CN.md)。
+
+### BatchJob Head 的 Pod Alias
+
+配置网络 Domain 时，Ray BatchJob Head 会在 Pod 模板声明 `rlark.io/aliases: <Head Task 名>-0`。Worker 使用 `<Head Task 名>-0.rlark-domain`，无需依赖 Kubernetes Job 自动生成的 Pod 名称。Head 替换后别名可以保持不变，但目标 Pod 和域内 IP 可能变化。
+
+别名通过 RLark Domain 网络和网络 sidecar 管理的 `/etc/hosts` 条目解析，不是 Kubernetes Service 或 CoreDNS 别名。单独写 annotation 不会启用解析。只有已调度、非终态且已上报网络地址的 Pod 才会作为活动域内 hosts 发布。
+
+别名经过以下运行链路生效：
+
+1. **声明**：Ray Adapter 将 `rlark.io/aliases: <Head Task 名>-0` 写入 BatchJob Head 的 Pod 模板，Kubernetes 创建 Pod 时保留该 annotation。
+2. **上报**：Agent 读取实际 Pod 的 annotation，按逗号拆分、去除首尾空白，将非空别名写入管理面 Pod 的 `spec.aliases`。
+3. **发布**：Domain controller 为活动 Pod 分配或复用域内 IP，将 Pod 名称、别名和域内 IP 发布到参与命名空间的 `DomainPeer.spec.pods`。首次分配和复用分配都会保留别名。
+4. **构建映射**：Agent 读取 DomainPeer，将 `<Pod 名>.rlark-domain` 和 `<别名>.rlark-domain` 映射到同一域内 IP；NodeServer 向网络 sidecar 提供这些映射。
+5. **同步与解析**：网络 sidecar 将映射同步到 `/etc/hosts` 的受管区段，Worker 随后通过 hosts 文件解析 Head 别名，并经 Domain 网络连接 Head。
+
+这条传播链路是异步的。Head 替换后，需等待新 Pod 上报、DomainPeer 更新和 hosts 同步完成，别名才指向新 Pod 的域内 IP；别名不会固定旧 Pod 或旧 IP。
+
+解析不可用时，检查：
+
+1. 管理面 Pod 的 `spec.aliases` 是否包含期望别名。
+2. 参与命名空间的 `DomainPeer.spec.pods` 是否包含该别名及其域内 IP。
+3. Worker 的 `/etc/hosts` 是否包含指向相同域内 IP 的 `<别名>.rlark-domain`。依赖别名前应等待网络同步完成。
+
+自定义别名应使用可作为主机名的格式，不含逗号或空白，并在同一 Domain 内保持唯一，也不要与真实 Pod 名称冲突。annotation 接受逗号分隔的列表，去除首尾空白并忽略空项。当前不校验格式或冲突，hosts map 中后写入的项会覆盖前面的项。别名应由可信的 Pod 模板作者声明；管理面 Pod 和 DomainPeer 字段是控制器上报数据，不是路由覆盖入口，也没有独立的逐别名写入授权。
+
+### 已完成 BatchJob 的保留与回收
+
+一次性任务使用 `rlinf.io/kubernetes-batchjob/v1` carrier。`parameters.ttlSecondsAfterFinished` 控制 Kubernetes 原生回收：未传时默认 **3600 秒**，显式非负值覆盖默认值，`0` 表示允许立即回收，负值会被拒绝。例如，Task workload 中的 carrier 部分可以配置为保留两小时：
+
+```yaml
+carrier:
+  type: rlinf.io/kubernetes-batchjob
+  version: v1
+  parameters:
+    completions: 1
+    ttlSecondsAfterFinished: 7200
+```
+
+Kubernetes 在底层 Job 出现 `Complete=True` 或 `Failed=True` 终态条件后开始计算 TTL，随后删除该 Job 及其从属 Pod。并非某个 Pod 一退出就立即回收。控制台使用默认保留时间，自定义 TTL 可通过资源 API 配置。
+
+RLark 保留 Job/Task 配置和已上报结果。已完成的 BatchJob Task 不会因为原生 Job 被回收或 Agent 重启而重新执行。再次执行请使用**重启任务**；**停止任务**和**删除任务**仍会清理资源。Task 拥有的辅助资源保留到 Task cleanup，不受原生 Job TTL 管理。
+
+Pod 删除后，无法再通过 Kubernetes 读取其日志。请在回收前导出日志，或将日志写入独立保留的存储。引用的外部 PVC 不受影响，Pod 级临时 PVC 随 Pod 删除。
+
+TTL 不会等待 RLark 收到结果。如果 Agent 未能在 TTL 到期前上报完成状态，最终观测可能丢失；立即回收会放大该风险。请按预期 Agent 离线时间和诊断需求设置保留窗口。
+
 ### 停止运行中的任务
 
 停止任务后，页面会先显示 `Stopping`。RLark 删除全部子 Task CR，并等待对应 Worker Pod 清理完成；任务配置、日志、元数据、hostPath 数据会保留，引用的外部 PVC 仍不由 RLark 管理。Pod 级临时 PVC 随 Pod 删除。
@@ -240,7 +314,7 @@ WebTerminal 支持文件上传和下载：
 
 两种操作都会用源任务预填编辑器，并保留源任务的角色，包括不属于所选任务类型默认角色的自定义角色。每个角色会恢复容器镜像、运行命令、准备脚本、环境变量、副本数、CPU、内存和设备申请、调度方式以及存储挂载；编辑器无法编辑的卷类型按原始定义保留。预填后切换任务类型只会更新任务类型标签，不会改动角色列表：角色是用户已经确认过的配置，需要新类型的默认角色时请手动添加。
 
-Job 本身不保存源集群信息，编辑器会根据各角色的节点选择器反查集群。如果该集群已不存在或已停止调度，编辑器会忽略其残留节点，并将该角色切换到可调度的集群。已经不可调度（离线、停用调度、已下架）或不再属于所选集群的节点会被取消选中并从草稿中移除，因此提交内容和 YAML 预览都不会保留无法承载 Worker 的节点。指定节点模式下 Worker 数量会随剩余节点同步。如果移除后该角色没有任何已选节点，编辑器会阻止进入下一步，并要求重新选择节点。
+Job 本身不保存源集群信息，编辑器会根据各角色的节点选择器反查集群，且只在角色自身还没有集群时反查：你显式选择过的集群不会被覆盖，选择器同时匹配到多个集群时也不会猜测。如果反查出的集群已不存在或已停止调度，编辑器会保留你上一次的选择，将该角色标记为不可用，并阻止进入下一步，直到你重新选择集群。已经不可调度（离线、停用调度、已下架）或不再属于所选集群的节点会被取消选中并从草稿中移除，因此提交内容和 YAML 预览都不会保留无法承载 Worker 的节点。指定节点模式下 Worker 数量会随剩余节点同步。如果移除后该角色没有任何已选节点，编辑器会阻止进入下一步，并要求重新选择节点。
 
 ## 提交前检查清单
 

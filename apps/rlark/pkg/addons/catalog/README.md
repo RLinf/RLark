@@ -1,68 +1,80 @@
-# Addon 开发指南
+# Addon Catalog
 
-## 目录结构
+## Scope
 
-每个 addon 是 `catalog/` 下的一个子目录，包含 `addon.yaml` 和 `manifests/` 目录：
+This directory is the built-in Addon catalog. Each addon is a subdirectory containing an `addon.yaml` metadata file and a `manifests/` directory of Go-template YAML files. `pkg/addons/catalog.go` discovers and registers every `catalog/*/addon.yaml` through `//go:embed`; adding an addon requires no Go code change.
+
+## Package map
 
 ```
 catalog/
 └── my-addon/
-    ├── addon.yaml          # addon 元信息 + 参数定义
-    └── manifests/          # Go template YAML 文件
+    ├── addon.yaml          # addon metadata and parameter definitions
+    └── manifests/          # Go-template YAML files
         ├── deployment.yaml
         └── service.yaml
 ```
 
-无需修改任何 Go 代码，`catalog.go` 会通过 `//go:embed` 自动发现并注册 `catalog/*/addon.yaml`。
+## Interactions and contracts
 
-## addon.yaml 字段说明
+### addon.yaml fields
 
-| 字段 | 说明 |
+| Field | Description |
 |------|------|
-| `name` | 唯一标识（与目录名一致） |
-| `displayName` | 前端展示名称 |
-| `category` | 分类：`storage` \| `monitoring` \| `device-plugin` \| `network` \| `other` |
-| `version` | 版本号 |
-| `description` | 功能描述 |
-| `icon` | 图标标识（前端展示，如 `database`/`cpu`/`monitor`/`package`） |
-| `parameters` | 可配置参数列表（可选） |
+| `name` | Unique identifier (must match the directory name) |
+| `displayName` | Name shown in the UI |
+| `category` | One of `storage` \| `monitoring` \| `device-plugin` \| `network` \| `other` |
+| `version` | Version string |
+| `description` | Feature description |
+| `icon` | Icon identifier for the UI (for example `database`/`cpu`/`monitor`/`package`) |
+| `parameters` | Optional list of configurable parameters |
 
-### parameter 字段
+### parameter fields
 
-| 字段 | 说明 |
+| Field | Description |
 |------|------|
-| `name` | 参数 key（模板中通过 `.Values.<name>` 引用） |
-| `displayName` | 前端展示名称 |
-| `description` | 参数说明 |
+| `name` | Parameter key, referenced in templates as `.Values.<name>` |
+| `displayName` | Name shown in the UI |
+| `description` | Parameter description |
 | `type` | `string` \| `text` \| `enum` \| `bool` \| `int` |
-| `default` | 默认值 |
-| `options` | `enum` 类型的可选值 |
-| `required` | 是否必填 |
+| `default` | Default value |
+| `options` | Allowed values for `enum` |
+| `required` | Whether the parameter is mandatory |
 
-## 模板变量
+### Template variables
 
-manifests 目录下的 YAML 文件使用 Go template 语法，可用变量：
+YAML files under `manifests/` use Go template syntax with these variables:
 
-| 变量 | 说明 |
+| Variable | Description |
 |------|------|
-| `.Values.<param>` | addon.yaml 中定义的参数值 |
-| `.Namespace` | Addon CR 所在命名空间（即集群 ID） |
-| `.AddonName` | Addon CR 的 name |
-| `.AddonUID` | Addon CR 的 UID |
-| `.AddonLabels` | 需注入的 label map（通常无需手动使用） |
+| `.Values.<param>` | Parameter value defined in `addon.yaml` |
+| `.Namespace` | Namespace of the Addon CR (the cluster ID) |
+| `.AddonName` | Name of the Addon CR |
+| `.AddonUID` | UID of the Addon CR |
+| `.AddonLabels` | Label map to inject (rarely needed manually) |
 
-Agent 会自动为所有渲染出的顶层资源注入 label `rlark.io/addon-name` 和 `rlark.io/addon-uid`，无需在模板中手动添加。
+The Agent owns the identification labels: it automatically injects `rlark.io/addon-name` and `rlark.io/addon-uid` into every rendered top-level resource; templates do not add them manually.
 
-## 自定义模板函数
+### Custom template functions
 
-| 函数 | 说明 |
+| Function | Description |
 |------|------|
-| `splitList sep s` | 按分隔符分割字符串为列表 |
-| `indent n s` | 对每一行添加 n 个空格缩进 |
+| `splitList sep s` | Split a string into a list by separator |
+| `indent n s` | Indent every line by n spaces |
 
-## 新增 addon 步骤
+## Dependency direction
 
-1. 在 `catalog/` 下创建新目录（与 addon name 一致）
-2. 编写 `addon.yaml`
-3. 在 `manifests/` 下编写 Go template YAML 文件
-4. 重新编译即可生效
+Catalog content is data only. `pkg/addons/catalog.go` embeds and parses it; nothing in this directory imports Go packages.
+
+## Adding or changing an implementation
+
+1. Create a new directory under `catalog/` named after the addon.
+2. Write `addon.yaml`.
+3. Write Go-template YAML files under `manifests/`.
+4. Rebuild; the addon is discovered automatically.
+
+Validate from `apps/rlark`:
+
+```bash
+go test ./pkg/addons/...
+```

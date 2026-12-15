@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent"
+	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	"github.com/rlinf/rlark/apps/rlark/pkg/version"
 )
 
@@ -80,6 +81,7 @@ func newPrintConfigCommand(configPath *string) *cobra.Command {
 }
 
 func main() {
+	log.InitLogger(os.Getenv("LOG_LEVEL"), "agent")
 	cmd := newAgentCommand()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

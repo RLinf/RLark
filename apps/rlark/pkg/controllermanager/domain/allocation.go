@@ -82,11 +82,11 @@ func resolveAllocationOwners(
 ) error {
 	for i := range allocations {
 		alloc := &allocations[i]
-		if alloc.Task != "" {
-			continue
-		}
 		ref, ok := refs[alloc.Pod]
 		if !ok || ref.namespace == "" || ref.name == "" {
+			continue
+		}
+		if alloc.Task == ref.namespace+"/"+ref.name {
 			continue
 		}
 		job, err := resolver.jobFor(ctx, ref)

@@ -2,6 +2,12 @@
 
 ## 安装
 
+以下 Kubernetes 部署与升级说明不适用于 Docker/Raw。开发中的 Linux node-only
+服务路径、独立凭据及不支持执行的限制，见 [节点服务接入](node-service-access.md)。
+
+安装前检查 [CRD 参考](../reference/crd.md) 中的集群管理形态。旧范围迁移和接入
+拒绝恢复步骤见[节点服务接入](node-service-access.md)。
+
 Agent 运行在每个数据面集群中。`rlarkadm` 创建的 Kubernetes 部署包括：
 
 - `rlark-agent` Deployment，以 `--mode=cluster` 运行，负责集群级同步。
@@ -10,6 +16,7 @@ Agent 运行在每个数据面集群中。`rlarkadm` 创建的 Kubernetes 部署
 ### 前置条件
 
 - 具有 `kubectl` 访问权限的 Kubernetes 集群。
+- Kubernetes v1.29 及以上，且 `SidecarContainers` feature gate 实际生效，才能保留原生 Sidecar Container。更低版本，以及 gate 或节点不遵守 `Container.restartPolicy` 的集群仍可运行，但声明的 Sidecar 会被降级为普通 container，参见本页「Sidecar Container 与最低 Kubernetes 版本」。
 - 能够出方向访问 Server HTTPS/WSS 端口，通常为 8443。
 - 为该集群签发的 CA 证书、Agent 证书和 Agent 私钥。
 - Server TLS 证书包含实际使用的主机名或 IP。
@@ -29,8 +36,8 @@ cert:
   agent-key: /path/to/agent-key.pem
 kubernetes:
   kubeconfig: ~/.kube/config
-  agent-image: ghcr.io/rlinf/rlark:v0.1.0
-  image: ghcr.io/rlinf/rlark:v0.1.0
+  agent-image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.1
   # containerd-socket: /run/k3s/containerd/containerd.sock
 ```
 
@@ -51,7 +58,7 @@ rlarkadm install -f deploy-data-plane.yaml
 
 手工监督本地进程时，`--mode=cluster --node-startup=embedded` 添加本机节点服务，不负责远程部署。提供两组角色依赖及 `--node-name`；cluster metrics 默认 `:8081`，embedded 节点健康/metrics/pprof 默认 `:8082`。两种角色共享证书派生的管理范围和本地 Kubernetes API，但保留独立的 cluster 与 `node-agent:<node-name>` tunnel role。节点启动不受 cluster 选主门控。任一角色致命错误会取消并等待整组退出（含 HTTP 关闭和节点 informer）；停止不删除 workload，也不释放 Task finalizer。embedded 健康只表示本机节点 readiness，不证明全部 cluster 控制器 Ready。不要在同机/socket 另行启动节点 Agent。旧组合模式已移除，默认仍为 external，managed 未实现。这不新增 HA/backend 身份保证，多副本仍须连接同一 Kubernetes 数据面。
 
-Agent 支持仅启动时读取的 `--config`，以及 `check-config` 和脱敏 `print-config` 子命令。它们不接受 DeployConfig；见 [启动 schema、环境兼容与校验](../reference/configuration.md#agent-startup-file-and-validation)。非法初始配置在客户端/worker 前失败，修正后重启；MR 4.1 不支持文件热更新或 managed rollout。
+Agent 支持仅启动时读取的 `--config`，以及 `check-config` 和脱敏 `print-config` 子命令。它们不接受 DeployConfig；见 [启动 schema、环境兼容与校验](../reference/configuration.md)。非法初始配置在客户端/worker 前失败，修正后重启；配置文件不支持运行时热更新，也没有 managed rollout 能力。
 
 正常启动在 30 秒 deadline 内检查本地 Kubernetes `/version`，node/embedded 还检查本地 Node 存在。随后启动受监督的 bootstrap tunnel，最多等待 30 秒完成 WebSocket 握手：Server 在接受升级前完成首次注册（管理 namespace、ServiceAccount 和 RBAC）。之后才在独立 30 秒 deadline 内检查管理 API：cluster 读取 Tasks，node/embedded 读取 DomainPeers/Pods（启用预拉取时还读取 Tasks）。Forbidden/NotFound 和 API 超时/不可用在期限内重试，允许注册权限传播；持续拒绝仍 fail-closed。全部角色完成 Build/Setup 后才启动业务 worker 与本地代理 HTTP 服务。embedded 在准备完成后添加节点角色 tunnel，不重复启动 bootstrap cluster tunnel。节点 informer 初次同步另有 30 秒 deadline。注册、preflight 或 Build 失败会取消并等待 bootstrap tunnel 退出，不回滚已注册的管理对象。恢复访问/配置并重启即可重新检查；这些检查不替代后续操作授权，也不证明 backend 身份。
 
@@ -63,6 +70,49 @@ Agent 内部代理 HTTP 监听也使用无缓冲 Pipe 接入，避免关闭时�
 
 NodeServer 私有 HTTP dial 等待接收的时间上限为 30 秒，与远端 dial 超时一致。该上限仅限制连接接入，不限制已建立的流量或 hosts watch。
 
+### 本地 NodeServer socket 发布
+
+NodeServer 将 `--nodeserver-unix-socket` 指定的入口作为稳定相对链接。
+`node socket publication conflict` 表示候选实例无法安全发布或清理 socket；启动可能失败，
+而非自动接管。未变化的规范链接（包括悬空链接）可接受。非预期文件、直接 socket、外部链接
+或指向非 socket 的链接会被拒绝并保留。
+
+Linux/macOS 上应使用可信 socket 目录、兼容的 Agent 文件权限和支持 `flock` 的文件系统。
+**Agent 使用目录期间不要删除或替换 `<stable-socket>.lock`。** 不遵循锁的旧 Agent 和任意
+文件系统写入者不受此锁隔离；不支持的平台拒绝发布。
+
+遇到冲突，检查稳定链接、目标及日志中的私有 socket，排查并发 Agent 或外部写入者，
+在手工清理前先停止非预期使用者。解决原因后重启候选实例。前任 socket 消失或变化时，
+即使链接文本不变也可能使准备失效。清理错误会保留身份不确定的对象；不提供自动恢复前任
+或删除崩溃孤儿 socket 的机制。
+
+socket 替换不保证端到端滚动升级连续性，也不启用 DaemonSet surge。身份校验、原子发布和
+有界清理机制见 [NodeServer 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/network/nodeserver/README.md)。
+
+### 连接建立与关闭
+
+凭据查询和后续连接建立各有独立的 30 秒预算；这些计时器不限制既有流量。
+关闭先停止接入，再按 `--nodeserver-drain-timeout` 排空已登记流量；超时关闭两端并取消
+未完成建立。listener 意外错误也会排空已登记连接。provider 必须遵守取消，任意阻塞的
+provider 仍可能延迟退出。NodeServer 日志不包含目标 query 参数。
+
+应用需处理连接中断：不提供自动重试或重放，进程崩溃可能中断既有流量。重启会准备新
+listener；发布冲突需按上述步骤调查。取消钩子、迟到 dial 处理和私有 HTTP 关闭机制见
+[NodeServer 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/network/nodeserver/README.md)。
+
+#### 监听失败后的排空
+
+监听意外错误会将 Agent 置为 NotReady，停止新 socket 接入与私有 HTTP 服务，但在向 Agent
+返回错误前，仍按正常关闭使用的同一排空预算（默认 30 分钟）等待既有 workload 连接。
+既有转发可能仍在传输。等待期间稳定链接指向已关闭监听的 socket，新 sidecar 连接被拒绝；
+排空后清理删除私有 socket，但保留悬空的稳定链接。
+
+标准 node Agent 部署只有 readiness 探针，没有 liveness 探针：NotReady 本身不重启容器。
+不要预期监听失败后立即重启。先检查 Agent 日志和既有 workload 连接，再决定等待排空完成
+还是手工重启 Agent；手工重启可能中断这些连接。缩短 `--nodeserver-drain-timeout` 也会缩短
+正常关闭的宽限期。该设置不是严格退出期限：不响应取消的 provider 可能在连接被强制关闭后
+仍延迟退出。自定义探针和外部 supervisor 可以采用不同的重启行为。
+
 SSH 服务使用的独立 `RelayStreams` helper 没有上述强制关闭兜底。流未实现读取 deadline 时，会输出包含复制方向的 verbosity-1 诊断日志；排空仍依赖可用的半关闭操作和对端完成。这条日志不提供关闭时限保证。
 
 `rlarkadm` 为节点 Agent 分配独立的 `rlark-agent-node` ServiceAccount。本地集群 RBAC 仅允许读取当前 Node 以及列出和监听 Node Event，不会继承集群 Agent 的资源管理权限。
@@ -73,13 +123,13 @@ cluster 启动（external 或 embedded）还要求管理 `ClusterUpgradeJob` 读
 
 通过管理 API 查看准入，例如 `kubectl --kubeconfig <management-kubeconfig> get tasks.rlinf.io <task-name> -n <management-namespace> -o yaml`。`status.conditions[type=ExecutionAdmitted]` 将永久性拒绝报告为 `False` / `ExecutionAdmissionFailed`，附原因说明和 observed generation。修正 Task 配置或恢复 Agent 所需能力后，相关变化和周期 resync 会重新检查准入，不走普通错误退避。准入通过将 Condition 改为 `True`，不代表 workload Ready。拒绝不改变 Phase，不销毁已有 workload/claim；删除和暂停仍按 identity 清理。完成暂停/reset 时移除准入 Condition。临时 API/transport 或状态发布失败仍是可重试错误。
 
-装配后的 Runtime 在 startup 校验 inventory 声明/接口。正常 Task 执行在 lifecycle/workload 写入前校验编译/绑定需求；不支持的必需 Environment、unit、projection 或 profile 会 fail-closed，不认领新 Task。配置非法时不释放已有 claim。删除/暂停和 Node Drain 清理仍使用 ownership 已证明的 inventory，而不是编译当前 Spec。参见 [admission 与恢复边界](../developer-guide/runtime-provider.md#admission-conformance)。
+装配后的 Runtime 在 startup 校验 inventory 声明/接口。正常 Task 执行在 lifecycle/workload 写入前校验编译/绑定需求；不支持的必需 Environment、unit、projection 或 profile 会 fail-closed，不认领新 Task。配置非法时不释放已有 claim。删除/暂停和 Node Drain 清理仍使用 ownership 已证明的 inventory，而不是编译当前 Spec。参见 [admission 与恢复边界](../developer-guide/runtime-provider.md)。
 
 Kubernetes cluster Agent 先构建完整的单 Runtime Task 执行组件，再安装 pull、observation 和 resync。依赖非法、观察 mapping 错误、观察权限拒绝或不确定时，manager 运行前就中止 startup。安装错误同样是致命错误：应修正配置并重启，而不是运行部分安装的 Agent。Build 的 metadata/权限 preflight 共用 30 秒 deadline，不启动 workload watch，也不写 workload。
 
 共享管理 namespace 和 Agent Kind 的 Task 执行副本必须连接同一个 Kubernetes 数据面。不能在同一逻辑 Agent 范围下使用分别指向不同集群的 kubeconfig；backend 身份不会自动校验。Node Agent 仍是独立节点服务，不是各自认领 Task 的 owner。
 
-关闭时，manager context 取消会停止并等待 Task observation worker 及其他 manager-owned 组件退出。Shutdown 本身不删除 Task workload，也不释放 finalizer；下一次 Agent 从管理 Task 和当前 Runtime 状态继续调谐。此次装配变化不新增 flag、Task schema 或 Docker/Raw workload 支持。
+关闭时，manager context 取消会停止并等待 Task observation worker 及其他 manager-owned 组件退出。Shutdown 本身不删除 Task workload，也不释放 finalizer；下一次 Agent 从管理 Task 和当前 Runtime 状态继续调谐。Task 装配自身不引入 flag、Task schema 字段，也不提供 Docker/Raw workload 支持。
 
 ### 验证
 
@@ -131,6 +181,8 @@ kubectl rollout status daemonset/rlark-agent-node -n rlark-system
 
 也可以修改部署配置中的 `agent-image`，再执行 `rlarkadm install -f deploy-data-plane.yaml`。项目中没有 `rlarkagent upgrade` 命令。
 
+以上步骤是手工升级单个集群，没有自动回滚。如需批量升级多个集群并获得并发控制、状态汇总以及回滚到上次成功状态的能力，请改用升级任务，见[集群升级](upgrade.md)。本节其余内容是两种方式都适用的兼容性注意事项。
+
 ### Cluster 资源迁移
 
 控制面和 Agent 升级到包含 `Cluster` CRD 的版本后，原有集群的 cluster Agent 在下一次成功连接 Server 时，Server 会创建一个集群作用域的 `Cluster` 对象。对象名称和 `spec.agentNamespace` 均保留已有的 `rlark-<cluster-id>` 值。`spec.agentNamespace` 是该 Agent 心跳 Lease 与 Node CR 的权威管理位置；Controller 仅聚合此命名空间中的 Node，不再通过可变标签筛选归属。在 Agent 注册期间，Server 会为 `spec.agentNamespace` 中的 Node 统一更新兼容性查询用的 `rlark.io/cluster-id` 标签，以保留旧集群 ID；不会重命名或复制 Node CR 与心跳 Lease。
@@ -149,30 +201,32 @@ kubectl get cluster <cluster-id> -o jsonpath='{.spec.agentNamespace}{"\n"}'
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--mode` | `cluster` | `cluster` 或 `node`；Kubernetes `rlarkadm` 使用分离工作负载，本机组合使用 `--node-startup=embedded` |
-| `--agent-type` | `kubernetes` | 不区分大小写的启动 selector，映射不变的 API Kind；Docker/Raw 明确不支持 |
+| `--agent-type` | `kubernetes` | 不区分大小写的启动 selector；此 Kubernetes 部署流程不安装 Docker/Raw 服务，参见[节点服务接入](node-service-access.md) |
 | `--server-address` | `https://localhost:8443` | Server HTTPS/WSS 地址 |
 | `--metrics-bind-address` | `:8081` | 指标监听地址 |
 | `--image` | `""` | RLark tools/网络/SSH 镜像；Kubernetes cluster 模式的 Task 装配要求非空 |
-| `--leader-election` | `false` | 保留的历史 flag；安装器可设置，但当前 Agent manager 未消费或执行选主门控 |
 | `--task-runtime-resync-period` | `15m` | cluster 模式有界 Task Runtime 修复扫描的基础周期；实际间隔使用 80%–120% 抖动，`0` 表示禁用；cluster 模式下负值无效，node-only 模式接受这个共享 flag，但不会运行扫描器 |
 | `--enable-cross-cluster-direct` | `true` | 尚未实现；跨集群流量始终走 SSH 中继 |
+| `--sidecar-containers` | `auto` | cluster 专属：声明的 Sidecar 以何种形式落地（`auto`、`enabled` 或 `disabled`），参见[配置参考](../reference/configuration.md)的「Agent Sidecar Container 模式」 |
 | `--containerd-socket` | `/run/containerd/containerd.sock` | 节点 Agent 的 Containerd Socket |
 
-完整参数列表参见[配置项参考](../reference/configuration.md#rlark-agent)。
+完整参数列表（包括 Agent 仍然接受但不生效的历史 flag）参见[配置项参考](../reference/configuration.md)。
 
-Runtime/Workload Coordinator 是 Deployment 和 StatefulSet Task 的生产写入者，负责执行有序 Runtime 操作。Agent 根据可信 workload-root registry 创建 Runtime push controller；这些 controller 只入队调谐 hint，通过验证的定向观测和 Task Status 更新均由 pull controller 执行。`--task-runtime-push-controller-workers` 配置每个已注册 root watch 的并发数。
+Runtime/Workload Coordinator 是 Deployment 和 StatefulSet Task 的生产写入者。`--task-runtime-push-controller-workers` 配置每个已注册 workload root watch 的并发数；调大它只改变 watch 处理并发，不改变由哪个组件写入 Task Status。只入队 hint 的 push 路径与执行已验证观测和 Status 更新的 pull 路径之间如何分工，见 [Kubernetes Task controller 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/README.zh-CN.md)。
 
-Task root 和 secondary Pod watch 使用仅覆盖历史 workload namespace `rlark-system` 的独立 cache，不限制独立的集群级 Node/Pod 上报 controller。Observer 启动前通过 `SelfSubjectAccessReview` 检查 root 的 `get/list/watch`、instance profile 所需 Pod 的 `get/list/watch` 和 Deployment profile 所需 ReplicaSet 的 `get` 权限（preflight 超时 30 秒）。拒绝、不确定或 review 失败均导致启动中止，不能解释为空 inventory。凭据还必须允许创建 self-access review。启动失败时修复对应 RBAC 或 API 可用性后重启，不会启动部分 Task observer。Root 观察不需要 `/status` 写权限。经过 Task UID 校验的 root 删除会请求完整 pull 调谐；legacy metadata 缺少 UID 时依赖周期 resync。
+节点 Agent 对每个相关镜像只监控一个有界窗口：监控一开始就向管理面 Node status 上报一条 waiting 条目，随后上报本节点观测到的下载活动。窗口为 30 分钟且不会被观测到的活动延长；窗口内未确认存在的镜像，其条目会被清除，不会无限累加等待时长，之后按每个 Task 版本的有限次数重新启动监控。上报的字节数描述的是节点级下载活动，不归属到单个镜像，因此并发拉取其他镜像可能使其偏大。监控机制及其失败与恢复行为参见[镜像拉取监控文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/imagepull/README.md)。
+
+Task 观测只有在 Agent 校验自身权限之后才启动：root 的 `get/list/watch`、instance profile 所需 Pod 的 `get/list/watch`，以及 Deployment profile 所需 ReplicaSet 的 `get`。凭据还必须允许创建 self-access review，而 root 观察不需要 `/status` 写权限。检查被拒绝、结果不确定或检查失败时启动中止，不会解释为空 inventory，也不会启动部分 Task observer；此时修复对应 RBAC 或 API 可用性后重启。Task root 和 secondary Pod watch 限定在本地 workload namespace `rlark-system` 内，这不限制独立的集群级 Node/Pod 上报 controller。权限校验机制、其期限以及 cache 范围，见 [Kubernetes Task controller 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/README.zh-CN.md) 与 [scoped observation 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/observation/README.zh-CN.md)。
 
 **Worker flag 升级/回滚：**从部署参数中移除 `--task-deployment-push-controller-workers` 和 `--task-statefulset-push-controller-workers`，改为 `--task-runtime-push-controller-workers`（默认 `8`）。旧名称不是 alias，会被拒绝。若旧值不同，应明确选择共享并发预算；取较大值可保留原来的每个 root 上限，但可能提高总并发。回滚到尚不支持统一 flag 的 Agent 时，恢复其支持的两个旧 flag。不要同时运行新旧 Agent 作为 workload/Task Status writer。
 
 Ray-on-Kubernetes Workload Adapter 支持 Deployment 和 StatefulSet carrier。
 
-Cluster Agent 启动后会立即执行一次修复扫描，随后按配置的抖动周期重复。每轮分页扫描分配给同一 Host 或符合该 Host 条件的 management Task，预算上限为 10,000 个 Task，并产生完整调谐 hint；扫描本身不直接修改 Task 或 Runtime 对象。Management API 的临时 List 失败会记录日志并在后续轮次重试，不会停止 Agent；trigger bridge 背压会按轮汇总，但不会阻止扫描继续访问后续 Task 和分页。禁用扫描会移除 watch event 丢失后的这一恢复路径，只有在其他运维机制能够保证最终收敛时才应这样做。
+Cluster Agent 启动后会立即执行一次修复扫描，随后按配置的抖动周期重复。扫描产生完整调谐 hint，本身不直接修改 Task 或 Runtime 对象。Management API 的临时 List 失败会记录日志并在后续轮次重试，不会停止 Agent。禁用扫描会移除 watch event 丢失后的这一恢复路径，只有在其他运维机制能够保证最终收敛时才应这样做。扫描与调谐共用的分页、预算和 claim 资格规则，见 [Task execution 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/execution/README.zh-CN.md)。
 
-升级 Agent 时，Coordinator 可以识别旧 Task controller 创建、但尚未携带 Task UID Annotation 的主工作负载。它只会接管名称相同且现有元数据与 Task 不冲突的 Deployment 或 StatefulSet；该兼容规则不会扩展到任意辅助资源。首次接管以及 workload 仍处于该 legacy adopted generation 时的后续调谐只更新 identity 和 revision metadata，保留运行中的 Pod 模板，避免升级本身触发 rollout。后续 Task generation 将 workload 建立为 canonical-owned 后，即使当前 Task generation 未变化，完整调谐也会修复 Agent 管理的 replicas 和 Pod-template 字段的带外漂移。
+升级 Agent 时，旧 Task controller 创建的主工作负载会被识别，升级本身不会触发 rollout，因此仅更换 Agent 版本不会重启其运行中的 Pod。期望字段的收敛（包括带外漂移修复）从后续 Task generation 开始恢复。接管契约及其机制参见 [Runtime、Workload 与 Environment 边界](../developer-guide/runtime-provider.md)。
 
-不要通过修改 `spec.runtime.kind` 或 `spec.runtime.name` 迁移已经 claim 的 Task。Agent 会冻结已 claim Runtime：这些字段变化时保留旧 workload，不应用该 generation 中的其他 Spec 变化，并等待恢复原值，或者等待 Task 删除后重建。已 claim 且未删除的 Task 出现解码、校验或 implementation 注册失败时，也会保留 claim 和现有 workload，而不会执行 cleanup。删除仍按已 claim Runtime 和 Task identity 执行 cleanup。升级期间，对于带 cleanup finalizer 但没有 claimant annotation 的 legacy Task，只有 Task 正在删除或者当前 Agent 能够执行时才会接管；未删除且 selector 指向其他 Agent 的 Task 会保持不动。完整 ownership 契约参见 [Runtime、Workload 与 Environment 边界](../developer-guide/runtime-provider.md)。
+不要通过修改 `spec.runtime.kind` 或 `spec.runtime.name` 迁移已经 claim 的 Task。Agent 会冻结已 claim 的 Runtime，因此这类修改会保留现有 workload 继续运行，不应用该 generation 中的其他 Spec 变化，并让 Task 一直处于等待状态，直到恢复原值或删除后重建 Task。完整 ownership 契约参见 [Runtime、Workload 与 Environment 边界](../developer-guide/runtime-provider.md)。
 
 上层业务不应把修改已claim Kubernetes Task的`spec.workload.kind`作为常规工作流；更换carrier kind时应以新UID替换Task，或使用Job restart/replacement流程。如果直接修改仍然到达Agent，才会触发Deployment和StatefulSet之间的窄化、可恢复兼容路径：Agent先清理并确认旧carrier及旧selector下所有`DeleteOnTaskCleanup`辅助对象均已消失，其中包括Ray head Service，同时保留共享Ray ConfigMap；引用的外部PVC不属于RLark ownership。随后切换claim中冻结的Workload selector，并在后续调谐创建新carrier。ownership冲突或证据不完整会阻止迁移。该fallback可能中断workload，既不是跨Runtime迁移，也不提供事务回滚；它用于避免资源泄漏和claim metadata失真，不能替代Task replacement。
 
@@ -182,13 +236,32 @@ Task 删除、停止和重启会保持等待，直到确认所有该 Task 独占
 
 删除 Job 时，不带 Agent cleanup finalizer 的 owned Task 从未被 claim，因此没有 Agent-created Runtime effect 需要停止。Job controller 会直接删除该 Task，而不是等待其 Status 变为 `Stopped`；因此 unsupported Pending Task 可以随 Job 一起消失。携带 Agent cleanup finalizer 的 Task 仍遵循正常的 stop 和 Agent cleanup 协议。
 
-Cleanup 使用此前已认领的Task身份和Runtime对象快照，不要求当前Workload Spec仍可解码。因此，已认领的Task即使变为不支持的形态或丢失Kubernetes Workload Spec，仍可删除能够证明归属的主工作负载和Ray head Service并释放finalizer，同时保留共享Ray ConfigMap；引用的外部PVC保持不变。工作负载状态事件使用针对变更工作负载及其Pod的定向观测，不再执行全量受管资源扫描。
+Cleanup 使用此前已认领的Task身份和Runtime对象快照，不要求当前Workload Spec仍可解码。因此，已认领的Task即使变为不支持的形态或丢失Kubernetes Workload Spec，仍可删除能够证明归属的主工作负载和Ray head Service并释放finalizer，同时保留共享Ray ConfigMap；引用的外部PVC保持不变。工作负载状态事件使用针对变更工作负载及其Pod的定向观测，不会触发全量受管资源扫描。
 
 每次成功的 Task pull reconciliation 都会输出一条结构化 `Task reconciliation completed` 摘要，包含 `task`、`outcome`、`retryClass`、实际生效的 `retryAfter`，以及 `RuntimeSelectorChanged`、`WorkloadSelectorChanged`、`CarrierSelectorChanged`、`ClaimedByOtherHost` 等稳定 `reason`。对于 outcome、retry class 和 reason 均未变化的两秒一次 in-progress 调谐，摘要最多每分钟输出一次；reason 或 outcome 变化时立即输出。失败的调谐会将错误返回 controller-runtime，不再输出这条摘要，避免重复错误日志。
 
+### Sidecar Container 与最低 Kubernetes 版本
+
+RLark 把跨 Domain 网络 Sidecar 和 TensorBoard Sidecar 声明为 Kubernetes restartable init container。不遵守 `Container.restartPolicy` 的 API Server 会把这类 Sidecar 变成永不结束的普通 init container，Pod 永久停留在 `Init:0/N`。`--sidecar-containers` 决定集群 Agent 是保留该原生形式，还是把所有声明的 Sidecar 降级为普通 container；三种取值、解析规则、`auto` 的能力边界以及已废弃的环境变量覆盖项，参见[配置参考](../reference/configuration.md)的「Agent Sidecar Container 模式」。
+
+取值选择：
+
+- API Server 版本在 Agent 启动时可读、且 `SidecarContainers` feature gate 保持版本默认的集群，保留默认值 `auto`。
+- 以下情况固定为 `disabled`：API Server 低于 v1.29、API Server 关闭了 `SidecarContainers` gate、kubelet 或节点不遵守 `Container.restartPolicy`、或版本不可读但 Agent 必须启动。
+- 仅在确认原生形式可用且希望跳过版本读取时固定为 `enabled`。
+
+运维后果：
+
+- 在不支持原生形式的集群上误设 `enabled`，新建 Task Pod 会卡在 `Init:0/N`。恢复方式是设置 `--sidecar-containers=disabled` 并重启集群 Agent，或升级数据面后重启。已卡住的 Pod 会在对应 Task 再次协调时被替换。
+- `auto` 下版本不可读或无法解析时 Agent 启动失败，不做猜测。请恢复 API Server 可达性，或显式固定为 `enabled`/`disabled`。
+- 解析结果在启动时冻结，任何修改都需要重启集群 Agent。
+- 降级只改变 Sidecar 的实现形式，不影响其是否运行。普通 container 没有 init 顺序保证，因此在网络 Sidecar 完成初始化之前启动的业务容器可能短暂观察不到跨 Domain 连通性。将数据面升级到 v1.29 及以上即可保留原生 Sidecar 语义。
+
+解析出的能力在 Task 降低为 Kubernetes 对象时如何应用，参见 [Kubernetes Task Runtime 文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes/README.md)。
+
 ### 旧版 PVC 升级提示
 
-Agent 不再根据 Ray Task 声明创建、收养、校验、盘点或删除 PVC。旧版 Agent 已创建的 claim 在升级时保持不变；移除旧 metadata 或删除 claim 前应先盘点：
+Agent 不根据 Ray Task 声明创建、收养、校验、盘点或删除 PVC。旧版 Agent 已创建的 claim 在升级时保持不变；移除旧 metadata 或删除 claim 前应先盘点：
 
 ```bash
 # 携带旧 Task 标签的 legacy 兼容 PVC：

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	"github.com/spf13/pflag"
 )
 
@@ -72,8 +73,11 @@ func TestStartupConfigEnvironmentAndIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if effective.Config.Execution.RestartableInitContainers || effective.Config.Execution.TensorBoardImage != "environment/tensorboard:v1" || effective.Sources["tensorboard-image"] != "environment:RLARK_TENSORBOARD_IMAGE" {
+		if effective.Config.Execution.TensorBoardImage != "environment/tensorboard:v1" || effective.Sources["tensorboard-image"] != "environment:RLARK_TENSORBOARD_IMAGE" {
 			t.Fatal("environment compatibility lost")
+		}
+		if effective.Config.SidecarContainers != string(kubernetesruntime.SidecarContainersAuto) || effective.Sources["sidecar-containers"] != "environment:KUBERNETES_SUPPORT_SIDECAR_FEATURE" {
+			t.Fatal("deprecated sidecar environment is not reported against the sidecar containers option")
 		}
 		if effective.Config.RuntimeKind() != rlarkv1alpha1.AgentTypeKubernetes {
 			t.Fatal("API/claimant kind changed")
@@ -93,6 +97,7 @@ func TestStartupConfigRejectsInvalidInputs(t *testing.T) {
 		"version: v1\noptions:\n  mode: [cluster]\n", "version: v1\n---\nversion: v1\n",
 		"version: v1\noptions:\n  image: &secret secret-value\n  client-key: *secret\n",
 		"version: v1\noptions: null\n",
+		"version: v1\noptions:\n  sidecar-containers: lowered\n",
 		"version: v1\noptions:\n  <<: {mode: cluster}\n",
 	} {
 		t.Run(content, func(t *testing.T) {
@@ -230,8 +235,8 @@ func TestDocumentedStartupExamples(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s startup example: %v", page, err)
 		}
-		if effective.Config.Execution.RestartableInitContainers || effective.Config.TaskRuntimeResyncPeriod != 0 {
-			t.Fatal("documented false/zero did not apply")
+		if effective.Config.SidecarContainers != string(kubernetesruntime.SidecarContainersDisabled) || effective.Config.TaskRuntimeResyncPeriod != 0 {
+			t.Fatal("documented option values did not apply")
 		}
 	}
 }

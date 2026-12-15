@@ -179,16 +179,23 @@ export function getNodeDiskUsage(node: CRDNode): {
   };
 }
 
+// 磁盘空间提醒的展示阈值。该提醒只用于界面提示，不是调度输入，也不用于推导
+// ResourcePressure：节点是否可调度仍然只取决于控制器结论。
+export const DISK_USAGE_WARNING_PERCENT = 90;
+
 export function isDiskUsageWarning(node: CRDNode): boolean {
-  // Resource pressure is a controller conclusion. Monitoring samples may
-  // corroborate it, but must not be thresholded on the client to infer it.
+  // ResourcePressure 是控制器结论，为 True 时直接提醒。
   const pressure = node.status?.conditions?.find(
     (condition) => condition.type === "ResourcePressure",
   );
-  if (pressure && pressure.status !== "Unknown") {
-    return pressure.status === "True";
-  }
-  return node.status?.diskPressure === true;
+  if (pressure?.status === "True") return true;
+  if (node.status?.diskPressure === true) return true;
+  // 控制器结论为 False/Unknown 时仍要看 Agent 上报的磁盘监控采样。kubelet 的
+  // DiskPressure 有自己的驱逐阈值，在它触发之前磁盘就可能接近用满，此时所有
+  // 展示磁盘提醒的位置必须得到一致的结论，否则同一个节点会在节点详情页提醒、
+  // 在任务详情页静默。
+  const percent = getNodeDiskUsage(node)?.percent;
+  return percent !== undefined && percent >= DISK_USAGE_WARNING_PERCENT;
 }
 
 export function getNodeResourceSummary(
@@ -304,7 +311,18 @@ export function getNodeResourceSummary(
   });
 
   return {
-    primary: lines[0]?.primary ?? (zh ? "无设备" : "No devices"),
+    primary:
+      lines[0]?.primary ??
+      ((node.spec.runtime?.type === "Docker" ||
+        node.spec.runtime?.type === "Raw") &&
+      node.status?.capacity === undefined &&
+      node.status?.allocatable === undefined
+        ? zh
+          ? "设备信息未上报"
+          : "Device inventory not reported"
+        : zh
+          ? "无设备"
+          : "No devices"),
     secondary: lines.map((line) => line.secondary).join(" / ") || "—",
     lines,
   };

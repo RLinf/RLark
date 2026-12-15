@@ -13,6 +13,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -215,11 +216,11 @@ func (s *Server) signAdminCert(ctx context.Context) error {
 
 	// 生成一个新的 Admin 证书，并且使用第一个 CA 进行签名。
 	// 证书用于其他内部组件访问服务器的 API，具有管理员权限。
-	signType, meta, err := s.parseSignRequest(&SignRequest{Role: "admin"})
+	identity, err := s.issuanceIdentity(security.CertificateIssue{Profile: "admin"})
 	if err != nil {
 		return fmt.Errorf("parse sign request: %w", err)
 	}
-	certData, err := cert.Sign(&s.ca[0], signType, meta)
+	certData, err := cert.SignIdentity(&s.ca[0], identity)
 	if err != nil {
 		return fmt.Errorf("sign admin certificate: %w", err)
 	}

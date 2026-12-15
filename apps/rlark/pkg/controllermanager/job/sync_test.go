@@ -1,6 +1,7 @@
 package job
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -255,6 +256,41 @@ func TestEvaluateJobEventWaitsForAllTasks(t *testing.T) {
 			want: EventTasksRunning,
 		},
 		{
+			name: "pending starts running when one task already succeeded",
+			job: jobWithTaskPhases(false, rlarkv1alpha1.JobPhasePending,
+				rlarkv1alpha1.TaskPhaseSucceeded, rlarkv1alpha1.TaskPhaseRunning),
+			want: EventTasksRunning,
+		},
+		{
+			name: "running stays running while completed tasks wait for others",
+			job: jobWithTaskPhases(false, rlarkv1alpha1.JobPhaseRunning,
+				rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.TaskPhaseSucceeded),
+			want: EventTasksRunning,
+		},
+		{
+			name: "succeeded task does not hide a pending task",
+			job: jobWithTaskPhases(false, rlarkv1alpha1.JobPhaseRunning,
+				rlarkv1alpha1.TaskPhaseSucceeded, rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.TaskPhasePending),
+			want: EventTasksPending,
+		},
+		{
+			name: "succeeded task does not hide a stopped task",
+			job: jobWithTaskPhases(false, rlarkv1alpha1.JobPhaseRunning,
+				rlarkv1alpha1.TaskPhaseSucceeded, rlarkv1alpha1.TaskPhaseStopped),
+			want: EventTasksPending,
+		},
+		{
+			name: "failed task overrides running and succeeded tasks",
+			job: jobWithTaskPhases(false, rlarkv1alpha1.JobPhaseRunning,
+				rlarkv1alpha1.TaskPhaseSucceeded, rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.TaskPhaseFailed),
+			want: EventAnyTaskFailed,
+		},
+		{
+			name: "suspended job does not become running with succeeded tasks",
+			job: jobWithTaskPhases(true, rlarkv1alpha1.JobPhasePending,
+				rlarkv1alpha1.TaskPhaseSucceeded, rlarkv1alpha1.TaskPhaseRunning),
+		},
+		{
 			name: "running returns to pending when tasks are mixed",
 			job: jobWithTaskPhases(false, rlarkv1alpha1.JobPhaseRunning,
 				rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.TaskPhasePending),
@@ -316,6 +352,32 @@ func TestEvaluateJobEventWaitsForAllTasks(t *testing.T) {
 				t.Fatalf("evaluateJobEvent() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestJobStaysRunningUntilAllTasksSucceed(t *testing.T) {
+	job := jobWithTaskPhases(false, rlarkv1alpha1.JobPhasePending,
+		rlarkv1alpha1.TaskPhaseSucceeded, rlarkv1alpha1.TaskPhaseRunning)
+	f := newJobStateMachine()
+	f.SetState(string(job.Status.Phase))
+	r := &Reconciler{}
+	for i, want := range []rlarkv1alpha1.JobPhase{
+		rlarkv1alpha1.JobPhaseRunning, rlarkv1alpha1.JobPhaseRunning, rlarkv1alpha1.JobPhaseSucceeded,
+	} {
+		if i == 2 {
+			job.Status.Tasks[1].Phase = rlarkv1alpha1.TaskPhaseSucceeded
+		}
+		if event := r.evaluateJobEvent(job); event != "" && f.Can(event) {
+			if err := f.Event(context.Background(), event, job); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if job.Status.Phase != want {
+			t.Fatalf("step %d: phase = %s, want %s", i, job.Status.Phase, want)
+		}
+		if (job.Status.EndTime != nil) != (want == rlarkv1alpha1.JobPhaseSucceeded) {
+			t.Fatalf("step %d: unexpected endTime = %v", i, job.Status.EndTime)
+		}
 	}
 }
 

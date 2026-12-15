@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/testr"
-	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/process"
+	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/execution/process"
 	rlarklog "github.com/rlinf/rlark/apps/rlark/pkg/log"
 )
 

@@ -54,6 +54,10 @@ spec:
             description: |-
               NodeSpec contains only management-owned durable desired state. Agents must not
               write this section; administrative APIs own Unschedulable and Operations.
+              Runtime-specific identity and operation policy is enforced by administrative
+              APIs and authenticated service/reconciliation logic, not type-dependent CEL.
+              Direct management API writes may save unsupported intent without granting
+              authenticated access or execution support.
             properties:
               agentType:
                 description: |-
@@ -85,6 +89,27 @@ spec:
                     description: Tenant is the owning tenant identifier, independent
                       of Kubernetes namespace placement.
                     type: string
+                type: object
+              nodeAnnotations:
+                additionalProperties:
+                  type: string
+                description: |-
+                  NodeAnnotations is durable backend annotation intent, separate from
+                  management metadata.annotations. Only proven-owned keys may be released.
+                  Gateway and reconcilers validate names, reserved domains and the payload
+                  budget before effects; values are unrestricted annotation strings.
+                type: object
+              nodeLabels:
+                additionalProperties:
+                  type: string
+                description: |-
+                  NodeLabels is the administrator's desired RLark-managed node label set.
+                  Backends apply these labels without adopting unrelated existing labels.
+                  Removing a key releases only labels proven to belong to this contract.
+                  An omitted map with no prior ownership leaves backend labels untouched.
+                  Label syntax and reserved domains are validated by Gateway and backend
+                  reconcilers before effects. Direct management API writes can store invalid
+                  intent, but reconcilers must not apply it. Avoid unbounded map CEL rules.
                 type: object
               operations:
                 description: Operations contains uniquely identified one-shot maintenance
@@ -143,19 +168,15 @@ spec:
               NodeStatus separates Agent-observed facts from Node Controller-derived lifecycle
               conclusions. Job and scheduler components consume this status read-only.
 
-              NodeStatus has two writers, and each one writes a disjoint set of fields:
-
+              Each writer owns a disjoint set of fields:
                 - The control-plane Node Controller owns Phase, Conditions, DrainOperations,
-                  LastHeartbeatTime and LastStatusChangeTime. They are its conclusions about
-                  the Agent heartbeat Lease and the facts reported by the data plane.
-                - The data-plane node-agent owns NodeInfo, Addresses, DiskPressure, Storage,
-                  Capacity, Allocatable, Used, CapabilitySnapshot, ActiveWorkloads,
-                  ObservedNodeLabels, PullProgress and Events. They are Node-local observations.
+                  LastHeartbeatTime and LastStatusChangeTime.
+                - The data-plane observation writer owns Node-local facts, including
+                  ObservedNodeLabels, ObservedNodeAnnotations, capability and workload observations.
+                - Backend metadata reconcilers own NodeLabelsStatus and NodeAnnotationsStatus.
 
-              Both writers Patch the status with client.MergeFrom (no optimistic lock), so
-              concurrent writes merge deterministically and do not depend on write order.
-              That only holds while the ownership above is respected: a new field must be
-              assigned to exactly one writer and must never be written by both.
+              Writers patch only their owned fields. The label reconciler additionally uses
+              an optimistic lock to avoid publishing against a changed management object.
             properties:
               activeWorkloads:
                 description: ActiveWorkloads is the Agent-observed bounded summary
@@ -200,6 +221,45 @@ spec:
                   - type
                   type: object
                 type: array
+              agentService:
+                description: |-
+                  NodeAgentService is a local management service observation. ReceivedAt and
+                  SessionID are assigned by Server; they are not client-provided health claims.
+                properties:
+                  architecture:
+                    type: string
+                  executionReason:
+                    type: string
+                  executionSupported:
+                    description: |-
+                      ExecutionSupported is reported by the assembled execution provider, not
+                      inferred from backend reachability or the runtime name.
+                    type: boolean
+                  healthy:
+                    type: boolean
+                  os:
+                    type: string
+                  reason:
+                    type: string
+                  receivedAt:
+                    format: date-time
+                    type: string
+                  sequence:
+                    format: int64
+                    type: integer
+                  sessionID:
+                    type: string
+                  version:
+                    type: string
+                required:
+                - executionReason
+                - executionSupported
+                - healthy
+                - reason
+                - receivedAt
+                - sequence
+                - sessionID
+                type: object
               allocatable:
                 additionalProperties:
                   anyOf:
@@ -210,6 +270,31 @@ spec:
                 description: |-
                   Allocatable is the Kubernetes Node's scheduler-declared capacity after system reservations.
                   Schedulers use this value, together with Used, for placement decisions.
+                type: object
+              backendObservation:
+                description: NodeBackendObservation records a probe, independently
+                  of execution support.
+                properties:
+                  reason:
+                    type: string
+                  state:
+                    enum:
+                    - NotConfigured
+                    - Available
+                    - Unavailable
+                    type: string
+                  type:
+                    enum:
+                    - Kubernetes
+                    - Docker
+                    - Raw
+                    type: string
+                  version:
+                    type: string
+                required:
+                - reason
+                - state
+                - type
                 type: object
               capabilitySnapshot:
                 description: |-
@@ -466,6 +551,37 @@ spec:
                   or controller-derived state changed.
                 format: date-time
                 type: string
+              nodeAnnotationsStatus:
+                description: NodeAnnotationsStatus is owned exclusively by the backend
+                  annotation reconciler.
+                properties:
+                  appliedRevision:
+                    type: string
+                  desiredRevision:
+                    type: string
+                  message:
+                    type: string
+                  observedAt:
+                    format: date-time
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  reason:
+                    type: string
+                  state:
+                    description: NodeAnnotationsState describes the outcome of applying
+                      backend annotations.
+                    enum:
+                    - Pending
+                    - Applied
+                    - Conflict
+                    - Failed
+                    type: string
+                required:
+                - observedAt
+                - state
+                type: object
               nodeInfo:
                 description: NodeInfo is Agent-reported operating system, architecture,
                   Agent, and runtime version information.
@@ -480,6 +596,51 @@ spec:
                     type: string
                   runtimeVersion:
                     type: string
+                type: object
+              nodeLabelsStatus:
+                description: NodeLabelsStatus is owned exclusively by the backend
+                  label reconciler.
+                properties:
+                  appliedRevision:
+                    type: string
+                  desiredRevision:
+                    type: string
+                  message:
+                    type: string
+                  observedAt:
+                    format: date-time
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  reason:
+                    type: string
+                  state:
+                    description: NodeLabelsState describes the outcome of applying
+                      the desired node labels.
+                    enum:
+                    - Pending
+                    - Applied
+                    - Conflict
+                    - Failed
+                    type: string
+                required:
+                - observedAt
+                - state
+                type: object
+              nodeServiceSessionID:
+                description: |-
+                  NodeServiceSessionID is the Server-owned publication fence for node-only
+                  observations. It is a digest, never the credential or session token.
+                type: string
+              observedNodeAnnotations:
+                additionalProperties:
+                  type: string
+                description: |-
+                  ObservedNodeAnnotations is the backend annotation dictionary, never
+                  management metadata. Kubernetes reports native Node annotations except
+                  RLark's private ownership records. Docker/Raw report private Agent state.
+                  Absence means unobserved; an empty map means no observed annotations.
                 type: object
               observedNodeLabels:
                 additionalProperties:

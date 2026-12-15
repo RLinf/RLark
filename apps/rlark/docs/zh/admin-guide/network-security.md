@@ -25,6 +25,12 @@ Domain 用于虚拟地址分组并限定跨集群转发范围。每个 Domain �
 - 删除 Domain CRD
 - DomainPeer 资源被垃圾回收
 
+删除 Domain 不会校验引用它的 Job，Domain 消失后相关 Job 仍会继续启动 Worker。
+这些 Worker 不会再获得 Domain IP，跨集群网络对它们不可用，而 Task 不会报错。
+任务详情页会标记这类任务：**网络域**一行被标记为失效，并提供**编辑后重启**，让任务
+重新落到现存的 Domain 上。不经编辑直接重启会保留已删除的 Domain 名称，因此仍需要
+跨集群网络的任务必须走编辑流程。
+
 ### 通过 API 操作
 ```bash
 # 创建 Domain

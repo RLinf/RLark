@@ -174,7 +174,7 @@ func (r *Reconciler) reconcileJob(
 				if err := r.Patch(ctx, &job, client.MergeFrom(before)); err != nil {
 					return nil, fmt.Errorf("patch Job %s: %w", jobName, err)
 				}
-				logger.Info("Updated Job for workflow", "job", jobName, "workflowJob", jt.Name)
+				logger.Info("Updated Job for workflow", "jobName", jobName, "workflowJob", jt.Name)
 			}
 		}
 		return &job, nil
@@ -200,7 +200,7 @@ func (r *Reconciler) reconcileJob(
 		return &job, nil
 	}
 
-	logger.Info("Created Job for workflow", "job", jobName, "workflowJob", jt.Name)
+	logger.Info("Created Job for workflow", "jobName", jobName, "workflowJob", jt.Name)
 	newJob.Status.Phase = rlarkv1alpha1.JobPhasePending
 	return newJob, nil
 }
@@ -268,25 +268,35 @@ func (r *Reconciler) ensureJobOwnership(ctx context.Context, wf *rlarkv1alpha1.W
 	if err != nil {
 		return fmt.Errorf("job %s ownership conflict: %w", job.Name, err)
 	}
-	if !decision.Legacy() {
+	before := job.DeepCopy()
+	// Proven ownership is not proof of the current metadata format: a Job
+	// written by an earlier control plane can carry a complete owner reference
+	// and still hold the Workflow name verbatim in its label without the
+	// parent-name annotation. Converge those keys on every reconcile so the
+	// prune path's selector and every name reader see the canonical form.
+	changed := utils.ApplyOwnedMetadata(job, map[string]string{
+		workflowLabel: utils.ParentLabelValue(wf.Name),
+	}, map[string]string{
+		utils.ParentUIDAnnotation:                 string(wf.UID),
+		utils.ChildTemplateAnnotation:             template,
+		utils.ParentNameAnnotation(workflowLabel): wf.Name,
+	})
+	// Only a Job proven by its legacy label alone still needs the reference, so
+	// repeated reconciles of an already adopted Job submit no write.
+	if !workflowParentRef(wf).Controls(job) {
+		if err := ctrl.SetControllerReference(wf, job, r.Scheme); err != nil {
+			return fmt.Errorf("adopt Job %s: %w", job.Name, err)
+		}
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	before := job.DeepCopy()
-	// Backfill the Workflow label as well, so the adopted Job stays
-	// discoverable by the label selector the prune path lists with.
-	if job.Labels == nil {
-		job.Labels = map[string]string{}
-	}
-	job.Labels[workflowLabel] = wf.Name
-	job.Annotations = utils.MergeAnnotations(job.Annotations, map[string]string{
-		utils.ParentUIDAnnotation: string(wf.UID), utils.ChildTemplateAnnotation: template,
-	})
-	if err := ctrl.SetControllerReference(wf, job, r.Scheme); err != nil {
-		return fmt.Errorf("adopt Job %s: %w", job.Name, err)
-	}
 	if err := r.Patch(ctx, job, client.MergeFrom(before)); err != nil {
-		return fmt.Errorf("adopt Job %s: %w", job.Name, err)
+		return fmt.Errorf("converge ownership metadata on Job %s: %w", job.Name, err)
 	}
+	log.FromContext(ctx).V(1).Info("Converged Job ownership metadata",
+		"job", job.Name, "ownership", decision.Ownership, "reason", decision.Reason)
 	return nil
 }
 
@@ -294,7 +304,7 @@ func (r *Reconciler) reconcileWithStateMachine(
 	ctx context.Context,
 	wf *rlarkv1alpha1.Workflow,
 ) (bool, error) {
-	logger := log.FromContext(ctx).WithValues("workflow", wf.Name)
+	logger := log.FromContext(ctx)
 
 	// An invalid Spec cannot be fixed by retrying: record the conclusion in the
 	// Validated condition and enter Failed instead of requeueing forever.

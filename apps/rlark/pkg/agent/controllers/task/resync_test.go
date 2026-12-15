@@ -12,8 +12,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
-	hostpkg "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
+	hostpkg "github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
 )
 
 func TestTaskResyncScansPagesOnceAndFiltersScope(t *testing.T) {

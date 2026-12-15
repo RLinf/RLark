@@ -38,3 +38,20 @@ certs:
 
 # Skip TLS verification (not recommended for production)
 insecureSkipTLSVerify: false
+
+# Prometheus Operator integration. Disabled by default because it requires the
+# Prometheus Operator CRDs (monitoring.coreos.com) to be installed in the
+# cluster. When enabled, the chart creates one PodMonitor per data-plane agent so
+# an Operator-managed Prometheus scrapes their /metrics endpoints:
+#   rlark-agent       :8081/metrics  (metrics-bind-address)
+#   rlark-agent-node  :8081/metrics  (metrics/health/pprof shared port)
+# This requires a Prometheus whose podMonitorSelector and
+# podMonitorNamespaceSelector match these PodMonitors.
+monitoring:
+  enabled: false
+  # Scrape interval and timeout applied to every generated PodMonitor.
+  interval: 30s
+  scrapeTimeout: 10s
+  # Extra labels added to the generated PodMonitor objects, for a Prometheus
+  # that uses a non-empty podMonitorSelector.
+  labels: {}

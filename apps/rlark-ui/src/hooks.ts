@@ -6,6 +6,7 @@ import {
   type Dispatch,
   type SetStateAction,
 } from "react";
+import { logger } from "./logger";
 import { isMockMode } from "./config";
 
 export function usePersistentState<T>(
@@ -53,7 +54,9 @@ export function useAutoRefresh(
       await fetcherRef.current(firstRef.current);
       if (mountedRef.current) firstRef.current = false;
     } catch (e) {
-      console.warn("auto refresh failed:", e);
+      logger.warn("auto refresh failed", {
+        error: e instanceof Error ? e.message : String(e),
+      });
     }
   }, []);
 

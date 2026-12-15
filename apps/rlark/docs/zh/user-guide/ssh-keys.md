@@ -16,6 +16,10 @@
 
 RLark 会校验公钥格式，并要求 SSH 用户名和公钥内容在全局范围内均不可重复。任一内容已存在时，表单会在上传前显示行内错误提示。当 Server SSH 地址可用时，页面还会显示配置好的跳板连接命令。
 
+核心存储公钥使用稳定 ID 删除，UI 也兼容 Secret 模式部署。删除公钥影响后续堡垒机认证，不终止已有连接，
+也不修改已注入工作负载的公钥。核心存储故障时不回退旧公钥。接口及迁移流程见 [API 参考](../api/reference.md)
+和[升级指南](../admin-guide/upgrade.md)。
+
 连接命令和列表中每条公钥右侧都提供复制按钮。复制成功后按钮会短暂变为绿色对勾，与控制台其他复制按钮一致；复制失败时按钮不会给出成功提示。控制台通过 HTTP 访问（非安全上下文）时浏览器不提供异步剪贴板接口，此时复制会自动回退到兼容方式，无需改用 HTTPS。
 
 ## 任务二：为 Job 选择密钥
@@ -77,4 +81,4 @@ ssh -J <bastion-host>:<port> root@<worker-name> -p 2222
 
 ## API 等效操作
 
-使用 `GET`、`POST /api/v1/ssh-user-keys` 和 `DELETE /api/v1/ssh-user-keys/{index}?user={user}`。`index` 是该用户名下已登记密钥的零基索引。详见 [API 参考](../api/reference.md)。
+使用 `GET`、`POST /api/v1/ssh-user-keys` 和 `DELETE /api/v1/ssh-user-keys/{id}?user={user}`。核心数据库路径要求响应中的稳定 ID；Secret 路径使用该用户名下密钥的零基索引。详见 [API 参考](../api/reference.md)。

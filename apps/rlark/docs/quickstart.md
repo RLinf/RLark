@@ -1,5 +1,11 @@
 # Quick Start
 
+The core image remains named `rlark` and contains Server, Controller Manager,
+Agent, network-sidecar, and rlark-tools only. Gateway uses `rlark-gateway`;
+administration tools use `rlarkadm`. Quickstart builds and pushes core and
+Gateway separately with the app Dockerfiles. Compose uses `CORE_IMAGE` and
+`GATEWAY_IMAGE` rather than a shared `IMAGE`, with `/usr/local/bin/` commands.
+
 !!! warning "Development version"
     RLark does not currently have a stable release. These instructions target the latest `main` branch, which is a development snapshot and may change without backward-compatibility guarantees. Clone or update `main` and build all components from the same commit.
 

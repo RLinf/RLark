@@ -287,7 +287,7 @@ func (w *Watcher) report(ctx context.Context) {
 		return
 	}
 	if err := w.patcher.PatchNodeEvents(ctx, w.nodeName, w.mgmtNS, snapshot); err != nil {
-		w.log.V(1).Info("failed to patch node events", "err", err.Error())
+		w.log.V(1).Info("failed to patch node events", "error", err)
 	}
 }
 

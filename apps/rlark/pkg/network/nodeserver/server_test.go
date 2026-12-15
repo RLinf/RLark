@@ -180,36 +180,38 @@ func TestListenAtomicallySwitchesStableSocket(t *testing.T) {
 	config := DefaultConfig()
 	config.UnixSocketAddress = filepath.Join(t.TempDir(), "nodeserver.sock")
 
-	oldListener, oldAddress, err := config.Listen()
+	oldListener, oldPublication, err := config.ListenPrepared(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
 		_ = oldListener.Close()
-		config.CleanupSocket(oldAddress)
+		_ = oldPublication.Cleanup(t.Context())
 	}()
+	oldAddress := oldPublication.InstanceAddress()
 	if _, err := os.Lstat(config.UnixSocketAddress); !os.IsNotExist(err) {
 		t.Fatalf("stable socket published before readiness: %v", err)
 	}
-	if err := config.Publish(oldAddress); err != nil {
+	if err := oldPublication.Publish(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if target := readSocketLink(t, config.UnixSocketAddress); target != filepath.Base(oldAddress) {
 		t.Fatalf("stable socket target = %q, want %q", target, filepath.Base(oldAddress))
 	}
 
-	newListener, newAddress, err := config.Listen()
+	newListener, newPublication, err := config.ListenPrepared(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
 		_ = newListener.Close()
-		config.CleanupSocket(newAddress)
+		_ = newPublication.Cleanup(t.Context())
 	}()
+	newAddress := newPublication.InstanceAddress()
 	if target := readSocketLink(t, config.UnixSocketAddress); target != filepath.Base(oldAddress) {
 		t.Fatalf("listen changed stable socket target to %q", target)
 	}
-	if err := config.Publish(newAddress); err != nil {
+	if err := newPublication.Publish(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if target := readSocketLink(t, config.UnixSocketAddress); target != filepath.Base(newAddress) {
@@ -244,7 +246,10 @@ func TestListenAtomicallySwitchesStableSocket(t *testing.T) {
 		defer func() { _ = conn.Close() }()
 	}
 
-	config.CleanupSocket(oldAddress)
+	_ = oldListener.Close()
+	if err := oldPublication.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if target := readSocketLink(t, config.UnixSocketAddress); target != filepath.Base(newAddress) {
 		t.Fatalf("old cleanup changed stable socket target to %q", target)
 	}
@@ -253,16 +258,19 @@ func TestListenAtomicallySwitchesStableSocket(t *testing.T) {
 func TestCleanupSocketLeavesStableSocketForAtomicReplacement(t *testing.T) {
 	config := DefaultConfig()
 	config.UnixSocketAddress = filepath.Join(t.TempDir(), "nodeserver.sock")
-	listener, instanceAddress, err := config.Listen()
+	listener, publication, err := config.ListenPrepared(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := config.Publish(instanceAddress); err != nil {
+	instanceAddress := publication.InstanceAddress()
+	if err := publication.Publish(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	_ = listener.Close()
 
-	config.CleanupSocket(instanceAddress)
+	if err := publication.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if target := readSocketLink(t, config.UnixSocketAddress); target != filepath.Base(instanceAddress) {
 		t.Fatalf("stable socket target = %q, want %q", target, filepath.Base(instanceAddress))
 	}

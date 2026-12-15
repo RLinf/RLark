@@ -88,10 +88,14 @@ for bin in kubectl curl python3; do
 done
 
 TMP_DIR="$(mktemp -d /tmp/rlark-orphan-nodes.XXXXXX)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 KCP_PF_PID=""
 GW_PF_PID=""
+CP_PROXY_PID=""
+CP_PROXY_URL=""
 
 cleanup() {
+	[[ -n "$CP_PROXY_PID" ]] && kill "$CP_PROXY_PID" 2>/dev/null || true
     if [[ "$KEEP_PORT_FORWARDS" != "true" ]]; then
         [[ -n "$KCP_PF_PID" ]] && kill "$KCP_PF_PID" 2>/dev/null || true
         [[ -n "$GW_PF_PID" ]] && kill "$GW_PF_PID" 2>/dev/null || true
@@ -258,12 +262,13 @@ data = json.load(open(sys.argv[1]))
 for cluster in data.get("clusters") or []:
     namespace = cluster.get("namespace") or ""
     name = cluster.get("cluster") or ""
+    print("SCOPE\t%s\t%s" % (namespace, name))
     if cluster.get("error"):
         print("ERR\t%s\t%s\t%s" % (namespace, name, cluster["error"]))
         continue
     for node in cluster.get("nodes") or []:
         managed = "true" if node.get("managed") else "false"
-        print("NODE\t%s\t%s\t%s" % (namespace, node.get("name", ""), managed))
+        print("NODE\t%s\t%s\t%s\t%s" % (namespace, node.get("name", ""), managed, node.get("uid", "")))
 PY
 
     local clusters nodes
@@ -325,6 +330,13 @@ cleanup_namespace() {
         [[ -z "$name" ]] && continue
         state="$(node_state_in_pool "$ns" "$name")"
         [[ "$state" == "managed" ]] && continue
+		local native_uid
+		native_uid="$(awk -F'\t' -v ns="$ns" -v name="$name" '$1 == "NODE" && $2 == ns && $3 == name {print $5}' "$TMP_DIR/data-plane.tsv")"
+		if [[ "$state" != "missing" && ( -z "$native_uid" || "$native_uid" != "$uid" ) ]]; then
+			warn "skip $ns/$name: backend identity is unknown or replaced"
+			SKIPPED=$((SKIPPED + 1))
+			continue
+		fi
 
         if [[ -z "$uid" || "$uid" == "<none>" ]]; then
             warn "skip $ns/$name: CR has no status.kubernetesNodeUID (not reported by an Agent)"
@@ -348,7 +360,29 @@ cleanup_namespace() {
         printf '  %-26s %-24s %s\n' "$ns" "$name" "$reason"
 
         if [[ "$APPLY" == "true" ]]; then
-            if kc-cp -n "$ns" delete nodes.rlinf.io "$name" --wait=false >/dev/null; then
+            # Fresh scope, backend and Task reads are required for every delete.
+            # A raw DeleteOptions request carries both incarnation and version CAS.
+            fetch_data_plane_nodes
+            if [[ "$(node_state_in_pool "$ns" "$name")" == "managed" ]] ||
+                awk -F'\t' -v ns="$ns" '$1 == "ERR" && $2 == ns {found=1} END {exit !found}' "$TMP_DIR/data-plane.tsv"; then
+                warn "skip $ns/$name: backend changed or cannot be read"
+                continue
+            fi
+            if ! kc-cp get clusters.rlinf.io -o json > "$TMP_DIR/clusters.json" ||
+                ! kc-cp -n "$ns" get nodes.rlinf.io "$name" -o json > "$TMP_DIR/node.json" ||
+                ! kc-cp -n "$ns" get tasks.rlinf.io -o json > "$TMP_DIR/tasks.json"; then
+                warn "skip $ns/$name: current management state unavailable"
+                continue
+            fi
+            if ! python3 "$SCRIPT_DIR/node_cleanup_check.py" "$TMP_DIR/clusters.json" "$TMP_DIR/node.json" \
+                "$TMP_DIR/tasks.json" "$TMP_DIR/data-plane.json" > "$TMP_DIR/delete.json"; then
+                warn "skip $ns/$name: ownership, instance or observation check failed"
+                continue
+            fi
+            local delete_path
+            delete_path="$(python3 -c 'import sys,urllib.parse; print("/apis/rlinf.io/v1alpha1/namespaces/%s/nodes/%s" % tuple(urllib.parse.quote(v,safe="") for v in sys.argv[1:]))' "$ns" "$name")"
+            if curl -fsS -m 30 -X DELETE -H 'Content-Type: application/json' \
+                --data-binary "@$TMP_DIR/delete.json" "$CP_PROXY_URL$delete_path" > /dev/null; then
                 DELETED=$((DELETED + 1))
                 log "deleted $ns/$name"
             else
@@ -375,9 +409,21 @@ main() {
     start_gateway
     login
     fetch_data_plane_nodes
+	if [[ "$APPLY" == "true" ]]; then
+		kc-cp proxy --port=0 > "$TMP_DIR/cp-proxy.log" 2>&1 &
+		CP_PROXY_PID=$!
+		local proxy_port=""
+		for _ in $(seq 1 40); do
+			proxy_port="$(sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p' "$TMP_DIR/cp-proxy.log" | head -1)"
+			[[ -n "$proxy_port" ]] && break
+			sleep 0.1
+		done
+		[[ -n "$proxy_port" ]] || { err "management proxy did not start"; exit 1; }
+		CP_PROXY_URL="http://127.0.0.1:$proxy_port"
+	fi
 
     local namespaces
-    namespaces="$(awk -F'\t' '$1 == "NODE" || $1 == "ERR" { print $2 }' "$TMP_DIR/data-plane.tsv" | sort -u)"
+    namespaces="$(awk -F'\t' '$1 == "SCOPE" { print $2 }' "$TMP_DIR/data-plane.tsv" | sort -u)"
 
     # Clusters whose data-plane list could not be fetched are skipped: absence
     # of a node there is not evidence that the Node CR is stale.

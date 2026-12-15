@@ -25,6 +25,14 @@ A Domain groups virtual addresses and scopes cross-cluster forwarding. Each Doma
 - Delete the Domain CRD
 - DomainPeer resources are garbage collected
 
+Deleting a Domain is not validated against the Jobs that reference it, and a Job
+whose Domain is gone keeps starting its Workers. Those Workers no longer receive
+a Domain IP and cross-cluster networking is unavailable for them, without any
+Task error. The Job detail page marks such a Job: the **Network domain** row is
+shown as invalid and offers **Edit and restart**, which reassigns an existing
+Domain. Restarting without editing keeps the deleted Domain name, so a Job that
+still needs cross-cluster networking must go through the editor.
+
 ### Using the API
 ```bash
 # Create Domain

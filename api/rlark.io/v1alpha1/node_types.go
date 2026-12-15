@@ -104,7 +104,24 @@ type NodeRuntimeReference struct {
 
 // NodeSpec contains only management-owned durable desired state. Agents must not
 // write this section; administrative APIs own Unschedulable and Operations.
+// Runtime-specific identity and operation policy is enforced by administrative
+// APIs and authenticated service/reconciliation logic, not type-dependent CEL.
+// Direct management API writes may save unsupported intent without granting
+// authenticated access or execution support.
 type NodeSpec struct {
+	// NodeLabels is the administrator's desired RLark-managed node label set.
+	// Backends apply these labels without adopting unrelated existing labels.
+	// Removing a key releases only labels proven to belong to this contract.
+	// An omitted map with no prior ownership leaves backend labels untouched.
+	// Label syntax and reserved domains are validated by Gateway and backend
+	// reconcilers before effects. Direct management API writes can store invalid
+	// intent, but reconcilers must not apply it. Avoid unbounded map CEL rules.
+	NodeLabels map[string]string `json:"nodeLabels,omitempty"`
+	// NodeAnnotations is durable backend annotation intent, separate from
+	// management metadata.annotations. Only proven-owned keys may be released.
+	// Gateway and reconcilers validate names, reserved domains and the payload
+	// budget before effects; values are unrestricted annotation strings.
+	NodeAnnotations map[string]string `json:"nodeAnnotations,omitempty"`
 	// AgentType is a reserved compatibility field for the Node access form.
 	//
 	// Deprecated: use Runtime.Type for new integrations. This field must remain in
@@ -206,23 +223,98 @@ type NodeDrainOperationStatus struct {
 	Completed   bool   `json:"completed,omitempty"`
 }
 
+// NodeLabelsState describes the outcome of applying the desired node labels.
+// +kubebuilder:validation:Enum=Pending;Applied;Conflict;Failed
+type NodeLabelsState string
+
+const (
+	NodeLabelsPending  NodeLabelsState = "Pending"
+	NodeLabelsApplied  NodeLabelsState = "Applied"
+	NodeLabelsConflict NodeLabelsState = "Conflict"
+	NodeLabelsFailed   NodeLabelsState = "Failed"
+)
+
+// NodeLabelsStatus is the backend label writer's observation, not user intent.
+type NodeLabelsStatus struct {
+	ObservedGeneration int64           `json:"observedGeneration,omitempty"`
+	DesiredRevision    string          `json:"desiredRevision,omitempty"`
+	AppliedRevision    string          `json:"appliedRevision,omitempty"`
+	State              NodeLabelsState `json:"state"`
+	Reason             string          `json:"reason,omitempty"`
+	Message            string          `json:"message,omitempty"`
+	ObservedAt         metav1.Time     `json:"observedAt"`
+}
+
+// NodeAnnotationsState describes the outcome of applying backend annotations.
+// +kubebuilder:validation:Enum=Pending;Applied;Conflict;Failed
+type NodeAnnotationsState string
+
+const (
+	NodeAnnotationsPending  NodeAnnotationsState = "Pending"
+	NodeAnnotationsApplied  NodeAnnotationsState = "Applied"
+	NodeAnnotationsConflict NodeAnnotationsState = "Conflict"
+	NodeAnnotationsFailed   NodeAnnotationsState = "Failed"
+)
+
+// NodeAnnotationsStatus is the backend annotation writer's observation.
+type NodeAnnotationsStatus struct {
+	ObservedGeneration int64                `json:"observedGeneration,omitempty"`
+	DesiredRevision    string               `json:"desiredRevision,omitempty"`
+	AppliedRevision    string               `json:"appliedRevision,omitempty"`
+	State              NodeAnnotationsState `json:"state"`
+	Reason             string               `json:"reason,omitempty"`
+	Message            string               `json:"message,omitempty"`
+	ObservedAt         metav1.Time          `json:"observedAt"`
+}
+
+// NodeAgentService is a local management service observation. ReceivedAt and
+// SessionID are assigned by Server; they are not client-provided health claims.
+type NodeAgentService struct {
+	// ExecutionSupported is reported by the assembled execution provider, not
+	// inferred from backend reachability or the runtime name.
+	ExecutionSupported bool        `json:"executionSupported"`
+	ExecutionReason    string      `json:"executionReason"`
+	SessionID          string      `json:"sessionID"`
+	Sequence           int64       `json:"sequence"`
+	Version            string      `json:"version,omitempty"`
+	OS                 string      `json:"os,omitempty"`
+	Architecture       string      `json:"architecture,omitempty"`
+	Healthy            bool        `json:"healthy"`
+	Reason             string      `json:"reason"`
+	ReceivedAt         metav1.Time `json:"receivedAt"`
+}
+
+// NodeBackendObservation records a probe, independently of execution support.
+type NodeBackendObservation struct {
+	Type AgentType `json:"type"`
+	// +kubebuilder:validation:Enum=NotConfigured;Available;Unavailable
+	State   string `json:"state"`
+	Version string `json:"version,omitempty"`
+	Reason  string `json:"reason"`
+}
+
 // NodeStatus separates Agent-observed facts from Node Controller-derived lifecycle
 // conclusions. Job and scheduler components consume this status read-only.
 //
-// NodeStatus has two writers, and each one writes a disjoint set of fields:
-//
+// Each writer owns a disjoint set of fields:
 //   - The control-plane Node Controller owns Phase, Conditions, DrainOperations,
-//     LastHeartbeatTime and LastStatusChangeTime. They are its conclusions about
-//     the Agent heartbeat Lease and the facts reported by the data plane.
-//   - The data-plane node-agent owns NodeInfo, Addresses, DiskPressure, Storage,
-//     Capacity, Allocatable, Used, CapabilitySnapshot, ActiveWorkloads,
-//     ObservedNodeLabels, PullProgress and Events. They are Node-local observations.
+//     LastHeartbeatTime and LastStatusChangeTime.
+//   - The data-plane observation writer owns Node-local facts, including
+//     ObservedNodeLabels, ObservedNodeAnnotations, capability and workload observations.
+//   - Backend metadata reconcilers own NodeLabelsStatus and NodeAnnotationsStatus.
 //
-// Both writers Patch the status with client.MergeFrom (no optimistic lock), so
-// concurrent writes merge deterministically and do not depend on write order.
-// That only holds while the ownership above is respected: a new field must be
-// assigned to exactly one writer and must never be written by both.
+// Writers patch only their owned fields. The label reconciler additionally uses
+// an optimistic lock to avoid publishing against a changed management object.
 type NodeStatus struct {
+	// NodeServiceSessionID is the Server-owned publication fence for node-only
+	// observations. It is a digest, never the credential or session token.
+	NodeServiceSessionID string                  `json:"nodeServiceSessionID,omitempty"`
+	AgentService         *NodeAgentService       `json:"agentService,omitempty"`
+	BackendObservation   *NodeBackendObservation `json:"backendObservation,omitempty"`
+	// NodeLabelsStatus is owned exclusively by the backend label reconciler.
+	NodeLabelsStatus *NodeLabelsStatus `json:"nodeLabelsStatus,omitempty"`
+	// NodeAnnotationsStatus is owned exclusively by the backend annotation reconciler.
+	NodeAnnotationsStatus *NodeAnnotationsStatus `json:"nodeAnnotationsStatus,omitempty"`
 	// Phase is a concise lifecycle summary calculated only by the Node Controller.
 	Phase NodePhase `json:"phase,omitempty"`
 	// Conditions are calculated only by the Node Controller from desired state and Agent facts.
@@ -281,6 +373,11 @@ type NodeStatus struct {
 	// label set. Frontends and operator consoles should display
 	// ObservedNodeLabels, not metadata.labels.
 	ObservedNodeLabels map[string]string `json:"observedNodeLabels,omitempty"`
+	// ObservedNodeAnnotations is the backend annotation dictionary, never
+	// management metadata. Kubernetes reports native Node annotations except
+	// RLark's private ownership records. Docker/Raw report private Agent state.
+	// Absence means unobserved; an empty map means no observed annotations.
+	ObservedNodeAnnotations map[string]string `json:"observedNodeAnnotations,omitempty"`
 	// DrainOperations is the Node Controller's bounded summary of requested drain operations.
 	// +listType=map
 	// +listMapKey=operationID

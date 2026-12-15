@@ -34,12 +34,21 @@ export interface ICluster {
     "delisted"?: boolean;
     "drainPreviousCordoned"?: boolean;
     "draining"?: boolean;
+    /**
+     * ManagementMode is independent of runtime. NodeOnly permits mixed Docker/Raw
+     * node services; ClusterAgent uses the existing Kubernetes Agent path.
+     * Omitted legacy values mean ClusterAgent. Mode mismatches deny agent access.
+     */
+    "managementMode"?: "ClusterAgent" | "NodeOnly";
   };
   /**
    * ClusterStatus reports the controller's current observation of a data-plane cluster.
    */
   "status"?: {
     /**
+     * Conditions includes AccessReady for management access separately from Ready
+     * for workload execution. NodeOnly AgentConnected is Unknown with reason
+     * ClusterAgentNotApplicable; no Cluster Agent heartbeat is fabricated.
      * Conditions records the structured conclusions of the Cluster controller,
      * which is their only writer. Ready and Degraded are independent dimensions:
      * a cluster that lost part of its capacity reports Ready=True together with
@@ -82,7 +91,13 @@ export interface ICluster {
       "type": string;
     }>;
     /**
-     * DegradedNodes is the number of connected Nodes that are not ready or report Degraded=True.
+     * ConnectedNodes counts authenticated connected nodes independently of
+     * execution readiness or administrator scheduling intent.
+     */
+    "connectedNodes"?: number;
+    /**
+     * DegradedNodes counts connected Nodes that are not ready or report Degraded=True
+     * in ClusterAgent mode; in NodeOnly it counts connected services without fresh healthy reports.
      */
     "degradedNodes"?: number;
     /**
@@ -93,6 +108,11 @@ export interface ICluster {
      * DominantFailureReason is the most frequent reason among unavailable candidate Nodes.
      */
     "dominantFailureReason"?: string;
+    /**
+     * HealthyServiceNodes counts connected NodeOnly services whose current,
+     * session-bound management observation is healthy and at most 30 seconds old.
+     */
+    "healthyServiceNodes"?: number;
     "lastHeartbeatTime"?: string;
     /**
      * LastStatusChangeTime is the time Phase last changed. It carries the same
@@ -111,9 +131,9 @@ export interface ICluster {
     "observedGeneration"?: number;
     "onlineNodes"?: number;
     /**
-     * ClusterPhase summarizes the current lifecycle state of a data-plane cluster.
-     * The set is closed in the CRD schema: adding a value requires updating the
-     * enum marker, regenerating the CRD manifests, and updating the documentation.
+     * Phase summarizes execution availability for ClusterAgent and management
+     * service health for NodeOnly, with durable lifecycle intent taking precedence.
+     * Online on NodeOnly never grants workload placement; Ready remains False.
      */
     "phase"?: "Online" | "Offline" | "Downgraded" | "Cordoned" | "Draining" | "Delisted";
     /**

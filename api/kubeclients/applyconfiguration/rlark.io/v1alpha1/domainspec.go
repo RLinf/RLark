@@ -21,6 +21,25 @@ package v1alpha1
 // with apply.
 type DomainSpecApplyConfiguration struct {
 	CIDR *string `json:"cidr,omitempty"`
+	// SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
+	// It must be configured together with SSHCAKey. When both are absent, the
+	// Server's shared client CA is used. Invalid dedicated configuration denies
+	// signing and authentication instead of falling back to the shared CA.
+	SSHCACert *string `json:"sshCACert,omitempty"`
+	// SSHCAKey is the dedicated signing CA's matching PEM private key. It is
+	// sensitive signing material: readers of Domain can read this key. It must
+	// never be distributed through DomainPeer or exposed in logs.
+	SSHCAKey *string `json:"sshCAKey,omitempty"`
+	// DisabledClusterIDs identifies clusters denied access to this Domain by
+	// stable Cluster business ID, not namespace or display name. Controllers
+	// derive peer-key denials from the disabled clusters' current credentials;
+	// historical keys are not covered.
+	DisabledClusterIDs []string `json:"disabledClusterIDs,omitempty"`
+	// DeniedPeerPublicKeyFingerprints manually denies SSH leaf public keys in
+	// SHA256 fingerprint format (ssh.FingerprintSHA256). These are fingerprints
+	// of Certificate.Key, not the signing CA's SignatureKey. Manual denials
+	// remain independent of cluster disablement and survive cluster re-enabling.
+	DeniedPeerPublicKeyFingerprints []string `json:"deniedPeerPublicKeyFingerprints,omitempty"`
 }
 
 // DomainSpecApplyConfiguration constructs a declarative configuration of the DomainSpec type for use with
@@ -34,5 +53,41 @@ func DomainSpec() *DomainSpecApplyConfiguration {
 // If called multiple times, the CIDR field is set to the value of the last call.
 func (b *DomainSpecApplyConfiguration) WithCIDR(value string) *DomainSpecApplyConfiguration {
 	b.CIDR = &value
+	return b
+}
+
+// WithSSHCACert sets the SSHCACert field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SSHCACert field is set to the value of the last call.
+func (b *DomainSpecApplyConfiguration) WithSSHCACert(value string) *DomainSpecApplyConfiguration {
+	b.SSHCACert = &value
+	return b
+}
+
+// WithSSHCAKey sets the SSHCAKey field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SSHCAKey field is set to the value of the last call.
+func (b *DomainSpecApplyConfiguration) WithSSHCAKey(value string) *DomainSpecApplyConfiguration {
+	b.SSHCAKey = &value
+	return b
+}
+
+// WithDisabledClusterIDs adds the given value to the DisabledClusterIDs field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the DisabledClusterIDs field.
+func (b *DomainSpecApplyConfiguration) WithDisabledClusterIDs(values ...string) *DomainSpecApplyConfiguration {
+	for i := range values {
+		b.DisabledClusterIDs = append(b.DisabledClusterIDs, values[i])
+	}
+	return b
+}
+
+// WithDeniedPeerPublicKeyFingerprints adds the given value to the DeniedPeerPublicKeyFingerprints field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the DeniedPeerPublicKeyFingerprints field.
+func (b *DomainSpecApplyConfiguration) WithDeniedPeerPublicKeyFingerprints(values ...string) *DomainSpecApplyConfiguration {
+	for i := range values {
+		b.DeniedPeerPublicKeyFingerprints = append(b.DeniedPeerPublicKeyFingerprints, values[i])
+	}
 	return b
 }

@@ -1,5 +1,4 @@
 import {
-  GitBranch,
   Braces,
   Globe2,
   HardDrive,
@@ -21,7 +20,6 @@ export const navItems: NavParent[] = [
   { id: "clusters-management", icon: Network },
   { id: "clusters-nodes", icon: Server },
   { id: "jobs", icon: ListChecks },
-  { id: "workflows", icon: GitBranch },
   { id: "storageClass", icon: HardDrive },
   { id: "ssh-keys", icon: Terminal },
 ];

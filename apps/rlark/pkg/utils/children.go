@@ -1,17 +1,134 @@
 package utils
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
 	ParentUIDAnnotation     = "rlark.io/parent-uid"
 	ChildTemplateAnnotation = "rlark.io/child-template"
+
+	// parentLabelDigestPrefix marks a parent-name label value as a digest
+	// rather than a name.
+	parentLabelDigestPrefix = "sha256."
+	// parentLabelDigestLength is the number of hexadecimal characters kept
+	// after the prefix.
+	parentLabelDigestLength = 32
+	// parentNameSuffix turns a parent-name label key into the annotation key
+	// that carries the same name verbatim.
+	parentNameSuffix = "-name"
 )
+
+// ParentLabelValue returns the value a parent-name label must carry for a
+// parent called name. It is always a deterministic digest of the name.
+//
+// The two namespaces do not have the same shape: a Kubernetes object name is a
+// DNS subdomain of up to 253 characters, while a label value is limited to 63
+// and to a narrower character set. Writing the name verbatim therefore makes
+// every child write fail with an API validation error once the parent's name is
+// long, which leaves the child uncreated and the parent unable to make
+// progress.
+//
+// Digesting only the names that do not fit would make the stored form depend on
+// the name, so every reader would have to reproduce the same length and
+// character rules to know which form to expect. Digesting unconditionally keeps
+// one shape for all parents: writers, readers and field indexes derive the same
+// value from the same name without having to agree on anything else.
+//
+// The digest is not reversible, so it is evidence of membership only. It must
+// never be used as an object name. The real parent identity always stays on the
+// child in reversible form, in the controller OwnerReference, the parent UID
+// annotation and the parent-name annotation.
+func ParentLabelValue(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return parentLabelDigestPrefix + hex.EncodeToString(sum[:])[:parentLabelDigestLength]
+}
+
+// ParentNameAnnotation returns the annotation key that carries, verbatim, the
+// parent name whose digest is stored under the given parent-name label key.
+//
+// The key is the label key with a "-name" suffix. A label key that already ends
+// in "-name" keeps its key: labels and annotations are separate maps, so the
+// same key can hold the digest in one and the name in the other without
+// colliding, and doubling the suffix would only obscure the pairing.
+func ParentNameAnnotation(label string) string {
+	if label == "" {
+		return ""
+	}
+	return strings.TrimSuffix(label, parentNameSuffix) + parentNameSuffix
+}
+
+// isParentLabelDigest reports whether value was produced by ParentLabelValue
+// and therefore names no parent.
+func isParentLabelDigest(value string) bool {
+	rest, ok := strings.CutPrefix(value, parentLabelDigestPrefix)
+	if !ok || len(rest) != parentLabelDigestLength {
+		return false
+	}
+	_, err := hex.DecodeString(rest)
+	return err == nil
+}
+
+// ParentLabelSelectors returns the label selectors that together match every
+// child of a parent called name. Callers must run all of them and merge the
+// results by object identity, because one object can match more than one.
+//
+// The first selector matches the canonical digest form. Children written before
+// the digest existed carry the name verbatim, so a second selector covers them,
+// but only when the name is a legal label value: a name that is not could never
+// have been written verbatim in the first place, and asking the API server for
+// it would be rejected as an invalid selector.
+func ParentLabelSelectors(label, name string) []labels.Selector {
+	if label == "" || name == "" {
+		return nil
+	}
+	selectors := []labels.Selector{
+		labels.SelectorFromSet(labels.Set{label: ParentLabelValue(name)}),
+	}
+	if len(validation.IsValidLabelValue(name)) == 0 {
+		selectors = append(selectors, labels.SelectorFromSet(labels.Set{label: name}))
+	}
+	return selectors
+}
+
+// ParentName returns the parent name recorded on obj for the given parent-name
+// label, or "" when the object records no usable name.
+//
+// It is the only supported way to read a parent name back off a child. The
+// parent-name annotation is authoritative; a controller OwnerReference of the
+// expected apiVersion and kind and a legacy verbatim label follow, in that
+// order. Pass "" for apiVersion and kind when the label denotes something the
+// child is not owned by, so that an unrelated controller is never read as the
+// parent.
+//
+// A digest is never returned and is never parsed: callers that get "" must
+// report the name as unknown instead of using the label value.
+func ParentName(obj metav1.Object, apiVersion, kind, label string) string {
+	if key := ParentNameAnnotation(label); key != "" {
+		if name := obj.GetAnnotations()[key]; name != "" {
+			return name
+		}
+	}
+	if owner := metav1.GetControllerOf(obj); owner != nil && apiVersion != "" && kind != "" &&
+		owner.APIVersion == apiVersion && owner.Kind == kind && owner.Name != "" {
+		return owner.Name
+	}
+	if label != "" {
+		if value := obj.GetLabels()[label]; value != "" && !isParentLabelDigest(value) {
+			return value
+		}
+	}
+	return ""
+}
 
 // ChildOwnership classifies one candidate child object against one parent.
 type ChildOwnership string
@@ -75,6 +192,17 @@ func (p ParentRef) Controls(obj metav1.Object) bool {
 		owner.Kind == p.Kind && owner.Name == p.Name
 }
 
+// labelled reports whether obj carries this parent's name label. Both stored
+// forms count: the canonical digest, and the verbatim name written by older
+// controllers, which is exactly the legacy form adoption exists for.
+func (p ParentRef) labelled(obj metav1.Object) bool {
+	if p.Label == "" {
+		return false
+	}
+	value := obj.GetLabels()[p.Label]
+	return value != "" && (value == ParentLabelValue(p.Name) || value == p.Name)
+}
+
 // ChildIndexKeys returns the parent names under which obj must be indexed so a
 // parent of the given apiVersion and kind can find it with a field selector.
 //
@@ -82,15 +210,27 @@ func (p ParentRef) Controls(obj metav1.Object) bool {
 // ClassifyChild accepts as proof. A child that carries only a controller
 // OwnerReference is still Adoptable, so indexing by label alone would hide it
 // from its own parent and silently leak it.
+//
+// The keys are parent names, which is also what callers that resolve a parent
+// from an index key depend on. The label value is a digest and names nothing,
+// so the name is taken from the OwnerReference and the parent-name annotation
+// instead; the label contributes a key only in its legacy verbatim form, which
+// is the one case where it is the sole evidence available.
 func ChildIndexKeys(obj metav1.Object, apiVersion, kind, label string) []string {
 	keys := make([]string, 0, 2)
+	add := func(name string) {
+		if name != "" && !slices.Contains(keys, name) {
+			keys = append(keys, name)
+		}
+	}
 	if owner := metav1.GetControllerOf(obj); owner != nil &&
-		owner.APIVersion == apiVersion && owner.Kind == kind && owner.Name != "" {
-		keys = append(keys, owner.Name)
+		owner.APIVersion == apiVersion && owner.Kind == kind {
+		add(owner.Name)
 	}
 	if label != "" {
-		if name := obj.GetLabels()[label]; name != "" && !slices.Contains(keys, name) {
-			keys = append(keys, name)
+		add(obj.GetAnnotations()[ParentNameAnnotation(label)])
+		if value := obj.GetLabels()[label]; !isParentLabelDigest(value) {
+			add(value)
 		}
 	}
 	return keys
@@ -156,7 +296,7 @@ func ClassifyChild(obj metav1.Object, parent ParentRef, templateName string) (Ch
 		// requested template, which means the name collides with a different
 		// child of the same parent.
 		return decide(ChildUnproven, ReasonConflictingMetadata)
-	case parent.Label != "" && obj.GetLabels()[parent.Label] == parent.Name:
+	case parent.labelled(obj):
 		return decide(ChildAdoptable, ReasonLegacyLabel)
 	default:
 		return decide(ChildUnproven, ReasonUnprovenOwnership)
@@ -193,7 +333,7 @@ func ClassifyRemovedChild(obj metav1.Object, parent ParentRef, legacyNames []str
 		// Template identity without parent identity cannot be attributed.
 		decision := ChildDecision{ChildUnproven, ReasonConflictingMetadata}
 		return decision, decision.err(obj, parent)
-	case parent.Label == "" || obj.GetLabels()[parent.Label] != parent.Name:
+	case !parent.labelled(obj):
 		return ChildDecision{ChildForeign, ReasonNoParentReference}, nil
 	}
 
@@ -204,6 +344,47 @@ func ClassifyRemovedChild(obj metav1.Object, parent ParentRef, legacyNames []str
 	}
 	decision := ChildDecision{ChildUnproven, ReasonUnprovenOwnership}
 	return decision, decision.err(obj, parent)
+}
+
+// ApplyOwnedMetadata writes the labels and annotations a parent owns onto a
+// child and reports whether any stored value changed.
+//
+// Proving ownership and carrying the discovery metadata are separate contracts.
+// A child written by an earlier control plane can hold complete ownership
+// evidence and still miss the label a reader selects by or the annotation a
+// reader reads the parent name from, so a caller must converge the metadata on
+// every reconcile instead of treating proven ownership as proof of the current
+// format.
+//
+// Only the keys the parent owns are considered, and a key already holding the
+// wanted value is left alone, so a caller that converges on every reconcile
+// issues no write once the child has caught up.
+func ApplyOwnedMetadata(obj metav1.Object, ownedLabels, ownedAnnotations map[string]string) bool {
+	changed := false
+	if len(ownedLabels) > 0 {
+		current := obj.GetLabels()
+		for key, value := range ownedLabels {
+			if current[key] == value {
+				continue
+			}
+			if current == nil {
+				current = map[string]string{}
+			}
+			current[key] = value
+			changed = true
+		}
+		if changed {
+			obj.SetLabels(current)
+		}
+	}
+	for key, value := range ownedAnnotations {
+		if obj.GetAnnotations()[key] == value {
+			continue
+		}
+		obj.SetAnnotations(MergeAnnotations(obj.GetAnnotations(), map[string]string{key: value}))
+		changed = true
+	}
+	return changed
 }
 
 func MergeAnnotations(existing, owned map[string]string) map[string]string {

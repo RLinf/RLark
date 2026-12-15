@@ -35,6 +35,11 @@ smoke 入口会构建 `rlarkadm` 和默认 RLark/UI 镜像，创建隔离的 Kin
 `RLARK_SMOKE_RUNTIME_BASE_IMAGE` 和 `RLARK_SMOKE_UI_BASE_IMAGE` 指定基础镜像；仓库
 默认值不包含私有 registry。
 
+两个控制面场景都要求本地 PostgreSQL 镜像，默认 `postgres:15`，并与应用镜像一起加载到 Kind。
+运行前先拉取镜像，或通过 `RLARK_E2E_POSTGRES_IMAGE` 指定具有固定 tag/digest 的可用等效镜像。
+场景使用独立核心/Gateway 数据库及迁移/运行账号，在服务启动时初始化，并显式使用临时存储。
+固定测试凭据和临时存储策略不得复制到持久部署。
+
 node pressure 入口只部署控制面。它在独立 namespace 中创建合成 Node，通过 status 子资源
 注入 `status.diskPressure=true`，并维护通常由 Agent 写入的 `node-heartbeat-<node-name>`
 Lease。测例会验证 Node controller 派生出 `ResourcePressure=True`、`StorageReady=False`、

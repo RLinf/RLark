@@ -79,7 +79,6 @@ export function parseRoute() {
     "clusters-management",
     "clusters-nodes",
     "jobs",
-    "workflows",
     "domains",
     "storageClass",
     "files",
