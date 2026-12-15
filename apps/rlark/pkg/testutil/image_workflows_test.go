@@ -1,6 +1,8 @@
 package testutil
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -135,6 +137,11 @@ func TestGitLabImageApplicationCoverage(t *testing.T) {
 	}
 	root := filepath.Clean(filepath.Join(filepath.Dir(source), "../../../.."))
 	data, err := os.ReadFile(filepath.Join(root, ".gitlab-ci.yml"))
+	if errors.Is(err, fs.ErrNotExist) {
+		// The GitLab pipeline is not part of the published distribution, so this
+		// coverage check only applies where the file is present.
+		t.Skip("no .gitlab-ci.yml in this distribution")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
