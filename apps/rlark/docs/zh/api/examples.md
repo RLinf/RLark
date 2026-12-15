@@ -284,7 +284,7 @@ workload:
 Kubernetes 根据 `volumeClaimTemplate` 为每个 Pod 创建 PVC，并随 Pod 删除。RLark 支持的卷生命周期见[挂载存储](../user-guide/storage.md)。
 ## 查看 UniversalPod 编译结果
 
-此管理 API 示例要求安装 UniversalPod CRD 并运行 controller-manager，使用可信写入身份，且已有同租户 NodeOnly Cluster 及归属于它的 Docker Node。本示例不会运行容器。复制并编辑 [Task 清单](../examples/universalpod-task.yaml)，替换命名空间、租户和节点身份后再应用：
+此管理 API 示例要求安装 UniversalPod CRD 并运行 controller-manager，使用可信写入身份，且已有同租户 NodeOnly Cluster 及归属于它的 Docker Node。本示例不会运行容器。复制并编辑 [Task 清单](../../examples/universalpod-task.yaml)，替换命名空间、租户和节点身份后再应用：
 
 ```bash
 kubectl apply -f universalpod-task.yaml

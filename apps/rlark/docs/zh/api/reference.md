@@ -78,11 +78,11 @@ Gateway 的 OpenAPI 一致性检查双向校验文档操作与已注册路由。
 - 证书吊销要求核心 PostgreSQL，契约见下文的安全接口说明。
 - `GET /api/v1/rlinf.io/v1alpha1/pods/{name}/terminal` 是 WebSocket 升级请求，而非 JSON 接口。
 - `/api/v1/rlinf.io/v1alpha1/tasks/{name}/tensorboard/{path}` 是指向 TensorBoard sidecar 的透明反向代理，接受所有 HTTP 方法。
-- `patch-labels` 和 `patch-annotations` 经 Server 代理直接转发到数据面 Kubernetes Node，均不变更管理面 CR。注解请求及响应契约见 [`swagger.yaml`](swagger.yaml)。
+- `patch-labels` 和 `patch-annotations` 经 Server 代理直接转发到数据面 Kubernetes Node，均不变更管理面 CR。注解请求及响应契约见 [`swagger.yaml`](../../api/swagger.yaml)。
 
 ## 集群管理
 
-摘要字段与语义由 [`swagger.yaml`](swagger.yaml) 的 `ClusterInfo` 定义，管理资源
+摘要字段与语义由 [`swagger.yaml`](../../api/swagger.yaml) 的 `ClusterInfo` 定义，管理资源
 字段由 [CRD 参考](../reference/crd.md) 定义。Server 在登记写入前及后续认证
 HTTP 请求中校验管理形态兼容性。NodeOnly 即使被直接 API 写成 Phase Online
 也不能放置业务或排空／恢复。Gateway 证书流程签发统一 Kubernetes Agent 凭据，
@@ -151,7 +151,7 @@ Gateway 的 Node 创建、更新和 merge patch 遵守以下规则：
 - 创建不能提交控制器 Status，普通 Node 写入也不能修改它。直接管理 API 仍需
   单独配置授权／admission；Gateway 校验不是该 API 的安全边界。
 
-`patch-annotations` 的请求、限制、校验和响应以 [`swagger.yaml`](swagger.yaml) 为准。
+`patch-annotations` 的请求、限制、校验和响应以 [`swagger.yaml`](../../api/swagger.yaml) 为准。
 豁免的 `patch-labels` 接口为
 `PATCH /api/v1/rlinf.io/v1alpha1/nodes/{name}/patch-labels?namespace=<ns>`，
 请求仅包含非空 `labels` map，值为字符串或 null 删除标记。成功返回 `success`、
@@ -175,7 +175,7 @@ Gateway 的 Node 创建、更新和 merge patch 遵守以下规则：
 
 ## Node annotations
 
-注解字段、校验预算和应用反馈的权威定义位于 [`swagger.yaml`](swagger.yaml)
+注解字段、校验预算和应用反馈的权威定义位于 [`swagger.yaml`](../../api/swagger.yaml)
 的 `NodeSpec`、`NodeStatus`、`NodeAnnotationsStatus` 和
 [CRD 参考](../reference/crd.md)。控制面 `metadata.annotations` 与底层期望、
 观察相互独立。Kubernetes 自动发现首次登记和后续更新都不会将底层 annotations
@@ -183,7 +183,7 @@ Gateway 的 Node 创建、更新和 merge patch 遵守以下规则：
 `patch-annotations` 执行一次性原生编辑，持续维护使用 Spec。见[注解操作流程](../admin-guide/nodes.md)。
 
 注解反馈区分非法期望输入、持久 ownership 冲突与后端失败。分类由
-[`swagger.yaml`](swagger.yaml) 的 `NodeAnnotationsStatus.reason` 描述定义；
+[`swagger.yaml`](../../api/swagger.yaml) 的 `NodeAnnotationsStatus.reason` 描述定义；
 非法输入应修正 Spec，而不是接管后端 ownership。
 
 ## 镜像仓库与系统配置

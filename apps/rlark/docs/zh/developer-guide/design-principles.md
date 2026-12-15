@@ -1,6 +1,6 @@
 # 项目设计原则
 
-> **语言说明：** 本页为中文概要，[英文页](../../../developer-guide/design-principles/)为权威来源。各条原则的完整表述、示例代码与 `apps/rlark/pkg/reconcile` 原语清单以英文页为准。
+> **语言说明：** 本页为中文概要，[英文页](../../developer-guide/design-principles.md)为权威来源。各条原则的完整表述、示例代码与 `apps/rlark/pkg/reconcile` 原语清单以英文页为准。
 
 本页帮助中文读者判断这一主题是否与自己相关：**所有**修改 RLark 本身的贡献者和编码智能体，在动手设计之前都应当阅读英文页。
 
@@ -38,7 +38,7 @@
 
 ## 延伸阅读
 
-- [英文权威页：Project Design Principles](../../../developer-guide/design-principles/)
+- [英文权威页：Project Design Principles](../../developer-guide/design-principles.md)
 - [API 约定](api-conventions.md)
 - [技术架构](../architecture.md)
 - [仓库根 `AGENTS.md` 的逐项改动检查清单](https://github.com/RLinf/RLark/blob/main/AGENTS.md)

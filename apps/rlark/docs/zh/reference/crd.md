@@ -39,13 +39,13 @@ Docker/Raw 只持久化 Agent 私有状态，不启用执行。完整字段与�
 
 状态阶段枚举中，`Pod.status.phase` 支持 `Pending`、`Running`、`Succeeded`、`Failed`、`Unknown`；`Node.status.phase` 支持 `Registering`、`Online`、`Degraded`、`Offline`、`Cordoned`、`Draining`；`Cluster.status.phase` 支持 `Online`、`Offline`、`Downgraded`、`Cordoned`、`Draining`、`Delisted`；`Node.spec.agentType` 支持 `Kubernetes`、`Docker`、`Raw`。
 
-Gateway 不会原样透传这套完整 API：它实际只开放部分资源和方法，且没有 collection delete（集合删除）或 `/status` 路由；因此不能根据本页推断 Gateway 存在同名接口。Gateway 的准确路由边界请查阅 [Gateway API 参考](../api/reference.md)，完整字段和底层操作请查阅 [英文生成参考](../../../reference/crd/)。
+Gateway 不会原样透传这套完整 API：它实际只开放部分资源和方法，且没有 collection delete（集合删除）或 `/status` 路由；因此不能根据本页推断 Gateway 存在同名接口。Gateway 的准确路由边界请查阅 [Gateway API 参考](../api/reference.md)，完整字段和底层操作请查阅 [英文生成参考](../../reference/crd.md)。
 
 ## 生成来源与维护方式
 
 CRD 类型定义位于 `api/rlark.io/v1alpha1/`，CRD manifests 和生成脚本位于 `api/` 下，生成的 Go client 位于 `api/kubeclients/`。精确字段、枚举、必填项和完整操作清单以英文生成参考为准：
 
-- [完整英文 CRD Schema Reference](../../../reference/crd/)
+- [完整英文 CRD Schema Reference](../../reference/crd.md)
 - [Gateway API 参考](../api/reference.md)
 - [核心概念](../concepts.md)
 

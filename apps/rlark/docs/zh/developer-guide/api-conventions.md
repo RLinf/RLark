@@ -1,6 +1,6 @@
 # API 约定
 
-> **语言说明：** 本页为中文概要，[英文页](../../../developer-guide/api-conventions/)为权威来源。字段名、枚举值、错误码、分页参数和校验边界的精确定义以英文页为准，不要据本页实现代码。
+> **语言说明：** 本页为中文概要，[英文页](../../developer-guide/api-conventions.md)为权威来源。字段名、枚举值、错误码、分页参数和校验边界的精确定义以英文页为准，不要据本页实现代码。
 
 本页帮助中文读者判断这一主题是否与自己相关：如果你要修改 API 类型、控制器的 status 写入、condition 语义、租户元数据或 Gateway 接口，就应当继续阅读英文页。
 
@@ -24,7 +24,7 @@
 
 **3. 身份** — Kubernetes 对象名即稳定业务身份，不存在第二个业务 ID 字段，也不应引入：并行标识符会让同一对象拥有两个权威句柄。
 
-- **3.1 证明子对象归属** — 接管、修改或删除子对象/外部对象前，必须用最强可得证据（UID、owner reference、父名、模板身份、作用域元数据）证明归属；无法证明则什么都不做。由 name 派生的标签值一律记录 `sha256.` 前缀的摘要而非原样 name，原文在同一次写入中记入配套的 name 注解；注解 key 由标签 key 推导，只保留一个 `-name` 后缀，因此 `rlinf.io/job` 对应 `rlinf.io/job-name`，而本身已以 `-name` 结尾的 `rlark.io/task-name`、`rlark.io/local-pod-name` 对应同名注解，不会出现 `-name-name`。摘要不可逆，读取 name 只走注解、`OwnerReference` 等元数据。证明归属与写全检索元数据是两份独立契约：旧控制面写下的子对象可能归属证据完整但仍缺 UID 标签与 name 注解，因此控制器先证明归属，再在每次 reconcile 上收敛自己拥有的标签与注解，并逐 key 比对以保证已对齐的对象不产生多余写入。Web UI 按 UID 标签检索是「按实例身份检索」的选择，而不是因为浏览器算不出摘要；代价是只能命中已带 UID 标签的对象，不再被 reconcile 的父对象其子对象需按自身 name 或 namespace 列举。完整规则以[英文页](../../../developer-guide/api-conventions/)为准。
+- **3.1 证明子对象归属** — 接管、修改或删除子对象/外部对象前，必须用最强可得证据（UID、owner reference、父名、模板身份、作用域元数据）证明归属；无法证明则什么都不做。由 name 派生的标签值一律记录 `sha256.` 前缀的摘要而非原样 name，原文在同一次写入中记入配套的 name 注解；注解 key 由标签 key 推导，只保留一个 `-name` 后缀，因此 `rlinf.io/job` 对应 `rlinf.io/job-name`，而本身已以 `-name` 结尾的 `rlark.io/task-name`、`rlark.io/local-pod-name` 对应同名注解，不会出现 `-name-name`。摘要不可逆，读取 name 只走注解、`OwnerReference` 等元数据。证明归属与写全检索元数据是两份独立契约：旧控制面写下的子对象可能归属证据完整但仍缺 UID 标签与 name 注解，因此控制器先证明归属，再在每次 reconcile 上收敛自己拥有的标签与注解，并逐 key 比对以保证已对齐的对象不产生多余写入。Web UI 按 UID 标签检索是「按实例身份检索」的选择，而不是因为浏览器算不出摘要；代价是只能命中已带 UID 标签的对象，不再被 reconcile 的父对象其子对象需按自身 name 或 namespace 列举。完整规则以[英文页](../../developer-guide/api-conventions.md)为准。
 - **3.2 Finalizer** — finalizer 只声明某一个控制器自身的清理义务，控制器只检查和释放自己的那一个，义务完成即释放，不等待 finalizer 列表清空（否则会互相死锁）。
 - **3.3 孤儿兜底** — 父驱动清理是主路径但并不完备（事件可能丢失、finalizer 可能被强制移除、旧控制器写入的子对象没有 `OwnerReference`），因此控制面对"父为集群级、子为命名空间级"的关系运行周期性清扫。
 - **3.4 终态归档** — 终态资源由归档注册表从管理 API 中移除，把终态判定和 TTL 按 Kind 集中在一处，而不是每个 Kind 一个控制器。
@@ -52,7 +52,7 @@
 
 ## 延伸阅读
 
-- [英文权威页：API Conventions](../../../developer-guide/api-conventions/)
+- [英文权威页：API Conventions](../../developer-guide/api-conventions.md)
 - [项目设计原则](design-principles.md)
 - [CRD 参考](../reference/crd.md)
 - [Gateway API 参考](../api/reference.md)

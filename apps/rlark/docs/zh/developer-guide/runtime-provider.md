@@ -1,6 +1,6 @@
 # Runtime、Workload 与 Environment 边界
 
-> **语言说明：** 本页为中文概要，[英文页](../../../developer-guide/runtime-provider/)为权威来源。实现细节随代码演进，精确契约、分层职责表和能力矩阵以英文页及其索引的包级文档为准。
+> **语言说明：** 本页为中文概要，[英文页](../../developer-guide/runtime-provider.md)为权威来源。实现细节随代码演进，精确契约、分层职责表和能力矩阵以英文页及其索引的包级文档为准。
 
 本页帮助中文读者判断这一主题是否与自己相关：如果你要新增 Workload 类型、接入新的 Runtime、修改 Task 认领与清理逻辑，或排查 Task 在数据面不落地的问题，就应当继续阅读英文页。
 
@@ -43,7 +43,7 @@
 
 ## 延伸阅读
 
-- [英文权威页：Runtime, Workload, and Environment Boundary](../../../developer-guide/runtime-provider/)，其中包含"能力 → 包级文档"索引表与当前能力矩阵（Kubernetes / Docker / Raw）。
+- [英文权威页：Runtime, Workload, and Environment Boundary](../../developer-guide/runtime-provider.md)，其中包含"能力 → 包级文档"索引表与当前能力矩阵（Kubernetes / Docker / Raw）。
 - [项目设计原则](design-principles.md)
 - [API 约定](api-conventions.md)
 ## UniversalPod 控制面范围
