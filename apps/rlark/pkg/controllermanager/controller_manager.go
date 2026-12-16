@@ -2,11 +2,15 @@ package controllermanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -33,6 +37,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/workflow"
 	"github.com/rlinf/rlark/apps/rlark/pkg/db"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	rlarkmetrics "github.com/rlinf/rlark/apps/rlark/pkg/metrics"
 	archivestore "github.com/rlinf/rlark/apps/rlark/pkg/persistence"
 )
 
@@ -55,8 +60,41 @@ func init() {
 	utilruntime.Must(rlarkv1alpha1.AddToScheme(scheme))
 }
 
+// ControllerManager owns the controller-runtime manager together with the
+// runnables that must not be subject to its startup ordering.
+type ControllerManager struct {
+	mgr     manager.Manager
+	monitor *managementHealthMonitor
+}
+
+// Start runs the manager and, when configured, the management reachability
+// monitor, and returns when either stops.
+//
+// The monitor runs beside the manager instead of as one of its runnables.
+// controller-runtime starts non-cache runnables only after every informer
+// cache has synced, and a management API the process can no longer reach is
+// exactly what keeps those caches from syncing: registered as a runnable, the
+// monitor would never probe in the one scenario it exists for. It is also not
+// gated on leader election, because a replica that lost the management API
+// cannot renew the leader lease either.
+func (c *ControllerManager) Start(ctx context.Context) error {
+	if c.monitor == nil {
+		return c.mgr.Start(ctx)
+	}
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error { return c.monitor.Start(ctx) })
+	group.Go(func() error { return c.mgr.Start(ctx) })
+	return group.Wait()
+}
+
 // New creates a new instance.
-func New(config Config) (manager.Manager, error) {
+func New(config Config) (result *ControllerManager, initErr error) {
+	var database *db.DB
+	defer func() {
+		if initErr != nil && database != nil {
+			initErr = errors.Join(initErr, database.Close())
+		}
+	}()
 	logger := log.GetLogger()
 	ctrl.SetLogger(logger)
 	if err := config.Validate(); err != nil {
@@ -165,6 +203,9 @@ func New(config Config) (manager.Manager, error) {
 	// 初始化持久化后端：优先 PG，否则用 Secret（测试模式）
 	var backend archivestore.Backend
 
+	if config.StorageManaged && (config.DBConfigPath == "" || config.EnableSecretBackend) {
+		return nil, fmt.Errorf("managed Controller Manager requires PostgreSQL and rejects Secret persistence")
+	}
 	if config.DBConfigPath != "" {
 		dbConfig := db.DefaultConfig()
 		data, err := os.ReadFile(config.DBConfigPath)
@@ -174,19 +215,54 @@ func New(config Config) (manager.Manager, error) {
 		if err := db.UnmarshalConfig(data, &dbConfig); err != nil {
 			return nil, fmt.Errorf("unmarshal database config: %w", err)
 		}
-		database, err := db.Open(dbConfig)
+		database, err = db.Open(dbConfig)
 		if err != nil {
 			return nil, fmt.Errorf("open database: %w", err)
 		}
 		ctx := context.Background()
-		if err := database.Migrate(ctx); err != nil {
+		verify := database.Migrate
+		if config.StorageManaged {
+			verify = database.VerifyMigrations
+		}
+		if err := verify(ctx); err != nil {
 			return nil, fmt.Errorf("run database migrations: %w", err)
 		}
+		if err := mgr.AddReadyzCheck("postgresql", func(req *http.Request) error {
+			ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+			defer cancel()
+			return database.HealthCheck(ctx)
+		}); err != nil {
+			return nil, err
+		}
 		logger.Info("database connected and migrated")
-		backend = archivestore.NewPostgresBackend(database.DB)
+		wrappedPG := archivestore.NewWrappedBackend(
+			archivestore.NewPostgresBackend(database.DB),
+			controller.ProviderPersistencePostgres,
+			reconcileMetrics,
+		)
+		backend = wrappedPG
+		// Register the health probe loop as a manager Runnable so its
+		// lifecycle is tied to the manager: it starts when the manager starts
+		// (after informer cache sync) and stops cleanly when the manager
+		// stops. We deliberately do NOT start a raw goroutine here — that
+		// would either leak (if context.Background) or get immediately
+		// canceled when New() returns.
+		if err := mgr.Add(&providerHealthRunnable{
+			probe: func(ctx context.Context) bool {
+				return wrappedPG.HealthProbe(ctx)
+			},
+			metrics:  reconcileMetrics,
+			provider: controller.ProviderPersistencePostgres,
+		}); err != nil {
+			return nil, fmt.Errorf("register postgres health loop: %w", err)
+		}
 	} else if config.EnableSecretBackend {
 		// Secret Backend：测试/CI 模式，用 K8s Secret 存归档快照。
-		backend = archivestore.NewSecretBackend(mgr.GetClient(), config.KubeClientConfig.DefaultNamespace())
+		backend = archivestore.NewWrappedBackend(
+			archivestore.NewSecretBackend(mgr.GetClient(), config.KubeClientConfig.DefaultNamespace()),
+			controller.ProviderPersistenceSecret,
+			reconcileMetrics,
+		)
 		logger.Info("using Secret backend for persistence (test mode)")
 	} else {
 		// Running without a persistence backend is a supported configuration,
@@ -218,12 +294,50 @@ func New(config Config) (manager.Manager, error) {
 		}
 	}
 
-	// Liveness deliberately stays a pure process-liveness signal. Making it
-	// depend on the API server or the database would turn a dependency outage
-	// into a restart loop, which removes the only component that could recover
-	// once the dependency comes back.
+	// Start a merged metrics server that exposes both controller-runtime's
+	// internal workqueue/controller metrics plus Go + Process collectors
+	// (registered on ctrlmetrics.Registry by controller-runtime's init())
+	// and RLark collectors (registered on rlarkmetrics.Registry — server,
+	// domain-side metrics, any other RLark package linked into this binary).
+	// RLark's registry deliberately does NOT include Go/Process collectors so
+	// merging the two Gatherers produces no duplicate families, unlike the
+	// previous prometheus.DefaultGatherer merge which collided with
+	// ctrlmetrics.Registry's own Go/Process collectors.
+	// The server is added as a non-leader runnable so every replica exposes
+	// scrapeable metrics (not just the elected leader).
+	if bind := config.MetricsBindAddress; bind != "0" {
+		mergedHandler := promhttp.HandlerFor(
+			prometheus.Gatherers{ctrlmetrics.Registry, rlarkmetrics.Registry},
+			promhttp.HandlerOpts{},
+		)
+		if err := mgr.Add(&metricsServerRunnable{addr: bind, handler: mergedHandler}); err != nil {
+			return nil, fmt.Errorf("register merged metrics server: %w", err)
+		}
+	}
+
+	// Liveness stays a pure process-liveness signal for dependencies the
+	// process can recover from on its own: making it depend on the database
+	// would turn a transient outage into a restart loop without buying any
+	// recovery.
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return nil, fmt.Errorf("setup health check: %w", err)
+	}
+	// The management API is the one dependency the process cannot re-resolve
+	// without restarting, because its address is read from the kubeconfig
+	// exactly once at startup. A sustained outage therefore has to be a
+	// liveness failure; the grace period keeps a transient one from
+	// restarting anything.
+	var monitor *managementHealthMonitor
+	if config.ManagementUnreachableGracePeriod > 0 {
+		check, err := newDiscoveryReachabilityCheck(restConfig)
+		if err != nil {
+			return nil, err
+		}
+		monitor = newManagementHealthMonitor(check, defaultManagementProbeInterval,
+			config.ManagementUnreachableGracePeriod, time.Now)
+		if err := mgr.AddHealthzCheck("management-api", monitor.Healthz); err != nil {
+			return nil, fmt.Errorf("setup management health check: %w", err)
+		}
 	}
 	// Readiness, by contrast, must be false while the informer cache is still
 	// filling: a reconcile that runs against a partially populated cache sees a
@@ -239,13 +353,69 @@ func New(config Config) (manager.Manager, error) {
 		return nil, fmt.Errorf("setup ready check: %w", err)
 	}
 
-	return mgr, nil
+	// Periodic observers publish aggregate gauge metrics (Node phase counts
+	// and archive backlog size) that would be impossible from per-reconcile
+	// passes because they describe global state. They run on the leader only
+	// and stop cleanly when the manager stops.
+	if err := mgr.Add(&nodePhaseObserver{
+		client:  mgr.GetClient(),
+		metrics: reconcileMetrics,
+	}); err != nil {
+		return nil, fmt.Errorf("register node phase observer: %w", err)
+	}
+	if err := mgr.Add(&archiveBacklogObserver{
+		client:  mgr.GetClient(),
+		metrics: reconcileMetrics,
+		ttl:     config.ArchiveTTL,
+	}); err != nil {
+		return nil, fmt.Errorf("register archive backlog observer: %w", err)
+	}
+
+	if database != nil {
+		return &ControllerManager{mgr: &storageManager{Manager: mgr, database: database}, monitor: monitor}, nil
+	}
+	return &ControllerManager{mgr: mgr, monitor: monitor}, nil
+}
+
+// Close storage after the manager has stopped its controllers, including startup failures.
+type storageManager struct {
+	manager.Manager
+	database *db.DB
+}
+
+func (m *storageManager) Start(ctx context.Context) error {
+	return errors.Join(m.Manager.Start(ctx), m.database.Close())
+}
+
+// metricsServerRunnable serves merged Prometheus metrics for the control-plane
+// controller-manager. It is not leader-election gated: every replica must
+// expose a scrapeable endpoint so that Prometheus can scrape whichever pod is
+// reachable regardless of leadership state.
+type metricsServerRunnable struct {
+	addr    string
+	handler http.Handler
+}
+
+func (m *metricsServerRunnable) NeedLeaderElection() bool { return false }
+
+func (m *metricsServerRunnable) Start(ctx context.Context) error {
+	srv := &http.Server{Addr: m.addr, Handler: m.handler}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return fmt.Errorf("merged metrics server on %s: %w", m.addr, err)
+	}
+	return nil
 }
 
 func managerOptions(config Config, restConfig *rest.Config) (ctrl.Options, error) {
 	options := ctrl.Options{
 		Scheme:                 scheme,
-		Metrics:                metricsserver.Options{BindAddress: config.MetricsBindAddress},
+		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: config.ProbeBindAddress,
 		LeaderElection:         config.LeaderElection.Enabled,
 	}

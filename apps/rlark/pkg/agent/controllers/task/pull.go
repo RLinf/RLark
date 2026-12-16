@@ -9,8 +9,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
@@ -77,7 +77,10 @@ func (r *pullReconciler) Reconcile(ctx context.Context, req reconcile.Request) (
 	}
 	if r.c.shouldLogTaskReconcile(req.String(), result, time.Now()) {
 		log.FromContext(ctx).Info("Task reconciliation completed",
-			"task", req.NamespacedName,
+			"controller", "task",
+			"resource", "Task",
+			"namespace", req.Namespace,
+			"name", req.Name,
 			"outcome", result.Outcome,
 			"retryClass", result.Retry.Class,
 			"retryAfter", requeueAfter,

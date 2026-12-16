@@ -83,6 +83,17 @@ export function nodeReadinessState(node: NodeStateSource): NodeState {
   };
 }
 
+export function nodeOverviewCounts(nodes: NodeStateSource[]) {
+  return {
+    online: nodes.filter(
+      (node) => nodeConnectionState(node).kind === "connected",
+    ).length,
+    schedulable: nodes.filter(
+      (node) => condition(node, "Schedulable")?.status === "True",
+    ).length,
+  };
+}
+
 export function nodeSchedulingState(node: NodeStateSource): NodeState {
   // The drain request is durable scheduling intent carried in spec.operations and
   // is written synchronously by the drain/undrain API, while the Draining
@@ -230,6 +241,35 @@ export function nodeReasonLabel(
   if (!reason) return undefined;
   const labels: Record<string, [string, string]> = {
     LeaseValid: ["心跳租约有效", "Heartbeat lease valid"],
+    ExecutionProviderNotConfigured: [
+      "未配置任务执行能力",
+      "Task execution is not configured",
+    ],
+    ExecutionObservationMissing: [
+      "尚无任务能力报告",
+      "No task capability report",
+    ],
+    ServiceObservationMissing: [
+      "尚无管理服务报告",
+      "No management service report",
+    ],
+    ServiceObservationStale: [
+      "管理服务报告已过期",
+      "Management service report is stale",
+    ],
+    ManagementServiceRunning: [
+      "管理服务运行中",
+      "Management service is running",
+    ],
+    ManagementServiceUnhealthy: [
+      "管理服务不健康",
+      "Management service is unhealthy",
+    ],
+    BackendObservationMissing: ["尚无后端报告", "No backend report"],
+    BackendObservationStale: ["后端报告已过期", "Backend report is stale"],
+    BackendReachable: ["后端可连接", "Backend is reachable"],
+    BackendProbeFailed: ["后端探测失败", "Backend probe failed"],
+    BackendNotConfigured: ["未配置后端探测", "Backend probe is not configured"],
     LeaseExpired: ["心跳租约已过期", "Heartbeat lease expired"],
     HeartbeatNeverReceived: ["尚未收到心跳", "No heartbeat received"],
     KubernetesNodeReady: ["Kubernetes 节点已就绪", "Kubernetes node ready"],
@@ -334,6 +374,8 @@ export function nodeSchedulingBadgeState(node: NodeStateSource): NodeStateKind {
 export function nodeConditionLabel(type: string, zh: boolean): string {
   const labels: Record<string, [string, string]> = {
     AgentConnected: ["Agent 连接", "Agent connection"],
+    AgentServiceReady: ["管理服务健康", "Management service health"],
+    BackendAvailable: ["后端可用性", "Backend availability"],
     Ready: ["节点就绪", "Node readiness"],
     RuntimeReady: ["运行时就绪", "Runtime readiness"],
     NetworkReady: ["网络就绪", "Network readiness"],

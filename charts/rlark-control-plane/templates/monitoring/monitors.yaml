@@ -1,0 +1,74 @@
+{{- if .Values.monitoring.enabled }}
+{{- $interval := .Values.monitoring.interval | default "30s" }}
+{{- $scrapeTimeout := .Values.monitoring.scrapeTimeout | default "10s" }}
+{{- $labels := .Values.monitoring.labels }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rlark-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: rlark-server
+    {{- with $labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app: rlark-server
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval }}
+      scrapeTimeout: {{ $scrapeTimeout }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: rlark-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: rlark-gateway
+    {{- with $labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app: rlark-gateway
+  podMetricsEndpoints:
+    - targetPort: 8090
+      path: /metrics
+      interval: {{ $interval }}
+      scrapeTimeout: {{ $scrapeTimeout }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: rlark-controller-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: rlark-controller-manager
+    {{- with $labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      app: rlark-controller-manager
+  podMetricsEndpoints:
+    - targetPort: 8080
+      path: /metrics
+      interval: {{ $interval }}
+      scrapeTimeout: {{ $scrapeTimeout }}
+{{- end }}

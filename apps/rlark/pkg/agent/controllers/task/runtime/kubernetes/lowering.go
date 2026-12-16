@@ -7,8 +7,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/kubernetes/podunit"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 // UnitLowerer owns Kubernetes-specific, version/capability-aware lowering of

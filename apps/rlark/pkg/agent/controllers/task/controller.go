@@ -3,6 +3,8 @@ package task
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,10 +20,10 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination/coordinator"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/evidence"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination/coordinator"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/evidence"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
 )
 
 // Controller manages resources.
@@ -152,27 +154,58 @@ func (c *Controller) validateExecutionDependencies() error {
 }
 
 func (c *Controller) desiredTaskHandler() handler.EventHandler {
-	enqueue := func(object client.Object, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	enqueue := func(object client.Object, queue workqueue.TypedRateLimitingInterface[reconcile.Request], desiredChanged bool) {
 		if object == nil {
 			return
 		}
 		key := trigger.Key{Namespace: object.GetNamespace(), Name: object.GetName()}
-		_ = c.triggers.accumulator.Merge(trigger.Trigger{Key: key, Kind: trigger.DesiredState, ObjectUID: string(object.GetUID()), Generation: object.GetGeneration()})
+		if desiredChanged {
+			_ = c.triggers.accumulator.Merge(trigger.Trigger{Key: key, Kind: trigger.DesiredState, ObjectUID: string(object.GetUID()), Generation: object.GetGeneration()})
+		}
 		queue.Add(reconcile.Request{NamespacedName: types.NamespacedName{Namespace: key.Namespace, Name: key.Name}})
 	}
 	return handler.Funcs{
 		CreateFunc: func(_ context.Context, value event.CreateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(value.Object, queue)
+			enqueue(value.Object, queue, true)
 		},
 		UpdateFunc: func(_ context.Context, value event.UpdateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(value.ObjectNew, queue)
+			enqueue(value.ObjectNew, queue, taskDesiredStateChanged(value.ObjectOld, value.ObjectNew))
 		},
 		DeleteFunc: func(_ context.Context, value event.DeleteEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(value.Object, queue)
+			enqueue(value.Object, queue, true)
 		},
 		GenericFunc: func(_ context.Context, value event.GenericEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(value.Object, queue)
+			enqueue(value.Object, queue, true)
 		},
+	}
+}
+
+// taskDesiredStateChanged reports whether a management Task Update carries a
+// desired-state change this Agent must act on. Status is written by the
+// data-plane and re-published by the control plane, so a status-only Update
+// still wakes reconciliation but must not be reported as a desired-state
+// trigger: a desired-state trigger forces full reconciliation and discards any
+// pending targeted Runtime observation accumulated for the same Task. Under
+// continuous status churn that would indefinitely delay reporting an observed
+// transition. The Task Status subresource keeps Generation stable across
+// status-only writes, so Generation plus the compared metadata is sufficient.
+func taskDesiredStateChanged(previous, current client.Object) bool {
+	if previous == nil || current == nil {
+		return true
+	}
+	switch {
+	case previous.GetUID() != current.GetUID():
+		return true
+	case previous.GetGeneration() != current.GetGeneration():
+		return true
+	case (previous.GetDeletionTimestamp() == nil) != (current.GetDeletionTimestamp() == nil):
+		return true
+	case !maps.Equal(previous.GetLabels(), current.GetLabels()):
+		return true
+	case !maps.Equal(previous.GetAnnotations(), current.GetAnnotations()):
+		return true
+	default:
+		return !slices.Equal(previous.GetFinalizers(), current.GetFinalizers())
 	}
 }
 

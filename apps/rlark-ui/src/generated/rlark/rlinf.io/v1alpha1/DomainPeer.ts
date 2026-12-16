@@ -24,8 +24,18 @@ export interface IDomainPeer {
   "metadata"?: IObjectMeta;
   "spec"?: {
     "cert"?: string;
+    /**
+     * DeniedPeerPublicKeyFingerprints is the controller-owned effective union
+     * of Domain manual key denials and current leaf-key fingerprints of disabled
+     * clusters. Values use ssh.FingerprintSHA256 and identify Certificate.Key,
+     * not a CA key. Consumers must obtain this list through a trusted management
+     * channel; an empty list does not establish peer trust. Historical keys and existing-connection
+     * termination are not covered by this field alone.
+     */
+    "deniedPeerPublicKeyFingerprints"?: Array<string>;
     "key"?: string;
     "pods"?: Array<{
+      "aliases"?: Array<string>;
       "globalNamespace"?: string;
       "ip"?: string;
       "localIP"?: string;
@@ -35,6 +45,15 @@ export interface IDomainPeer {
       "uid"?: string;
     }>;
     "prefixLen"?: number;
+    /**
+     * SSHCAPublicKeys contains trusted SSH CA public keys for validating this
+     * Domain's peer certificates, in OpenSSH authorized-key format. It contains
+     * no CA private keys. Multiple keys allow overlapping trust during rotation.
+     * The SSH certificate's SignatureKey identifies its issuer; validators look
+     * up that key in this trusted list and must also check the Domain identity.
+     * An absent list is not permission to trust a key supplied by a remote peer.
+     */
+    "sshCAPublicKeys"?: Array<string>;
   };
   "status"?: {
   };

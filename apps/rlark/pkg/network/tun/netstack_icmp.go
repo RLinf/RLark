@@ -76,14 +76,14 @@ func (ns *netstack) handleICMPEcho(ep *channel.Endpoint, srcAddr, dstAddr tcpip.
 	logger.V(1).Info("Forwarding ICMP Echo", "src", srcAddr.String(), "dst", dstAddr.String())
 	realConn, err := ns.dial(context.Background(), "icmp", srcAddr, 0, dstAddr, 0)
 	if err != nil {
-		logger.Error(nil, "Failed to dial ICMP", "dst", dstAddr.String(), "err", err)
+		logger.Error(err, "Failed to dial ICMP", "dst", dstAddr.String())
 		return
 	}
 	defer func() { _ = realConn.Close() }()
 
 	// 将 Echo Request 帧封装后发送到 Proxy
 	if err := SendPacket(realConn, reqData); err != nil {
-		logger.Error(nil, "Failed to send ICMP Echo Request to proxy", "dst", dstAddr.String(), "err", err)
+		logger.Error(err, "Failed to send ICMP Echo Request to proxy", "dst", dstAddr.String())
 		return
 	}
 
@@ -92,7 +92,7 @@ func (ns *netstack) handleICMPEcho(ep *channel.Endpoint, srcAddr, dstAddr tcpip.
 	for {
 		replyData, err := RecvPacket(realConn)
 		if err != nil {
-			logger.Error(nil, "Failed to receive ICMP Echo Reply from proxy", "dst", dstAddr.String(), "err", err)
+			logger.Error(err, "Failed to receive ICMP Echo Reply from proxy", "dst", dstAddr.String())
 			return
 		}
 		if len(replyData) < header.ICMPv4MinimumSize {
@@ -145,7 +145,7 @@ func (ns *netstack) handleICMPEcho(ep *channel.Endpoint, srcAddr, dstAddr tcpip.
 	if ns.writeToTUN != nil {
 		// ★ 直接写入 TUN 设备（绕过 gVisor），使 Echo Reply 到达 VM
 		if err := ns.writeToTUN(ipBuf); err != nil {
-			logger.Error(nil, "Failed to write ICMP Echo Reply to TUN", "dst", dstAddr.String(), "err", err)
+			logger.Error(err, "Failed to write ICMP Echo Reply to TUN", "dst", dstAddr.String())
 		}
 	} else {
 		// Fallback：注入 gVisor 协议栈（通常不可用，因为 gVisor 会将包作为本地包消费）

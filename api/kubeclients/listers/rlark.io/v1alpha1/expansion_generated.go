@@ -77,6 +77,14 @@ type TaskListerExpansion interface{}
 // TaskNamespaceLister.
 type TaskNamespaceListerExpansion interface{}
 
+// UniversalPodListerExpansion allows custom methods to be added to
+// UniversalPodLister.
+type UniversalPodListerExpansion interface{}
+
+// UniversalPodNamespaceListerExpansion allows custom methods to be added to
+// UniversalPodNamespaceLister.
+type UniversalPodNamespaceListerExpansion interface{}
+
 // UpgradeJobListerExpansion allows custom methods to be added to
 // UpgradeJobLister.
 type UpgradeJobListerExpansion interface{}

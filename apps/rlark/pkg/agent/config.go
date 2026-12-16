@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task"
+	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/configs"
 	"github.com/rlinf/rlark/apps/rlark/pkg/network/nodeserver"
@@ -77,10 +79,15 @@ type Config struct {
 	NodeStartup            string
 	NodeMetricsBindAddress string
 	Execution              task.KubernetesExecutionConfig
+	// SidecarContainers is the desired capability selection, not the resolved
+	// capability: auto defers to the local API Server version, while enabled and
+	// disabled pin the lowering decision. The cluster role resolves it once.
+	SidecarContainers string
 
 	LeaderElection configs.LeaderElectionConfig
 
 	MetricsBindAddress      string
+	ProbeBindAddress        string
 	ControllerConcurrency   ControllerConcurrencyConfig
 	PodOrphanSweepInterval  time.Duration
 	PodOrphanSweepPageSize  int64
@@ -102,6 +109,8 @@ type Config struct {
 	ContainerdSocket    string
 	ContainerdNamespace string
 	NodeName            string
+	NodeStateDir        string
+	DockerEndpoint      string
 }
 
 // DefaultConfig returns the default config.
@@ -114,6 +123,7 @@ func DefaultConfig() Config {
 		NodeStartup:            "external",
 		NodeMetricsBindAddress: ":8082",
 		Execution:              task.KubernetesExecutionConfigFromEnvironment(""),
+		SidecarContainers:      string(kubernetesruntime.SidecarContainersAuto),
 		LeaderElection: func() configs.LeaderElectionConfig {
 			config := configs.DefaultLeaderElectionConfig()
 			config.Key = "default/rlark-agent"
@@ -121,6 +131,7 @@ func DefaultConfig() Config {
 			return config
 		}(),
 		MetricsBindAddress:      ":8081",
+		ProbeBindAddress:        ":8083",
 		ControllerConcurrency:   defaultControllerConcurrencyConfig(),
 		PodOrphanSweepInterval:  5 * time.Minute,
 		PodOrphanSweepPageSize:  200,
@@ -137,6 +148,7 @@ func DefaultConfig() Config {
 		ContainerdSocket:    "/run/containerd/containerd.sock",
 		ContainerdNamespace: "k8s.io",
 		NodeName:            os.Getenv("NODE_NAME"),
+		NodeStateDir:        "/var/lib/rlark/agent",
 	}
 }
 
@@ -151,9 +163,10 @@ func (c *Config) SetupFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&c.NodeStartup, "node-startup", c.NodeStartup, "Cluster node startup responsibility: external/embedded (managed is not implemented)")
 	fs.StringVar(&c.NodeMetricsBindAddress, "embedded-node-metrics-bind-address", c.NodeMetricsBindAddress, "Separate metrics/health address for the embedded node role")
 	fs.StringVar(&c.Execution.TensorBoardImage, "tensorboard-image", c.Execution.TensorBoardImage, "Trusted TensorBoard image for Kubernetes cluster execution")
-	fs.BoolVar(&c.Execution.RestartableInitContainers, "restartable-init-containers", c.Execution.RestartableInitContainers, "Kubernetes cluster supports restartable init containers")
+	fs.StringVar(&c.SidecarContainers, "sidecar-containers", c.SidecarContainers, "Realize declared sidecars as Kubernetes restartable init containers: auto/enabled/disabled. auto keeps them on API Servers >= 1.29 and lowers them into ordinary containers on older ones")
 	c.LeaderElection.SetupFlags(fs, "")
 	fs.StringVar(&c.MetricsBindAddress, "metrics-bind-address", c.MetricsBindAddress, "The address the metric endpoint binds to.")
+	fs.StringVar(&c.ProbeBindAddress, "health-probe-bind-address", c.ProbeBindAddress, "The address the health probe endpoint binds to.")
 	c.ControllerConcurrency.SetupFlags(fs)
 	fs.DurationVar(&c.PodOrphanSweepInterval, "pod-orphan-sweep-interval", c.PodOrphanSweepInterval, "Interval between management Pod orphan sweeps")
 	fs.Int64Var(&c.PodOrphanSweepPageSize, "pod-orphan-sweep-page-size", c.PodOrphanSweepPageSize, "Management Pods processed per orphan sweep page")
@@ -174,6 +187,8 @@ func (c *Config) SetupFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&c.ContainerdSocket, "containerd-socket", c.ContainerdSocket, "containerd socket address used by ctr for image pulling (Kubernetes agent type)")
 	fs.StringVar(&c.ContainerdNamespace, "containerd-namespace", c.ContainerdNamespace, "containerd namespace used by ctr for image pulling (Kubernetes agent type, default k8s.io)")
 	fs.StringVar(&c.NodeName, "node-name", c.NodeName, "Name of the local node, used for Kubernetes node-selector matching (defaults to $NODE_NAME)")
+	fs.StringVar(&c.NodeStateDir, "node-state-dir", c.NodeStateDir, "Persistent label state directory for Docker/Raw node services")
+	fs.StringVar(&c.DockerEndpoint, "docker-endpoint", c.DockerEndpoint, "Optional local unix:///path Docker Engine endpoint for read-only health probes")
 }
 
 // RuntimeKind preserves the existing API/Provider/claimant identity independently
@@ -211,8 +226,8 @@ func (c Config) Validate() error {
 	if c.RuntimeKind() == "" {
 		return fmt.Errorf("unknown agent-type")
 	}
-	if c.RuntimeKind() != rlarkv1alpha1.AgentTypeKubernetes {
-		return fmt.Errorf("selected agent-type execution is unsupported")
+	if c.RuntimeKind() != rlarkv1alpha1.AgentTypeKubernetes && c.Mode != "node" {
+		return fmt.Errorf("Docker/Raw support node-only service access, not cluster or execution")
 	}
 	u, err := url.Parse(c.ClientConfig.ServerAddress)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
@@ -245,6 +260,9 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.Image) == "" || strings.TrimSpace(c.Execution.TensorBoardImage) == "" {
 			return fmt.Errorf("kubernetes cluster requires trusted image and tensorboard-image")
 		}
+		if _, err := kubernetesruntime.ParseSidecarContainersMode(c.SidecarContainers); err != nil {
+			return err
+		}
 		if err := c.ControllerConcurrency.Validate(); err != nil {
 			return err
 		}
@@ -255,7 +273,18 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
-	if c.HasNode() {
+	if c.RuntimeKind() != rlarkv1alpha1.AgentTypeKubernetes {
+		if !filepath.IsAbs(c.NodeStateDir) {
+			return fmt.Errorf("node-state-dir must be an absolute path")
+		}
+		if c.DockerEndpoint != "" {
+			endpoint, err := url.Parse(c.DockerEndpoint)
+			if c.RuntimeKind() != rlarkv1alpha1.AgentTypeDocker || err != nil || endpoint.Scheme != "unix" || endpoint.Host != "" || endpoint.User != nil || !filepath.IsAbs(endpoint.Path) || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+				return fmt.Errorf("docker-endpoint requires Docker and a local unix socket URL")
+			}
+		}
+	}
+	if c.HasNode() && c.RuntimeKind() == rlarkv1alpha1.AgentTypeKubernetes {
 		if c.NodeName == "" {
 			return fmt.Errorf("node-name is required for local node services")
 		}
@@ -272,7 +301,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("image pre-pull requires containerd socket and namespace")
 		}
 	}
-	addresses := []string{c.MetricsBindAddress}
+	addresses := []string{c.MetricsBindAddress, c.ProbeBindAddress}
 	if c.Mode == "cluster" && c.NodeStartup == "embedded" {
 		addresses = append(addresses, c.NodeMetricsBindAddress)
 	}
@@ -288,14 +317,18 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	if len(addresses) == 2 && addresses[0] != "0" && addresses[1] != "0" {
-		_, p1, _ := net.SplitHostPort(addresses[0])
-		_, p2, _ := net.SplitHostPort(addresses[1])
-		port1, _ := strconv.Atoi(p1)
-		port2, _ := strconv.Atoi(p2)
-		// Wildcard and host aliases cannot safely promise separate listeners.
-		if port1 != 0 && port1 == port2 {
-			return fmt.Errorf("embedded metrics listeners must use separate ports")
+	for i := 0; i < len(addresses); i++ {
+		for j := i + 1; j < len(addresses); j++ {
+			if addresses[i] == "0" || addresses[j] == "0" {
+				continue
+			}
+			_, p1, _ := net.SplitHostPort(addresses[i])
+			_, p2, _ := net.SplitHostPort(addresses[j])
+			port1, _ := strconv.Atoi(p1)
+			port2, _ := strconv.Atoi(p2)
+			if port1 != 0 && port1 == port2 {
+				return fmt.Errorf("metrics/probe listeners must use separate ports")
+			}
 		}
 	}
 	return nil

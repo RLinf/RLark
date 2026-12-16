@@ -46,7 +46,7 @@ func (s *RevokedCertificateStore) AddRevokedCertificate(ctx context.Context, cer
 func (s *RevokedCertificateStore) IsCertificateRevoked(ctx context.Context, certType, serialNumber, subjectKeyID string) (bool, error) {
 	count, err := s.db.NewSelect().
 		Model((*RevokedCertificateModel)(nil)).
-		Where("cert_type = ? AND serial_number = ? AND subject_key_id = ?", certType, serialNumber, subjectKeyID).
+		Where("cert_type = ? AND serial_number = ? AND (subject_key_id = ? OR subject_key_id = '')", certType, serialNumber, subjectKeyID).
 		Count(ctx)
 	if err != nil {
 		return false, err

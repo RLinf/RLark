@@ -16,7 +16,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
 )
 
 // runtimeObservationRequest retains only bounded identity, never a cached

@@ -13,9 +13,12 @@
   "include": [
     "src/api.ts",
     "src/backend.ts",
+    "src/logger.ts",
     "src/utils/clipboard.ts",
+    "src/utils/clusterManagement.ts",
     "src/utils/crd.ts",
     "src/utils/deployYaml.ts",
+    "src/utils/domainAvailability.ts",
     "src/utils/imageReference.ts",
     "src/utils/job.ts",
     "src/utils/jobPhase.ts",

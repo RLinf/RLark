@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -17,10 +18,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/evidence"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/observability"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/evidence"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/observability"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 func TestProviderGetPreservesKubernetesObject(t *testing.T) {
@@ -1055,6 +1056,9 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := batchv1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	if err := corev1.AddToScheme(scheme); err != nil {

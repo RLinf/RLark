@@ -24,6 +24,20 @@ type DomainPeerSpecApplyConfiguration struct {
 	Pods      []DomainPodInfoApplyConfiguration `json:"pods,omitempty"`
 	Cert      *string                           `json:"cert,omitempty"`
 	Key       *string                           `json:"key,omitempty"`
+	// SSHCAPublicKeys contains trusted SSH CA public keys for validating this
+	// Domain's peer certificates, in OpenSSH authorized-key format. It contains
+	// no CA private keys. Multiple keys allow overlapping trust during rotation.
+	// The SSH certificate's SignatureKey identifies its issuer; validators look
+	// up that key in this trusted list and must also check the Domain identity.
+	// An absent list is not permission to trust a key supplied by a remote peer.
+	SSHCAPublicKeys []string `json:"sshCAPublicKeys,omitempty"`
+	// DeniedPeerPublicKeyFingerprints is the controller-owned effective union
+	// of Domain manual key denials and current leaf-key fingerprints of disabled
+	// clusters. Values use ssh.FingerprintSHA256 and identify Certificate.Key,
+	// not a CA key. Consumers must obtain this list through a trusted management
+	// channel; an empty list does not establish peer trust. Historical keys and existing-connection
+	// termination are not covered by this field alone.
+	DeniedPeerPublicKeyFingerprints []string `json:"deniedPeerPublicKeyFingerprints,omitempty"`
 }
 
 // DomainPeerSpecApplyConfiguration constructs a declarative configuration of the DomainPeerSpec type for use with
@@ -66,5 +80,25 @@ func (b *DomainPeerSpecApplyConfiguration) WithCert(value string) *DomainPeerSpe
 // If called multiple times, the Key field is set to the value of the last call.
 func (b *DomainPeerSpecApplyConfiguration) WithKey(value string) *DomainPeerSpecApplyConfiguration {
 	b.Key = &value
+	return b
+}
+
+// WithSSHCAPublicKeys adds the given value to the SSHCAPublicKeys field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the SSHCAPublicKeys field.
+func (b *DomainPeerSpecApplyConfiguration) WithSSHCAPublicKeys(values ...string) *DomainPeerSpecApplyConfiguration {
+	for i := range values {
+		b.SSHCAPublicKeys = append(b.SSHCAPublicKeys, values[i])
+	}
+	return b
+}
+
+// WithDeniedPeerPublicKeyFingerprints adds the given value to the DeniedPeerPublicKeyFingerprints field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the DeniedPeerPublicKeyFingerprints field.
+func (b *DomainPeerSpecApplyConfiguration) WithDeniedPeerPublicKeyFingerprints(values ...string) *DomainPeerSpecApplyConfiguration {
+	for i := range values {
+		b.DeniedPeerPublicKeyFingerprints = append(b.DeniedPeerPublicKeyFingerprints, values[i])
+	}
 	return b
 }

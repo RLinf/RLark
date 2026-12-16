@@ -2,6 +2,20 @@
 
 使用本指南在创建 Job 前查找数据面集群，并确认其中有合适的 Worker 资源。
 
+## 管理形态与运行时独立
+
+1. 打开**集群**，独立于分类及运行时数量检查管理形态标记：**统一管理**或
+   **分散节点**。
+2. 分散节点查看接入健康标签；空集群显示**暂无节点**，Cluster Agent 连接为
+   **不适用**。
+3. 即使显示 Online，也不要为 Job 选择分散节点集群：它提供管理服务而非任务
+   执行，不提供 Kubernetes 未纳管发现或业务生命周期动作。
+
+术语见[集群概念](../concepts.md)，字段／状态语义见 [CRD 参考](../reference/crd.md)，
+凭据、接入和迁移见[节点服务接入](../admin-guide/node-service-access.md)。除非另有
+说明，下文 Worker 阶段及生命周期规则适用于 **ClusterAgent** 集群。聚合机制见
+[Cluster 包](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/controllermanager/cluster/README.md)。
+
 ## 任务一：查找可用集群
 
 1. 在业务平台打开**集群**。
@@ -32,6 +46,10 @@ Cluster Controller 还会通过集群心跳 Lease 单独记录 Cluster Agent 的
 
 ![集群列表](../../images/ui/first-login-cluster-list.png)
 
+归档 Job 恢复使用异步核心操作，不采用活动 Job 的取消挂起检查。恢复成功仅表示新 Job 已创建；
+Job 控制器在分派 Task 时仍执行上述候选节点规则，没有合格节点时 Job 可能保持 Pending。
+契约见 [API 参考](../api/reference.md)。
+
 ## 任务二：检查集群容量
 
 1. 在集群详情中查看 Worker 总数、离线 Worker 和运行中的 Job。
@@ -46,15 +64,28 @@ Cluster Controller 还会通过集群心跳 Lease 单独记录 Cluster Agent 的
 2. 确认 Worker 在线且可调度。
 3. 查看接入形态、操作系统、架构和 Agent 版本。
 4. 查看 CPU、内存、GPU 的资源声明。`capacity` 是物理资源总量；`allocatable` 是扣除系统预留后的调度声明资源；`used` 是已调度且未终态 Pod 的 requests 汇总。控制台将其分别标记为**可调度量**、**调度已分配**和**调度可用**；只有 `allocatable - used` 才表示调度可用量；这些字段都不是实时硬件利用率。
-5. 控制台将文件系统的**监控实际用量**作为独立的观测值展示，绝不用作调度容量。资源压力由 `ResourcePressure` Condition 表达；控制台不会通过对监控样本设置阈值来推断压力。
+5. 控制台将文件系统的**监控实际用量**作为独立的观测值展示，绝不用作调度容量。放置决策只依据 `ResourcePressure` Condition。磁盘提醒是展示层提示，触发条件更宽：`ResourcePressure=True`、Agent 上报 `status.diskPressure=true`，或监控用量达到 90% 时都会出现。节点详情页与任务 Worker 列表的节点列使用同一条规则，因此同一个节点在两处结论一致；仅由 90% 采样触发的提醒不会改变该节点的 `Schedulable` 判定。
 6. 检查已放置在该节点上的 Job 和 Worker。节点列表的任务汇总与节点详情的 Worker 列表都统计已调度到该节点且尚未进入终态（`Succeeded` 或 `Failed`）的 Pod，因此在启动或重启期间短暂处于 `Pending` 的 Worker 在两处都会显示。
 
 使用节点页面的**刷新**按钮可原位更新当前筛选条件下的全部节点。请求处理中会保留当前行并显示半透明局部遮罩和居中的旋转加载指示，页面其余部分的位置不会变化。
 
 ![节点详情](../../images/ui/first-login-node-detail.png)
 
-!!! note "节点分类"
-业务平台使用 RLark 分类标签组织云算力、端算力和真机 Worker。节点一旦被 RLark 纳管（`rlark.io/enabled=true`）即进入 Worker 视图；Kubernetes 角色不影响可见性，因此管理员纳管控制面节点后，它也会与其他 Worker 一同显示。
+### 节点分类与可见性
+
+控制台使用管理描述和旧分类值组织 Worker。节点一旦被 RLark 纳管
+（`rlark.io/enabled=true`）即进入 Worker 视图；Kubernetes 角色不影响可见性，
+因此管理员纳管控制面节点后，它也会与其他 Worker 一同显示。
+
+控制台分类读取可能合并旧来源，并根据 GPU 资源推断 cloud；其分组不是 Gateway／Job
+的有效描述解析结果，也不证明可参与放置。提交 Job 前应确认观察能力与后端 selector
+结果。描述键及匹配规则见 [API 参考](../api/reference.md)，管理员编辑与明确清空
+见 [节点管理](../admin-guide/nodes.md)。
+
+资源选择器将选中的管理 Node 名提交为 `kubernetes.io/hostname` selector 值，
+两者不保证与观察到的原生 hostname 标签相等。如果不同，启动 Job 前需按
+`status.observedNodeLabels` 核实并修正提交的 selector；仅在控制台选中 Worker
+不保证匹配成功。
 
 ## 节点状态与字段所有权
 

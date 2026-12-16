@@ -8,7 +8,6 @@ const readSource = (path) =>
 
 const [
   domainsSource,
-  workflowsSource,
   clusterManagementSource,
   clustersSource,
   overviewSource,
@@ -21,7 +20,6 @@ const [
   stylesSource,
 ] = await Promise.all([
   readSource("pages/Domains.tsx"),
-  readSource("pages/Workflows.tsx"),
   readSource("pages/ClusterManagement.tsx"),
   readSource("pages/Clusters.tsx"),
   readSource("pages/Overview.tsx"),
@@ -35,11 +33,7 @@ const [
 ]);
 
 test("resource lists expose controlled refresh state and mask their tables", () => {
-  for (const source of [
-    domainsSource,
-    workflowsSource,
-    clusterManagementSource,
-  ]) {
+  for (const source of [domainsSource, clusterManagementSource]) {
     assert.match(
       source,
       /const \[refreshing, setRefreshing\] = useState\(false\)/,

@@ -19,22 +19,26 @@ package v1alpha1
 
 import (
 	rlarkiov1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
+	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	metav1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
 // WorkflowStatusApplyConfiguration represents a declarative configuration of the WorkflowStatus type for use
 // with apply.
 type WorkflowStatusApplyConfiguration struct {
 	Phase *rlarkiov1alpha1.WorkflowPhase `json:"phase,omitempty"`
+	// LastStatusChangeTime 记录 Workflow status phase 最近一次变更的时间。
+	// 与 Node / Job status.LastStatusChangeTime 语义一致，用于
+	// phase_duration_seconds 指标计算阶段耗时。
+	LastStatusChangeTime *v1.Time `json:"lastStatusChangeTime,omitempty"`
 	// ObservedGeneration 是 Workflow 控制器最近一次完成调谐时所观测到的
 	// metadata.generation。它是控制器契约而非 API Server 保证：消费者在读取
 	// phase / conditions 之前，应比较本字段与 metadata.generation 以识别过期状态。
 	ObservedGeneration *int64                                `json:"observedGeneration,omitempty"`
 	Jobs               []WorkflowJobStatusApplyConfiguration `json:"jobs,omitempty"`
-	Conditions         []v1.ConditionApplyConfiguration      `json:"conditions,omitempty"`
-	StartTime          *metav1.Time                          `json:"startTime,omitempty"`
-	EndTime            *metav1.Time                          `json:"endTime,omitempty"`
+	Conditions         []metav1.ConditionApplyConfiguration  `json:"conditions,omitempty"`
+	StartTime          *v1.Time                              `json:"startTime,omitempty"`
+	EndTime            *v1.Time                              `json:"endTime,omitempty"`
 }
 
 // WorkflowStatusApplyConfiguration constructs a declarative configuration of the WorkflowStatus type for use with
@@ -48,6 +52,14 @@ func WorkflowStatus() *WorkflowStatusApplyConfiguration {
 // If called multiple times, the Phase field is set to the value of the last call.
 func (b *WorkflowStatusApplyConfiguration) WithPhase(value rlarkiov1alpha1.WorkflowPhase) *WorkflowStatusApplyConfiguration {
 	b.Phase = &value
+	return b
+}
+
+// WithLastStatusChangeTime sets the LastStatusChangeTime field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LastStatusChangeTime field is set to the value of the last call.
+func (b *WorkflowStatusApplyConfiguration) WithLastStatusChangeTime(value v1.Time) *WorkflowStatusApplyConfiguration {
+	b.LastStatusChangeTime = &value
 	return b
 }
 
@@ -75,7 +87,7 @@ func (b *WorkflowStatusApplyConfiguration) WithJobs(values ...*WorkflowJobStatus
 // WithConditions adds the given value to the Conditions field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the Conditions field.
-func (b *WorkflowStatusApplyConfiguration) WithConditions(values ...*v1.ConditionApplyConfiguration) *WorkflowStatusApplyConfiguration {
+func (b *WorkflowStatusApplyConfiguration) WithConditions(values ...*metav1.ConditionApplyConfiguration) *WorkflowStatusApplyConfiguration {
 	for i := range values {
 		if values[i] == nil {
 			panic("nil value passed to WithConditions")
@@ -88,7 +100,7 @@ func (b *WorkflowStatusApplyConfiguration) WithConditions(values ...*v1.Conditio
 // WithStartTime sets the StartTime field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the StartTime field is set to the value of the last call.
-func (b *WorkflowStatusApplyConfiguration) WithStartTime(value metav1.Time) *WorkflowStatusApplyConfiguration {
+func (b *WorkflowStatusApplyConfiguration) WithStartTime(value v1.Time) *WorkflowStatusApplyConfiguration {
 	b.StartTime = &value
 	return b
 }
@@ -96,7 +108,7 @@ func (b *WorkflowStatusApplyConfiguration) WithStartTime(value metav1.Time) *Wor
 // WithEndTime sets the EndTime field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the EndTime field is set to the value of the last call.
-func (b *WorkflowStatusApplyConfiguration) WithEndTime(value metav1.Time) *WorkflowStatusApplyConfiguration {
+func (b *WorkflowStatusApplyConfiguration) WithEndTime(value v1.Time) *WorkflowStatusApplyConfiguration {
 	b.EndTime = &value
 	return b
 }

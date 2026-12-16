@@ -24,6 +24,33 @@ export interface IDomain {
   "metadata"?: IObjectMeta;
   "spec"?: {
     "cidr"?: string;
+    /**
+     * DeniedPeerPublicKeyFingerprints manually denies SSH leaf public keys in
+     * SHA256 fingerprint format (ssh.FingerprintSHA256). These are fingerprints
+     * of Certificate.Key, not the signing CA's SignatureKey. Manual denials
+     * remain independent of cluster disablement and survive cluster re-enabling.
+     */
+    "deniedPeerPublicKeyFingerprints"?: Array<string>;
+    /**
+     * DisabledClusterIDs identifies clusters denied access to this Domain by
+     * stable Cluster business ID, not namespace or display name. Controllers
+     * derive peer-key denials from the disabled clusters' current credentials;
+     * historical keys are not covered.
+     */
+    "disabledClusterIDs"?: Array<string>;
+    /**
+     * SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
+     * It must be configured together with SSHCAKey. When both are absent, the
+     * Server's shared client CA is used. Invalid dedicated configuration denies
+     * signing and authentication instead of falling back to the shared CA.
+     */
+    "sshCACert"?: string;
+    /**
+     * SSHCAKey is the dedicated signing CA's matching PEM private key. It is
+     * sensitive signing material: readers of Domain can read this key. It must
+     * never be distributed through DomainPeer or exposed in logs.
+     */
+    "sshCAKey"?: string;
   };
   "status"?: {
     /**

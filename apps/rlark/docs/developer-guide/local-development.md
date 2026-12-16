@@ -33,7 +33,7 @@ Individual components:
 ```bash
 # Control plane
 go build -o bin/rlark-server ./apps/rlark/cmd/server
-go build -o bin/rlark-gateway ./apps/rlark/cmd/gateway
+go build -o bin/rlark-gateway ./apps/rlark-gateway/cmd/gateway
 go build -o bin/rlark-controller-manager ./apps/rlark/cmd/controller-manager
 
 # Data plane
@@ -41,11 +41,90 @@ go build -o bin/rlark-agent ./apps/rlark/cmd/agent
 go build -o bin/rlark-network-sidecar ./apps/rlark/cmd/network-sidecar
 
 # Tools
-go build -o bin/rlarkadm ./apps/rlark/cmd/rlarkadm
-go build -o bin/rlarkctl ./apps/rlark/cmd/rlarkctl
+go build -o bin/rlarkadm ./apps/rlarkadm/cmd/rlarkadm
+go build -o bin/rlarkctl ./apps/rlarkadm/cmd/rlarkctl
 ```
 
+### Go dependency synchronization
+
+Use the Go version declared by `go.work` and the module files. After changing Go
+imports or dependencies, run from the repository root:
+
+```bash
+go work sync
+make go-tidy
+```
+
+Review and commit all resulting `go.mod`, `go.sum`, `go.work`, and `go.work.sum`
+changes. `make go-tidy` runs each workspace module with `GOWORK=off` and stops on
+the first failure. Workspace builds can resolve dependencies supplied by another
+module; application Docker builds do not copy `go.work`, so each application's
+dependency files must also support independent builds. For example:
+
+```bash
+GOWORK=off CGO_ENABLED=0 go build -C apps/rlark-gateway -mod=readonly -o /tmp/rlark-gateway ./cmd/gateway
+```
+
+`make verify-go-modules` runs synchronization followed by tidy and compares the
+dependency files with `HEAD`, including staged changes and new untracked files.
+It modifies the local dependency files and fails if they differ from the commit
+or either command fails. `make test-go-modules` tests the checks without downloads.
+
 ## Running Components Locally
+
+Gateway and administration tools are separate Go modules. Build them directly
+with `make -C apps/rlark-gateway build` and `make -C apps/rlarkadm build`;
+outputs go to each app's `bin/`. The root `make build` and forwarding targets
+`make -C apps/rlark gateway` / `rlarkadm` place release binaries under
+`apps/rlark/bin/`. The upgrade worker can be built with
+`make -C apps/rlark rlark-upgrade`. Image binaries use `/usr/local/bin/`.
+For source ownership see [application boundaries](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/README.md).
+
+`rlarkctl` is an operator tool in the administration app, not a platform-user
+CLI. Build it with `make -C apps/rlarkadm rlarkctl`; the forwarding entry
+`make -C apps/rlark rlarkctl` writes to `apps/rlark/bin/`. It is not added to
+the default release archive or core image.
+
+Image builds use the repository root as context. `make docker-build-rlark`
+builds only core;
+`make docker-build-rlark-gateway`, `make docker-build-rlarkadm`, and
+`make docker-build-rlark-upgrade` build the corresponding application images; the upgrade target
+is a compatibility alias for the administration image. Replace `build` with
+`push` to publish. See [Deployment](../deployment.md) for image selection.
+
+### Image and release builds
+
+All image builds use the repository root as Docker context:
+
+| Image | Dockerfile | Contents |
+| --- | --- | --- |
+| `rlark` | `apps/rlark/Dockerfile` | Server, Controller Manager, Agent, network sidecar, rlark-tools |
+| `rlark-gateway` | `apps/rlark-gateway/Dockerfile` | Gateway |
+| `rlarkadm` | `apps/rlarkadm/Dockerfile` | rlarkadm, rlarkctl, rlark-upgrade, kubectl |
+
+Each Dockerfile builds its application module. There is no multi-application image bundle.
+The administration image includes kubectl 1.33.1 for the target architecture.
+It defaults to `rlarkadm`; upgrade Jobs explicitly run `/usr/local/bin/rlark-upgrade`.
+Existing worker-image references are used unchanged when they provide that executable; new examples use `rlarkadm`.
+Older Agents that rely on the image entrypoint need the [upgrade migration procedure](../admin-guide/upgrade.md#migrating-an-agent-that-relies-on-the-image-entrypoint)
+before they can use the unified image.
+The reusable `.github/workflows/docker-image.yml` owns image build/publish steps;
+`docker-build.yml` and `release.yml` select these images plus UI and embodied-runtime.
+Pull requests build without publishing; tag releases publish amd64/arm64 images to
+`ghcr.io/<lowercase-repository-owner>/<image>:<tag>`, with image-scoped caches.
+Stable releases also publish `latest`; prerelease tags containing a hyphen do not update it.
+Core, Gateway, administration, and upgrade-worker Docker builds inject `VERSION`, `COMMIT`, and
+`BUILD_TIME`; tag releases use the tag, commit SHA, and one shared release timestamp.
+Local Docker builds pass the corresponding Makefile variables; direct Dockerfile defaults are
+`dev`, `unknown`, and `unknown`. GitHub releases retain existing hand-written titles, use the matching
+`CHANGELOG.md` section with best-effort fallbacks, and attach only binary archives and checksums.
+Binary releases build each application module and package
+Server, Controller Manager, Gateway, Agent, network sidecar, rlarkadm, and rlark-tools
+under the existing executable names. Go unit-test and lint matrices include both application modules.
+Private CI pipelines also build core, Gateway, administration, UI, and embodied-runtime images.
+Manual default-branch jobs use `DEV_VERSION`, tag jobs use `REL_VERSION`, and Go image builds pass the
+tag (or development image version), commit SHA, and pipeline creation timestamp to the binaries.
+Private shared templates supply registry and pipeline conventions; no separate worker image is built.
 
 ### Server
 
@@ -126,10 +205,11 @@ VITE_DATA_MODE=backend npm run dev
 
 ```bash
 # Run all tests
-make test
+make test-go
 
 # Run specific package tests
 go test ./apps/rlark/pkg/... -v
+go test ./apps/rlark-gateway/... ./apps/rlarkadm/... -v
 
 # Run a single test
 go test ./apps/rlark/pkg/... -run TestName -v
@@ -137,6 +217,39 @@ go test ./apps/rlark/pkg/... -run TestName -v
 # Run with race detection
 go test -race ./apps/rlark/pkg/...
 ```
+
+### API-server tests (envtest)
+
+`make -C apps/rlark setup-envtest` installs the pinned `setup-envtest` tool
+(`release-0.24`) and downloads Kubernetes **1.34.1** binaries into
+`apps/rlark/bin`. `make -C apps/rlark test-envtest` then runs tests without
+`-short`, using installed assets without a second network lookup. This does not
+install resources in your existing cluster.
+
+Downloads are direct by default. A conventional network proxy can be configured
+with `HTTPS_PROXY`. Alternatively, explicitly opt into a trusted GitHub
+URL-prefix proxy (the proxy must support both GitHub raw and release URLs):
+
+```bash
+make -C apps/rlark setup-envtest ENVTEST_GH_PROXY=https://your-proxy.example
+make -C apps/rlark test-envtest ENVTEST_GH_PROXY=https://your-proxy.example
+```
+
+`ENVTEST_GH_PROXY` is empty by default; no public proxy is built in and failure
+never silently falls back to another origin. The wrapper prefixes both the index
+and its release download URLs, retaining TLS and the tool's checksum verification.
+The prefix must use HTTPS without credentials, query or fragment. The temporary
+rewritten index is served only on loopback and removed when the wrapper exits;
+cached assets need no proxy contact. This option does not proxy `go install`
+(configure Go/network tooling separately if that download fails).
+The proxied asset setup has a five-minute deadline (index requests: 60 seconds);
+failure returns an error and can be retried without changing the default route.
+
+Only use a proxy you trust: it sees the requested URLs and supplies both the index
+checksums and archives. Checksums detect corruption, not malicious replacement of
+both by the proxy. Do not disable TLS or checksum verification to bypass download
+errors. You may instead supply independently downloaded binaries through
+`KUBEBUILDER_ASSETS` when invoking focused `go test` commands.
 
 ### Linting
 
@@ -155,12 +268,11 @@ make lint
 
 ### Structured Logging
 
-All components use structured logging. Increase log verbosity:
+All components emit structured JSON through the shared logger in `apps/rlark/pkg/log` (zap/zapr). Each process records its `component` once at startup. Increase verbosity with `LOG_LEVEL` (for example `LOG_LEVEL=debug`); `rlarkadm` also accepts `--log-level`.
 
-```bash
-# Most components use the standard Go log package
-# Check component-specific flags for log level configuration
-```
+The shared logger masks credential-bearing fields before encoding. A field whose key identifies a password, token, secret, API key, credential, authorization header, or cookie is written as `[REDACTED]`, including the same keys inside reflected maps and structs. The masking is key-based: never interpolate a secret into `msg` or into the value of an ordinary field.
+
+The canonical field names for resources, errors, requests, and durations are defined in [Design Principles](design-principles.md) §17.1. Use those names instead of component-local synonyms.
 
 ### Kubernetes Events
 
@@ -213,6 +325,12 @@ make -C api generate-clients
 ```
 
 Always test user-facing changes in both the API and Web UI.
+
+When registering a new resource kind, also update `expectedKinds` in
+`apps/rlark-ui/scripts/generate-crd-models.mjs`. The generator checks this list
+against its output; UniversalPod is included even though its runtime execution
+is not implemented. Commit the generated frontend models and chart CRD copy
+alongside the API artifacts.
 
 `make verify-generated` runs the same generators and fails when the committed
 CRD manifests, deepcopy functions, typed Go clients, frontend TypeScript models,

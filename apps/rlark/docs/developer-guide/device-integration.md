@@ -181,16 +181,12 @@ See `sdks/embodied-runtime-go/` for full API documentation.
 
 ## Node Categories
 
-Nodes are labeled with `rlark.io/node-category` to indicate their type:
-
-| Category | Description |
-|----------|-------------|
-| `cloud` | Cloud GPU compute nodes |
-| `edge` | Edge compute nodes with embodied devices |
-| `robot` | NUCs, industrial PCs, or mobile robot onboard computers bound to robot arms |
-
-!!! note "Node category filtering"
-    Use the node category label to filter nodes in the console and to target specific hardware types in Job nodeSelectors.
+When testing a device integration, configure the management Node's canonical
+category annotations through the [administrator procedure](../admin-guide/nodes.md#editing-administrator-metadata),
+not by labeling a native Node with a management description key. Category keys and
+compatibility matching are defined in the [API reference](../api/reference.md#effective-descriptions-and-placement).
+Category selection does not establish device inventory or workload support; verify
+the device plugin's observed extended resources as well.
 
 ## Reference Materials
 

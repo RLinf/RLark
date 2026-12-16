@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { type StorageClass, type StorageProvider } from "../data";
+import { logger } from "../logger";
 import { copy, type Copy } from "../i18n";
 import {
   ColumnFilterButton,
@@ -200,7 +201,9 @@ export function StorageClassesPage({
       await storageClassesApi.remove(id || name);
       fetchClasses();
     } catch (e) {
-      console.error("Failed to delete storage class:", e);
+      logger.error("Failed to delete storage class", {
+        error: e instanceof Error ? e.message : String(e),
+      });
     }
   };
 

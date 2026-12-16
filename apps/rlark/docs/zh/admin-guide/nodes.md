@@ -1,6 +1,29 @@
 # 节点与资源管理
 
+## 元数据与清理边界
+
+描述优先级、空值／删除语义与放置规则以 [API 参考](../api/reference.md) 为准。
+标签和注解转发是一次性原生 API 编辑，不是 Spec 编辑器。
+
+Agent 注册协调范围检查所需的只读 Cluster 发现 RBAC。已有凭证需完成该权限协调，
+Agent 才能发布 Node 或执行原生元数据修改；权限失败会阻止操作并等待重试，
+不会回退到未核验的 namespace／名字推断。
+
+纳管／取消纳管报告 ownership 或实例冲突时，先调查记录，不要通过编辑器删除。
+要求以 [API 参考](../api/reference.md)为准，恢复步骤见下文。响应不确定时，先检查
+当前管理与原生状态再重试。
+
+`hack/cleanup-orphan-nodes.sh` 默认 dry run。apply 模式逐次删除前刷新 Cluster、后端与
+Task 证据，并附带管理 UID／resourceVersion 删除前提。可检查可达的空集群；范围歧义、
+外来租户／运行时／owner、缺少原生 UID、后端列表失败、同名重建及 Task 观察均阻止删除。
+脚本不释放私有后端 ownership 记录，不删除原生 Node。冲突需重新运行；最后一次检查后
+跨 API 仍可能变化，运维清理时应停止并发纳管／工作负载变更。
+
 ## 管理节点调度
+
+下文业务生命周期步骤适用于 Kubernetes Node。开发中的 Docker/Raw 服务节点
+只提供调度意图，不支持执行或 drain／recover／unmanage；参见
+[节点服务接入](node-service-access.md)。
 
 管理员可通过切换节点的调度状态来控制节点是否接受新工作负载。
 
@@ -14,7 +37,7 @@
 - 节点列表会将该 Node 显示为**不可用**，调度原因为**已暂停调度**，生命周期 Phase 仍为 `Cordoned`；因为处于暂停调度状态的节点无法接收新任务，已有工作负载继续运行
 - 在维护、升级或节点异常时使用
 - 在 RLark 之外被 cordon 的节点会在 Node 状态的 `KubernetesCordoned=True` 中体现，并在节点列表中标记。RLark 不管理该字段，但被 cordon 的节点无法接收任何 Pod，因此 Node Controller 会同时写入 `Schedulable=False`（原因为 `KubernetesCordoned`），Job 调度器不再向该节点放置新 Task
-- 迁移说明：由更早版本 RLark 执行暂停调度、同时被写过 Kubernetes Node `spec.unschedulable` 的节点会继续保持 cordon，因为 RLark 不再管理该字段。确认节点健康后，请用 `kubectl uncordon <node>` 显式恢复
+- 原生 Kubernetes Node 的 `spec.unschedulable=true`（包括历史 RLark 写入的值）会使节点保持原生 cordon；RLark 不管理该字段。确认节点健康后，请用 `kubectl uncordon <node>` 显式恢复
 
 ## 排空（Drain）节点
 
@@ -45,7 +68,7 @@
 - `spec.drainRequests` 是 Node 当前 Drain 操作的投影，而非永久的用户期望状态。当 Drain 操作通过 **undrain** 或 **recover** 从 `spec.operations` 移除后，Agent 会删除对应请求；但被排空停止的 Task 不会自动恢复运行：Node Controller 写入的停止标记会让 Task 保持 suspended，直到运维显式启动其 Job（或取消该 Task 的 suspend）。删除 Node 时会同时释放请求并清除停止标记，因此 Agent 离线或 Node 对象已删除都不会让 Task 永久停摆
 - 删除 Node（`DELETE /api/v1/rlinf.io/v1alpha1/nodes/{name}`）时，会先从受影响的 Task 中释放指向该节点的 `spec.drainRequests`，再删除 Node 对象；因此即使 Node Agent 离线，直接删除 Node 也不会让 Task 永久停摆
 - `spec.drainRequests` 仅由 Node Agent 写入。Job/Workflow 的 Task 模板中携带的该字段在 Job controller 创建 Task 时会被忽略，因此复制或恢复 Job 不会把历史 Drain 请求带入新的 Task
-- 已完成的 Drain 会保留在 `spec.operations` 中直到运维显式清除，因此节点仍处于排空状态期间，受影响的 Task 会保持停止；该操作在保留期间保持完成，恢复调度不会把它重算为未完成并重新触发驱逐
+- Node Controller 在持久暂停受影响的 Task 并记录排空停止标记后，会将已完成的 Drain 从 `spec.operations` 移除。Node 保持 cordon，Task 保持停止，直到显式启动其 Job（或取消 Task 的 suspend）；移除操作不会重新触发排空或启动工作负载
 
 ### 观察排空进度
 
@@ -91,7 +114,7 @@ kubectl -n <agent-namespace> get tasks.rlinf.io <task> \
 #### 恢复调度（Resume Schedule）
 
 - REST 端点：`POST /api/v1/rlinf.io/v1alpha1/nodes/{name}/uncordon?namespace=<ns>`（管理员权限）
-- 等价 kubectl：`kubectl -n <agent-namespace> patch nodes.rlinf.io <name> --type merge -p '{"spec":{"unschedulable":false}}'`
+- 直接将 Spec 的 `unschedulable` 改为 false 只改变调度意图，不等价于此接口取消 Drain 操作的效果。
 - 将 `spec.unschedulable` 置为 false，节点恢复接受新工作负载
 - 会移除 `spec.operations` 中所有 Drain 操作（保留 `EnterMaintenance`），并释放对应的 `spec.drainRequests`；但被排空停止的 Task 不会自动恢复运行，其 `NodeDrainStoppedAnnotation` / `NodeDrainSuspendedAnnotation` 会保留，需显式启动其 Job 才会恢复
 - 需要同时清除 cordon 标记和 EnterMaintenance 等运维操作时，请使用下方的 **一键恢复** 端点
@@ -112,9 +135,12 @@ kubectl -n <agent-namespace> get tasks.rlinf.io <task> \
 - `DELETE /api/v1/rlinf.io/v1alpha1/nodes/{name}?namespace=<ns>`（管理员权限）——删除管理面 Node CR
 - `POST /api/v1/data-plane-nodes/{agent_id}/nodes/{node_name}/unmanage`（管理员权限）——移除数据面 Kubernetes Node 的 `rlark.io/enabled` 标签，Agent 停止上报该节点
 
-请先排空节点，等待任务全部迁移或停止（`Draining` Condition 的 reason 达到 `DrainComplete`）后再取消纳管；没有观测到任务的节点可直接取消纳管。拒绝响应中会列出仍在该节点上的 Task 名称。此外，节点必须已无法接收新任务：Agent 仍连接的节点需先暂停调度（`spec.unschedulable=true`）；Agent 未连接的节点则无需先暂停调度，因为控制器会将其判定为 `Offline` 且 `Schedulable=False`，新任务不会被放置到该节点，从而保证失联节点仍可取消纳管。
+请先排空节点，等待任务全部迁移或停止（`Draining` Condition 的 reason 达到 `DrainComplete`）。拒绝响应列出仍在节点上的 Task 名。取消纳管前需将管理 Node 暂停调度（`spec.unschedulable=true`），包括 Agent 未连接的节点。范围与实例前提以 [API 参考](../api/reference.md) 为准。
 
-管理后台在启用「取消纳管」操作前应用同样的两个前置条件，并以 Agent 上报的 `status.activeWorkloads.rlarkManaged` 判断节点上是否还有 RLark 工作负载。该计数不包含非 RLark 的系统 Pod，因此仅运行平台负载的节点在暂停调度后即可取消纳管。服务端基于 Task 的校验仍是最终权威：若控制台放行了操作但该节点仍被某个 Task 引用，请求依旧会返回 `409 Conflict`。
+控制台以 `status.activeWorkloads.rlarkManaged` 作为工作负载提示，该计数不含非 RLark
+系统 Pod。部分控制台路径仍允许尝试取消纳管未暂停调度的离线节点；API 仍要求先
+暂停调度，并在存在 Task 观察时返回 `409 Conflict`。控制台不提供暂停操作时，
+先通过管理 API 设置暂停调度。
 
 删除入口会在删除 CR 前释放受影响的 Task 中指向该节点的 `spec.drainRequests`，因此即使 Node Agent 离线、无法再 reconcile 该节点，这些 Task 也能恢复运行。作为最后兜底，控制面会为每个 Node 添加 `rlark.io/node-drain-request-cleanup` finalizer：若通过其他路径（例如 `kubectl delete`）删除节点，该 finalizer 会在删除完成前执行同样的释放逻辑，不依赖 Gateway 或 Node Agent 在线。
 
@@ -122,17 +148,180 @@ kubectl -n <agent-namespace> get tasks.rlinf.io <task> \
 
 ## 节点标签与管理元数据
 
-- 管理员可为节点添加自定义标签以进行分类管理；标签以数据面为准，并供用户在任务配置中通过 nodeSelector 使用
-- 管理元数据存储在 RLark Node CR 的 Annotation 上，不会被数据面覆盖；同名键同时存在时 Annotation 优先于旧版 Label
-- 常用元数据：`rlark.io/node-category-{cloud,edge,robot}`（Annotation）、GPU 型号、设备型号、位置
+管理员描述使用管理 metadata 编辑器，持续后端维护通过 API 写 Spec，单次原生编辑
+使用 relay。各 map 及其[写入边界](../api/reference.md)以 API 参考为准，不要把后端
+观察值当作管理员配置。手工清理前先调查归属不明确的历史管理元数据；自动发现
+不会自动规范化它们。不要删除底层 ownership 记录来绕过
+HTTP 409；从 Spec 释放期望键并等待调谐，或检查实例冲突。
 
-| 键 | 可选值 | 说明 |
-|----|--------|------|
-| `rlark.io/node-category-{cloud,edge,robot}` | `true` | 节点类型（Node CR 注解，可同时属于多个分类） |
-| `rlark.io/node-category` | `cloud`, `edge`, `robot`, `other` | 旧版逗号分隔分类值，从 Label 或 Annotation 兼容读取 |
-| `rlark.io/gpu-model` | `A100`, `V100`, `T4` 等 | GPU 型号（云端节点，Node CR 注解） |
-| `rlark.io/device-model` | `franka`, `ur5`, `realsense` 等 | 具身设备型号（Node CR 注解） |
-| `rlark.io/city` | 任意 | 物理位置（Node CR 注解） |
+发现或清理报告实例冲突时，等待新观察并检查同名重建，不要使用旧证据强制删除。
+清理机制与重试边界见
+[Node 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/node/README.md)。
+
+Docker/Raw 的观察是 Agent
+私有状态，不是 Docker 或容器元数据。不要在 Node annotations 中存放秘密：
+有权读取管理 Node 的主体也能读取数据面观察。
+
+### 持续维护数据面 annotations
+
+通过管理 API 设置 `spec.nodeAnnotations`，然后检查
+`status.nodeAnnotationsStatus` 和 `status.observedNodeAnnotations`。
+`Applied` 结果必须匹配当前 generation 和期望 revision。字段校验和保留域
+定义见 [API 参考](../api/reference.md)。管理员元数据编辑器不设置该字段；
+分类、城市和硬件型号仍写入 `metadata.annotations`，不会自动下发。
+数据面 annotations 不是 Kubernetes 调度 labels。
+
+反馈表示期望注解非法时，应修正 Spec 中的键或缩减期望载荷，不要删除 ownership
+记录绕过校验。Ownership 冲突则需要调查后端归属。后端写入失败（包括原生
+注解总容量限制）仍会重试，不意味着可以删除外部 annotations。
+原因分类见 [API 参考](../api/reference.md)。
+
+例如，使用管理 kubeconfig 操作已有 Node：
+
+```bash
+kubectl patch nodes.rlinf.io node-a -n rlark-cluster-a --type=merge \
+  -p '{"spec":{"nodeAnnotations":{"example.com/note":"maintenance window"}}}'
+kubectl get nodes.rlinf.io node-a -n rlark-cluster-a -o json \
+  | jq '{desired: .spec.nodeAnnotations, observed: .status.observedNodeAnnotations, application: .status.nodeAnnotationsStatus}'
+# 释放一个已拥有的键，不删除其他 writer 的原生 annotations。
+kubectl patch nodes.rlinf.io node-a -n rlark-cluster-a --type=merge \
+  -p '{"spec":{"nodeAnnotations":{"example.com/note":null}}}'
+```
+
+Kubernetes 保留外部 annotations，即使值相同也不接管。已拥有值被外部改动
+会阻止落实和删除；调查归属并显式恢复最后一次拥有的值后再重试。
+底层写入或发布失败会在重启后从当前状态重试。删除管理 Node 不会清理原生
+Node annotations；不同 UID 的重建对象不会继承 ownership。机制见
+[Node reconciler](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/node/README.md)
+和 [Docker/Raw 恢复](node-service-access.md)。两种路径都不启用执行能力。
+
+Kubernetes 上标签／注解落实或反馈失败不会跳过 Task 排空／释放及暂停／恢复
+调度标签同步。每个步骤使用当前 Node 状态，失败会重试，已成功的效果不回滚。
+共享 API 不可用、Node 消失／实例替换或 Agent 关闭仍可能阻止推进。
+失败隔离机制见上面链接的 Node reconciler。
+
+### 删除后的后端元数据残留（Kubernetes）
+
+管理 Node 是 RLark 中的节点记录，原生 Kubernetes Node 是另一个对象。
+删除前者不会清掉后者的标签和注解。ownership 记录相当于“RLark 写过哪些键”的凭据，
+不是新管理 Node 可以接管这些键的许可。核实记录中的实例和键值前，应保留这份凭据。
+没有自动清理孤立 ownership 的流程或 Gateway 恢复接口；以下步骤需要运维人员直接
+访问数据面 API。后端失联时应推迟清理，不能把管理记录删除成功当作后端已清理。
+
+删除管理 Node（包括删除 Cluster 导致的删除）不会清除原生 Node 的 labels、
+annotations 和 ownership 记录。同名重建的管理 Node 使用新 UID，不继承旧记录；
+应用反馈为 `Conflict / LabelOwnershipConflict` 或
+`Conflict / AnnotationOwnershipConflict`，重试不能自行解除旧 ownership。
+记录存放于原生 annotations `rlark.io/node-labels-owner` 和
+`rlark.io/node-annotations-owner`，其 `labels`／`annotations` map 列出拥有的键和
+最后写入值。不要按前缀删除，也不要只删除记录而保留新期望需要拥有的键。
+
+计划删除前先清空两个期望 map，等待匹配当前 generation 和 revision 的应用反馈，
+并在原生 Node 确认拥有键及记录已释放，再删除管理 Node。Spec patch 成功不等于
+后端清理完成。
+
+管理 Node 已删除／重建时：
+
+1. 暂停相关 Agent 和其他 metadata writer。保留旧管理 UID，核对记录的 Namespace
+   和原生 UID。记录损坏、归属不明确或值已被外部修改时停止并调查，不强制清理。
+2. 使用数据面 kubeconfig 获取原生 Node，每次只为一个记录构造条件补丁。参数是
+   已核实的旧 Namespace 和管理 UID，不是重建对象的新 UID：
+
+```bash
+umask 077
+kubectl --context <data-plane-context> get node <native-node-name> -o json > node-before.json
+python3 - node-before.json rlark.io/node-labels-owner <old-agent-namespace> <old-management-uid> > cleanup.json <<'PY'
+import json, sys
+node = json.load(open(sys.argv[1]))
+key, namespace, uid = sys.argv[2:]
+field = {"rlark.io/node-labels-owner": "labels",
+         "rlark.io/node-annotations-owner": "annotations"}[key]
+raw = node["metadata"]["annotations"][key]
+record = json.loads(raw)
+if not (record["version"] == 1 and record["namespace"] == namespace
+        and record["nodeUID"] == uid and record["backendUID"] == node["metadata"]["uid"]):
+    raise ValueError("ownership identity mismatch")
+owned = record[field]
+if not isinstance(owned, dict):
+    raise ValueError("invalid ownership map")
+def escape(value):
+    return value.replace("~", "~0").replace("/", "~1")
+patch = [{"op": "test", "path": "/metadata/uid", "value": node["metadata"]["uid"]},
+         {"op": "test", "path": "/metadata/resourceVersion", "value": node["metadata"]["resourceVersion"]},
+         {"op": "test", "path": "/metadata/annotations/" + escape(key), "value": raw}]
+current = node["metadata"].get(field, {})
+for name, value in owned.items():
+    if not isinstance(name, str) or not isinstance(value, str) or not name:
+        raise ValueError("invalid owned key or value")
+    domain = name.split("/", 1)[0] if "/" in name else ""
+    if name == "skip-sync" or any(domain == reserved or domain.endswith("." + reserved)
+                                  for reserved in ("rlark.io", "kubernetes.io", "k8s.io")):
+        raise ValueError("reserved owned key: " + name)
+    if name in current:
+        if current[name] != value:
+            raise ValueError("externally changed key: " + name)
+        path = "/metadata/" + field + "/" + escape(name)
+        patch.extend([{"op": "test", "path": path, "value": value},
+                      {"op": "remove", "path": path}])
+patch.append({"op": "remove", "path": "/metadata/annotations/" + escape(key)})
+print(json.dumps(patch))
+PY
+cat cleanup.json
+kubectl --context <data-plane-context> patch node <native-node-name> --type=json --patch-file cleanup.json
+```
+
+3. 应用前检查补丁：它只删除已确认归属且当前值仍匹配的键及该 ownership 记录。
+   UID、版本或值检查失败时重新读取并调查，不得移除检查来强行执行。
+4. 如需处理 annotations，重新获取快照，用 `rlark.io/node-annotations-owner` 重复。
+   重启 Agent，检查当前 generation 的反馈，保留其他 metadata。需要原生 Node
+   写权限；这不是 Gateway relay 操作或自动接管。
+
+Docker/Raw 使用私有文件而非原生 Node metadata，恢复边界见[节点服务接入](node-service-access.md)。
+
+### 持续维护数据面 labels
+
+- 自定义后端 labels 可用于原生 node selector；描述键的独立匹配规则以 API 参考为准。
+- 持续自定义标签通过管理 API 写入 `spec.nodeLabels`，检查 `status.nodeLabelsStatus`
+  和实际观察标签后才能认为落实成功。字段语义见 [CRD 参考](../reference/crd.md)。
+  无效意图保留原标签；所有权冲突需调查，不能覆盖外部键。
+- Kubernetes 标签归属和重试机制见
+  [Node 调谐包](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/node/README.md)。
+  Docker/Raw 私有持久化与恢复见[节点服务接入](node-service-access.md)，都不授予执行。
+- 管理员标签编辑器通过 `patch-labels` 单次修改底层标签，不保存 `spec.nodeLabels`，也不请求持续维护；持续维护编辑器尚不可用。仅 API 提供的 `patch-annotations` 同样单次编辑原生 Kubernetes 注解，不保存 `spec.nodeAnnotations`，没有对应的注解转发 UI。请求格式、限制和 ownership 边界见 [API 参考](../api/reference.md)。
+
+### 一次性原生元数据编辑
+
+一次性编辑注解需使用管理员 token 和管理面 Node 所在命名空间，替换以下示例变量：
+
+```bash
+curl --fail-with-body -X PATCH \
+  "$GATEWAY/api/v1/rlinf.io/v1alpha1/nodes/$NODE/patch-annotations?namespace=$NAMESPACE" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"annotations":{"example.com/note":"Maintenance window","example.com/empty":"","example.com/obsolete":null}}'
+```
+
+空字符串保留键，`null` 删除键。成功表示原生 patch 已完成，
+`status.observedNodeAnnotations` 的同步可能滞后。遇到冲突先重读；转发结果不确定时，
+重试前检查原生状态。Gateway 和 Agent 需安装匹配版本；不支持注解转发的 Agent
+会拒绝请求。Docker、Raw 和 NodeOnly 不支持此转发。
+
+当前控制台标签编辑器可能将观察到的保留键一并提交，即使本意只修改自定义键，
+整个请求也会被拒绝。可通过 API 仅提交目标自定义键，不要删除系统键或 ownership
+记录来让编辑器成功。请求限制以 [API 参考](../api/reference.md)为准。
+
+### 编辑管理员元数据
+
+管理员在管理后台每个节点的管理面板中编辑这些元数据。管理后台还提供批量编辑：在节点列表中选中节点，只启用需要修改的字段并应用。未启用的字段保持原值，清空已启用的字段即删除对应注解。一个节点可同时属于多个分类，并同时具有 GPU 型号和具身设备型号。Agent 刷新 Kubernetes 自动发现状态时会保留这些注解。
+
+当前控制台清空文本或取消分类时发送删除标记，可能使 Gateway／Job 重新读取旧值，
+不表示明确为空。需要明确清空时，通过管理 API 按 [描述契约](../api/reference.md)
+将文本设为 `""`，或将三个分类布尔值全部设为 `"false"`。控制台描述显示和分组
+限制见[集群与节点](../user-guide/clusters-nodes.md)。
+
+### 业务工作区中的节点可见性
+
+控制台可见性见 [Worker 与可见性](../user-guide/clusters-nodes.md)。分类和控制台
+可见性不授予工作负载能力，也不绕过后端放置检查。
 
 ## 查看节点资源
 
@@ -149,8 +338,15 @@ kubectl -n <agent-namespace> get tasks.rlinf.io <task> \
 - 节点类型、接入形态、操作系统、架构
 - Agent 版本
 - 资源使用情况：CPU、内存、磁盘、GPU 和具身设备资源
-- 磁盘使用率达到 90% 或 kubelet 上报 `DiskPressure=True` 时显示告警
+- 控制器写入的 `ResourcePressure` 为 `True`、Agent 上报 `status.diskPressure=true`，或监控的文件系统使用率达到 90% 时显示磁盘提醒。任务 Worker 列表的节点列使用同一条规则，因此同一个节点在两处结论一致。该提醒仅用于展示；仅由 90% 采样触发的提醒不会改变节点的 `Schedulable` 判定。
 - 节点上运行中的关联任务
+
+上报数值的推导方式：
+
+- CPU、内存和 GPU 占用量按已绑定到该节点且未终态 Pod 的 Kubernetes `resources.requests` 汇总。它表示调度器已预留的资源，而不是 metrics-server 的实时硬件利用率。
+- Node 能力快照只包含节点本地观测：选定的运行时及版本、原生 `hostNetwork` 支持，以及 Kubernetes 扩展资源。每个扩展资源的 `count` 来自 Node capacity，`available` 是 allocatable 减去未终态 Pod 已预留的 requests；它不是物理设备健康信号。集群级 StorageClass、跨集群路由、服务暴露和远端操作路径不会由 Node 快照声明。
+- 磁盘数据单独来自 kubelet Stats Summary：Agent 汇总 nodefs 与独立 imagefs，并在二者指向同一文件系统时避免重复计算。管理后台展示真实的已使用、总量和剩余容量。
+- 详情页列出该节点上的每个 Worker 及其所属 Job、角色、IP、资源申请和运行状态。
 
 ## 通过 UI 操作
 

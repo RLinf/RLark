@@ -200,6 +200,9 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 
 func newTestSweeper(t *testing.T, management, local client.Client) (*OfflineSweeper, *time.Time) {
 	t.Helper()
+	if err := management.Create(context.Background(), discoveryTestCluster("cluster-a")); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
 	sweeper := NewOfflineSweeper(&Controller{Controller: base.Controller{
 		ManagementClient:    management,
@@ -209,6 +212,25 @@ func newTestSweeper(t *testing.T, management, local client.Client) (*OfflineSwee
 	}}, 0)
 	sweeper.now = func() time.Time { return now }
 	return sweeper, &now
+}
+
+func TestSweeperRejectsForeignTenantEvenWithDiscoveryLabel(t *testing.T) {
+	scheme := newTestScheme(t)
+	n := managementNode("foreign", rlarkv1alpha1.NodeOnline)
+	n.Labels["rlark.io/tenant-id"] = "foreign"
+	management := fake.NewClientBuilder().WithScheme(scheme).WithObjects(n).Build()
+	local := fake.NewClientBuilder().WithScheme(scheme).Build()
+	s, _ := newTestSweeper(t, management, local)
+	if err := s.Sweep(context.Background()); err == nil {
+		t.Fatal("foreign tenant accepted for cleanup")
+	}
+	var after rlarkv1alpha1.Node
+	if err := management.Get(context.Background(), client.ObjectKeyFromObject(n), &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Annotations[nodeStaleSinceAnnotation] != "" {
+		t.Fatal("foreign node marked stale")
+	}
 }
 
 func advance(now *time.Time, d time.Duration) {

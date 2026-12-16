@@ -38,6 +38,9 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&Pod{},
 		&PodList{},
 
+		&UniversalPod{},
+		&UniversalPodList{},
+
 		&Addon{},
 		&AddonList{},
 

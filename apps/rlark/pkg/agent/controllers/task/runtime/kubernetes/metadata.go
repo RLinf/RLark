@@ -5,8 +5,8 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/evidence"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/evidence"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 const (

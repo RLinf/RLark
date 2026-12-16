@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import {
   formatDurationSince,
   nodeAvailabilityNote,
@@ -10,12 +11,47 @@ import {
   nodeConnectionState,
   nodeDegradationState,
   nodeKubernetesCordonState,
+  nodeOverviewCounts,
   nodePressureState,
   nodeReadinessState,
   nodeReasonLabel,
   nodeSchedulingBadgeState,
   nodeSchedulingState,
 } from "../dist/test/utils/nodeState.js";
+
+test("service-only facts distinguish backend configuration from execution", () => {
+  assert.equal(nodeReasonLabel("ExecutionProviderNotConfigured", false), "Task execution is not configured");
+  assert.equal(nodeReasonLabel("ExecutionProviderNotConfigured", true), "未配置任务执行能力");
+  assert.equal(nodeReasonLabel("BackendNotConfigured", false), "Backend probe is not configured");
+  assert.equal(nodeReasonLabel("ServiceObservationStale", true), "管理服务报告已过期");
+  assert.equal(nodeConditionStatusLabel("Unknown", false), "Unknown");
+});
+
+test("overview counts observed connection and schedulability, not phase or intent", () => {
+  const serviceNode = node({ conditions: [
+    condition("AgentConnected", "True", "LeaseValid"),
+    condition("Schedulable", "False", "ExecutionProviderNotConfigured"),
+  ] });
+  serviceNode.status.phase = "Offline";
+  assert.deepEqual(nodeOverviewCounts([serviceNode, serviceNode]), { online: 2, schedulable: 0 });
+  const unknown = node();
+  unknown.status.phase = "Online";
+  assert.deepEqual(nodeOverviewCounts([unknown]), { online: 0, schedulable: 0 });
+  const worker = node({ conditions: [condition("Schedulable", "True", "Schedulable")] });
+  assert.deepEqual(nodeOverviewCounts([serviceNode, worker]), { online: 1, schedulable: 1 });
+  const admin = readFileSync(new URL("../src/admin/AdminPage.tsx", import.meta.url), "utf8");
+  assert.match(admin, /\.\.\.nodeOverviewCounts\(nodes\)/);
+});
+
+test("node-only views do not fabricate inventory or conflate cluster role with nodes", () => {
+  const detail = readFileSync(new URL("../src/pages/Clusters.tsx", import.meta.url), "utf8");
+  const cluster = readFileSync(new URL("../src/pages/ClusterManagement.tsx", import.meta.url), "utf8");
+  assert.match(detail, /Inventory and workloads are not observed/);
+  assert.match(detail, /!serviceOnly &&\s*\(?\s*<section className="node-worker-panel"/);
+  assert.match(cluster, /Cluster Agent not applicable/);
+  assert.match(cluster, /selectedCluster\.connectedNodes \?\? selectedCluster\.onlineNodes/);
+  assert.match(cluster, /adminMode && !selectedCluster\.nodeServiceOnly &&\s*\(?\s*<DataPlaneNodesPanel/);
+});
 
 function node({
   unschedulable = false,

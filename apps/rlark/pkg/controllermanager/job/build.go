@@ -10,12 +10,13 @@ import (
 	"strconv"
 	"strings"
 
-	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodeplacement"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
@@ -25,42 +26,28 @@ import (
 // selector value may be a comma-separated list; the Node matches if the
 // corresponding label or annotation equals any one of the listed values.
 func nodeMatchesSelector(node *rlarkv1alpha1.Node, selector map[string]string) bool {
-	labels := node.Status.ObservedNodeLabels
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	for key, rawValue := range selector {
-		nodeValue, ok := labels[key]
-		if !ok {
-			// Administrator metadata such as rlark.io/node-category-* lives on
-			// the management Node CR as annotations, not on the data plane.
-			nodeValue, ok = node.Annotations[key]
-		}
-		if !ok {
-			return false
-		}
-		values := strings.Split(rawValue, ",")
-		matched := false
-		for _, v := range values {
-			if v == nodeValue {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return true
+	matched, err := nodemetadata.MatchesSelector(node, selector)
+	return err == nil && matched
 }
 
 func (r *Reconciler) resolveTaskNamespace(ctx context.Context, t *rlarkv1alpha1.JobTaskTemplate) (string, error) {
+	nodes, err := r.taskCandidates(ctx, t, "")
+	if err != nil {
+		return "", err
+	}
+	return nodes[0].Namespace, nil
+}
+
+func (r *Reconciler) taskCandidates(ctx context.Context, t *rlarkv1alpha1.JobTaskTemplate, tenantID string) ([]rlarkv1alpha1.Node, error) {
+	if err := nodemetadata.ValidateSelector(t.Placement.NodeSelector); err != nil {
+		return nil, err
+	}
 	var nodeList rlarkv1alpha1.NodeList
 	if err := r.List(ctx, &nodeList); err != nil {
-		return "", fmt.Errorf("list Nodes for Task template %q: %w", t.Name, err)
+		return nil, fmt.Errorf("list Nodes for Task template %q: %w", t.Name, err)
 	}
 	if len(nodeList.Items) == 0 {
-		return "", fmt.Errorf("no Nodes available for Task template %q", t.Name)
+		return nil, fmt.Errorf("no Nodes available for Task template %q", t.Name)
 	}
 
 	// Filter using observedNodeLabels plus administrator annotations: the
@@ -70,18 +57,25 @@ func (r *Reconciler) resolveTaskNamespace(ctx context.Context, t *rlarkv1alpha1.
 	selector := t.Placement.NodeSelector
 	filtered := make([]rlarkv1alpha1.Node, 0, len(nodeList.Items))
 	for i := range nodeList.Items {
-		if len(selector) == 0 || nodeMatchesSelector(&nodeList.Items[i], selector) {
+		if tenantID != "" && tenant.IDOf(&nodeList.Items[i]) != tenantID {
+			continue
+		}
+		matched, err := nodemetadata.MatchesSelector(&nodeList.Items[i], selector)
+		if err != nil {
+			return nil, fmt.Errorf("node %s/%s placement: %w", nodeList.Items[i].Namespace, nodeList.Items[i].Name, err)
+		}
+		if matched {
 			filtered = append(filtered, nodeList.Items[i])
 		}
 	}
 	if len(filtered) == 0 {
-		return "", fmt.Errorf("no Nodes match selector for Task template %q", t.Name)
+		return nil, fmt.Errorf("no Nodes match selector for Task template %q", t.Name)
 	}
 	nodeList.Items = filtered
 
 	var clusterList rlarkv1alpha1.ClusterList
 	if err := r.List(ctx, &clusterList); err != nil {
-		return "", fmt.Errorf("list Clusters for Task template %q: %w", t.Name, err)
+		return nil, fmt.Errorf("list Clusters for Task template %q: %w", t.Name, err)
 	}
 	clustersByNamespace := make(map[string][]rlarkv1alpha1.Cluster)
 	for i := range clusterList.Items {
@@ -99,13 +93,25 @@ func (r *Reconciler) resolveTaskNamespace(ctx context.Context, t *rlarkv1alpha1.
 			continue
 		}
 		cluster := clusters[0]
-		if !cluster.DeletionTimestamp.IsZero() || cluster.Spec.Cordoned || cluster.Spec.Draining || cluster.Spec.Delisted || (cluster.Status.Phase != rlarkv1alpha1.ClusterOnline && cluster.Status.Phase != rlarkv1alpha1.ClusterDowngraded) {
+		if err := nodemetadata.ValidateKubernetesScope(&node, &cluster); err != nil {
 			continue
+		}
+		if !nodeplacement.ClusterAcceptsWorkloads(&cluster) {
+			continue
+		}
+		if t.Workload.Template != nil {
+			matched, err := nodeplacement.MatchesPod(nodeplacement.ObservedNative(&node), &t.Workload.Template.Spec)
+			if err != nil {
+				return nil, err
+			}
+			if !matched {
+				continue
+			}
 		}
 		eligible = append(eligible, node)
 	}
 	if len(eligible) == 0 {
-		return "", fmt.Errorf("no Node with Schedulable=True and supported runtime and device capacity in an Online or Downgraded Cluster matches selector for Task template %q", t.Name)
+		return nil, fmt.Errorf("no Node with Schedulable=True and supported runtime and device capacity in an Online or Downgraded Cluster matches selector for Task template %q", t.Name)
 	}
 
 	sort.Slice(eligible, func(i, j int) bool {
@@ -114,7 +120,38 @@ func (r *Reconciler) resolveTaskNamespace(ctx context.Context, t *rlarkv1alpha1.
 		}
 		return eligible[i].Namespace < eligible[j].Namespace
 	})
-	return eligible[0].Namespace, nil
+	return eligible, nil
+}
+
+func (r *Reconciler) compileTaskPlacement(ctx context.Context, job *rlarkv1alpha1.Job, t rlarkv1alpha1.JobTaskTemplate, namespace string) (rlarkv1alpha1.JobTaskTemplate, error) {
+	nodes, err := r.taskCandidates(ctx, &t, tenant.IDOf(job))
+	if err != nil {
+		return t, err
+	}
+	names := []string{}
+	for _, node := range nodes {
+		if node.Namespace == namespace {
+			if node.Status.KubernetesNodeUID == "" {
+				return t, fmt.Errorf("node %s/%s has no observed native UID", node.Namespace, node.Name)
+			}
+			names = append(names, node.Name)
+		}
+	}
+	if t.Workload.Template == nil {
+		return t, fmt.Errorf("task %q has no native Pod template", t.Name)
+	}
+	t.TaskSpec = *t.TaskSpec.DeepCopy()
+	if err := nodeplacement.RestrictNames(&t.Workload.Template.Spec, names); err != nil {
+		return t, err
+	}
+	// Management predicates have been resolved to candidates. Only native
+	// predicates travel to the Agent; desired/observed maps are not changed.
+	for key := range t.Placement.NodeSelector {
+		if nodemetadata.IsDescription(key) {
+			delete(t.Placement.NodeSelector, key)
+		}
+	}
+	return t, nil
 }
 
 // nodeReadyForScheduling reports whether a Node may receive new placement. The
@@ -126,84 +163,7 @@ func nodeReadyForScheduling(conditions []metav1.Condition) bool {
 }
 
 func nodeSupportsTask(node rlarkv1alpha1.Node, task *rlarkv1alpha1.JobTaskTemplate) bool {
-	capabilities := node.Status.CapabilitySnapshot
-	if capabilities.Runtime.Type == "" && len(capabilities.Runtime.WorkloadKinds) == 0 && len(capabilities.Devices) == 0 {
-		// Compatibility: an Agent that has not reported a capability snapshot yet (for
-		// example during a rolling upgrade) cannot be filtered by capability. Fall back
-		// to the declared Node runtime so existing workloads keep scheduling.
-		return legacyNodeSupportsTask(node, task)
-	}
-	if capabilities.Runtime.Type != rlarkv1alpha1.AgentType(task.Runtime.Kind) || !stringInSlice(string(task.Workload.Kind), capabilities.Runtime.WorkloadKinds) {
-		return false
-	}
-	if task.Workload.Template == nil {
-		return true
-	}
-	return taskFitsDevices(capabilities.Devices, taskDeviceRequests(task))
-}
-
-func legacyNodeSupportsTask(node rlarkv1alpha1.Node, task *rlarkv1alpha1.JobTaskTemplate) bool {
-	runtimeType := node.Spec.Runtime.Type
-	if runtimeType == "" {
-		//nolint:staticcheck // Compatibility: read the deprecated Node field for resources that predate Runtime.Type.
-		runtimeType = node.Spec.AgentType
-	}
-	if runtimeType != "" && runtimeType != rlarkv1alpha1.AgentType(task.Runtime.Kind) {
-		return false
-	}
-	return true
-}
-
-func taskDeviceRequests(task *rlarkv1alpha1.JobTaskTemplate) map[string]int64 {
-	requests := make(map[string]int64)
-	if task.Workload.Template == nil {
-		return requests
-	}
-	// Pod-level resources describe the whole Pod, so they replace the per-container sum.
-	if task.Workload.Template.Spec.Resources != nil {
-		addExtendedRequests(requests, task.Workload.Template.Spec.Resources.Requests)
-		return requests
-	}
-	for _, container := range task.Workload.Template.Spec.InitContainers {
-		addExtendedRequests(requests, container.Resources.Requests)
-	}
-	for _, container := range task.Workload.Template.Spec.Containers {
-		addExtendedRequests(requests, container.Resources.Requests)
-	}
-	return requests
-}
-
-func addExtendedRequests(target map[string]int64, resources corev1.ResourceList) {
-	for name, quantity := range resources {
-		if strings.Contains(string(name), "/") {
-			target[string(name)] += quantity.Value()
-		}
-	}
-}
-
-func taskFitsDevices(devices []rlarkv1alpha1.NodeDeviceCapability, requests map[string]int64) bool {
-	for name, requested := range requests {
-		available := int64(0)
-		for _, device := range devices {
-			if device.Category == name {
-				available = int64(device.Available)
-				break
-			}
-		}
-		if available < requested {
-			return false
-		}
-	}
-	return true
-}
-
-func stringInSlice(value string, values []string) bool {
-	for _, candidate := range values {
-		if candidate == value {
-			return true
-		}
-	}
-	return false
+	return nodeplacement.SupportsTask(&node, task)
 }
 
 func conditionIsTrue(conditions []metav1.Condition, conditionType string) bool {
@@ -251,11 +211,13 @@ func buildTask(
 			Name:      taskName,
 			Namespace: namespace,
 			Labels: map[string]string{
-				"rlinf.io/job": job.Name,
+				jobLabel:    utils.ParentLabelValue(job.Name),
+				jobUIDLabel: string(job.UID),
 			},
 			Annotations: utils.MergeAnnotations(buildRayAnnotations(job, t), map[string]string{
-				utils.ParentUIDAnnotation:     string(job.UID),
-				utils.ChildTemplateAnnotation: t.Name,
+				utils.ParentUIDAnnotation:            string(job.UID),
+				utils.ChildTemplateAnnotation:        t.Name,
+				utils.ParentNameAnnotation(jobLabel): job.Name,
 			}),
 		},
 		Spec: taskSpec,
@@ -383,12 +345,17 @@ func findHeadTaskName(job *rlarkv1alpha1.Job) string {
 
 // taskReplicas 返回任务模板的副本数（pod 数量），未显式设置时默认为 1。
 func taskReplicas(t rlarkv1alpha1.JobTaskTemplate) int32 {
-	if t.Workload.Carrier.Type != taskapi.CarrierTypeKubernetesDeployment && t.Workload.Carrier.Type != taskapi.CarrierTypeKubernetesStatefulSet {
-		return 1
-	}
-	parameters, err := taskapi.DecodeParametersStrict[taskapi.KubernetesReplicatedCarrierParametersV1](t.Workload.Carrier.Parameters)
-	if err == nil && parameters.Replicas != nil {
-		return *parameters.Replicas
+	switch t.Workload.Carrier.Type {
+	case taskapi.CarrierTypeKubernetesDeployment, taskapi.CarrierTypeKubernetesStatefulSet:
+		parameters, err := taskapi.DecodeParametersStrict[taskapi.KubernetesReplicatedCarrierParametersV1](t.Workload.Carrier.Parameters)
+		if err == nil && parameters.Replicas != nil {
+			return *parameters.Replicas
+		}
+	case taskapi.CarrierTypeKubernetesBatchJob:
+		parameters, err := taskapi.DecodeParametersStrict[taskapi.KubernetesBatchJobCarrierParametersV1](t.Workload.Carrier.Parameters)
+		if err == nil && parameters.Completions != nil {
+			return *parameters.Completions
+		}
 	}
 	return 1
 }

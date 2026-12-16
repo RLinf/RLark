@@ -17,6 +17,8 @@ endif
 lint-go: ## Lint all Go projects (golangci-lint)
 	$(MAKE) -C api lint $(MAKEOVERRIDES)
 	$(MAKE) -C apps/rlark lint $(MAKEOVERRIDES)
+	$(MAKE) -C apps/rlark-gateway lint $(MAKEOVERRIDES)
+	$(MAKE) -C apps/rlarkadm lint $(MAKEOVERRIDES)
 	$(MAKE) -C apps/embodied-runtime lint $(MAKEOVERRIDES)
 	$(MAKE) -C sdks/embodied-runtime-go lint $(MAKEOVERRIDES)
 	$(MAKE) -C sdks/execution-go lint $(MAKEOVERRIDES)
@@ -32,6 +34,8 @@ lint-proto: ## Lint protobuf definitions (buf lint)
 fmt-go: ## Format all Go projects (gofmt)
 	$(MAKE) -C api fmt $(MAKEOVERRIDES)
 	$(MAKE) -C apps/rlark fmt $(MAKEOVERRIDES)
+	$(MAKE) -C apps/rlark-gateway fmt $(MAKEOVERRIDES)
+	$(MAKE) -C apps/rlarkadm fmt $(MAKEOVERRIDES)
 	$(MAKE) -C apps/embodied-runtime fmt $(MAKEOVERRIDES)
 	$(MAKE) -C sdks/embodied-runtime-go fmt $(MAKEOVERRIDES)
 	$(MAKE) -C sdks/execution-go fmt $(MAKEOVERRIDES)
@@ -40,18 +44,30 @@ fmt-go: ## Format all Go projects (gofmt)
 fmt-web: ## Format web UI (prettier)
 	$(MAKE) -C apps/rlark-ui fmt $(MAKEOVERRIDES)
 
+##@ Documentation
+
+.PHONY: check-docs-nav test-docs-nav
+
+DOCS_PYTHON ?= python3
+
+check-docs-nav: ## Fail if docs pages and the MkDocs nav drift apart
+	$(DOCS_PYTHON) hack/check-docs-nav.py
+
+test-docs-nav: ## Run the documentation navigation checker tests
+	$(DOCS_PYTHON) -m unittest discover --start-directory hack --pattern '*_test.py'
+
 ##@ Go targets
 
-.PHONY: build test-go test-web test-e2e test-e2e-rlark test-e2e-rlark-node-pressure go-tidy
+.PHONY: build test-go test-web test-e2e test-e2e-rlark test-e2e-rlark-node-pressure go-tidy verify-go-modules test-go-modules
 
-build: ## Build all binaries (apps/rlark)
+build: ## Build all delivered binaries (core, Gateway, and administration tools)
 	$(MAKE) -C apps/rlark build $(MAKEOVERRIDES)
 
 test-go: ## Run Go unit tests with coverage
 	@mkdir -p coverage/go
-	@for module in api apps/rlark apps/embodied-runtime test/e2e; do \
+	@for module in api apps/rlark apps/rlark-gateway apps/rlarkadm apps/embodied-runtime test/e2e; do \
 		name=$$(echo $$module | tr '/' '-'); \
-		coverage=$$(cd $$module && realpath --relative-to=. $(CURDIR)/coverage/go/$$name.out); \
+		coverage="$(CURDIR)/coverage/go/$$name.out"; \
 		(cd $$module && go test ./... -v -count=1 -short -covermode=atomic -coverprofile=$$coverage) || exit $$?; \
 	done
 
@@ -70,8 +86,16 @@ test-e2e-rlark-node-pressure: ## Provision Kind, deploy RLark, verify control-pl
 go-tidy: ## Run go mod tidy on all workspace modules
 	@for dir in $$( $(GREP) '^\t\./' go.work | sed 's/^\t//' ); do \
 		echo "Running go mod tidy in $$dir"; \
-		(cd $$dir && go mod tidy -x); \
+		(cd $$dir && GOWORK=off go mod tidy -x) || exit $$?; \
 	done
+
+verify-go-modules: ## Sync/tidy Go dependencies and fail if committed module files drift
+	GOWORK="$(CURDIR)/go.work" go work sync
+	$(MAKE) go-tidy
+	bash hack/check-go-module-diff.sh
+
+test-go-modules: ## Test Go dependency drift and command failure checks without downloads
+	python3 -m unittest discover --start-directory hack --pattern 'go_modules_test.py'
 
 ##@ Code generation
 
@@ -140,6 +164,20 @@ docker-build-rlark: ## Build rlark image and load into local docker
 
 docker-push-rlark: ## Build rlark image and push to registry
 	$(MAKE) -C apps/rlark docker-push $(MAKEOVERRIDES)
+
+.PHONY: docker-build-rlark-gateway docker-push-rlark-gateway docker-build-rlarkadm docker-push-rlarkadm docker-build-rlark-upgrade docker-push-rlark-upgrade
+docker-build-rlark-gateway:
+	$(MAKE) -C apps/rlark-gateway docker-build $(MAKEOVERRIDES)
+docker-push-rlark-gateway:
+	$(MAKE) -C apps/rlark-gateway docker-push $(MAKEOVERRIDES)
+docker-build-rlarkadm:
+	$(MAKE) -C apps/rlarkadm docker-build $(MAKEOVERRIDES)
+docker-push-rlarkadm:
+	$(MAKE) -C apps/rlarkadm docker-push $(MAKEOVERRIDES)
+docker-build-rlark-upgrade:
+	$(MAKE) -C apps/rlarkadm docker-upgrade-build $(MAKEOVERRIDES)
+docker-push-rlark-upgrade:
+	$(MAKE) -C apps/rlarkadm docker-upgrade-push $(MAKEOVERRIDES)
 
 docker-build-rlark-ui: ## Build rlark-ui image and load into local docker
 	$(MAKE) -C apps/rlark-ui docker-build $(MAKEOVERRIDES)

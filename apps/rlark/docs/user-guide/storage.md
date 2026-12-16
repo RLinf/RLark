@@ -31,6 +31,8 @@ Open **Storage** to review object-storage configurations, target clusters, provi
 
 Before using a storage class, confirm the target cluster has the rclone CSI driver installed and can reach the object storage service. If a PVC remains `Pending`, check the distribution status, driver, credentials, and network connectivity.
 
+Generated StorageClasses include the `allow-other` and `umask=000` mount options. The rclone FUSE mount is established by the root CSI node plugin, and without these options the kernel denies access to any other user, so containers running as a non-root user would fail to read the mount. The simulated POSIX permission bits are opened up because object storage has no POSIX permissions of its own; actual access control remains with the credentials bound to the storage class. StorageClasses distributed before these options were introduced pick them up the next time the storage class is updated through the platform; running Pods apply new mount options only after the Pod is recreated.
+
 > **Screenshot note:** Screenshots are from an example environment. Resource names and data are illustrative; your environment will differ.
 
 ![Storage management](../images/ui/storage-file-browser.png)
@@ -65,4 +67,4 @@ An existing PVC reference must include `claimName`, and the claim must already e
 
 ## API Equivalent
 
-Use StorageClass, provider, and object-file endpoints described in the [Storage API](../storage-api.md).
+The same storage class, provider, and bucket-file operations are available over HTTP. The request and response contract is in the [API Reference](../api/reference.md#storage), and copyable requests are in [Storage operations](../api/examples.md#6-storage-operations).

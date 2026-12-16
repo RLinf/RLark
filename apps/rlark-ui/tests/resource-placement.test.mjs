@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { generateJobCRD } from "../dist/test/utils/job.js";
+import { crdToJob } from "../dist/test/utils/crd.js";
 
 const pickerSource = await readFile(
   new URL("../src/components/ResourcePlacementPicker.tsx", import.meta.url),
@@ -49,6 +51,20 @@ test("edit mode restores the original resource and selected nodes", () => {
   assert.match(pickerSource, /initializedRef\.current = true/);
 });
 
+test("the persisted placement mode is applied even with no nodes left to select", () => {
+  // 节点可能已被裁剪或下线。调度方式的恢复不能被“选中集合为空”挡住，否则
+  // 「指定节点」会在复制或编辑后静默退化成「自动选择」。
+  assert.doesNotMatch(
+    pickerSource,
+    /setSelectedOptionId\(matchingOption\.id\);\s*if \(selectedNames\.size > 0\)/,
+  );
+  assert.match(
+    pickerSource,
+    /const restoredMode =\s*placementMode \?\? \(restoresAutomaticMode \? "model" : "manual"\);\s*setMode\(restoredMode\);/,
+  );
+  assert.match(pickerSource, /if \(restoredMode === "manual"\) \{/);
+});
+
 test("translates the unlabeled GPU placeholder instead of hardcoding Chinese", () => {
   assert.match(pickerSource, /const UNLABELED_GPU = "__unlabeled_gpu__";/);
   assert.match(pickerSource, /getNodeGPUModel\(fullNode\) \|\| UNLABELED_GPU/);
@@ -79,9 +95,15 @@ test("unavailable nodes stay hidden until the toggle shows them as disabled card
     /const isAvailable = \(resource: NodeResource\) =>\s*nodeAvailabilityState\(resource\.node\)\.kind !== "unavailable"/,
   );
   assert.match(pickerSource, /const isSelectable = isAvailable/);
-  assert.match(pickerSource, /const disabled = availability\.kind === "unavailable"/);
+  assert.match(
+    pickerSource,
+    /const disabled = availability\.kind === "unavailable"/,
+  );
   assert.match(pickerSource, /查看不可用节点（\$\{unavailableCount\}）/);
-  assert.match(pickerSource, /Show unavailable nodes \(\$\{unavailableCount\}\)/);
+  assert.match(
+    pickerSource,
+    /Show unavailable nodes \(\$\{unavailableCount\}\)/,
+  );
   assert.match(pickerSource, /aria-disabled=\{disabled\}/);
   assert.match(
     pickerSource,
@@ -101,7 +123,10 @@ test("per-worker summary punctuates by locale instead of reusing a full-width co
 });
 
 test("node cards keep long node names readable", () => {
-  assert.match(pickerSource, /title=\{reasonText \? `\$\{name\} · \$\{reasonText\}` : name\}/);
+  assert.match(
+    pickerSource,
+    /title=\{reasonText \? `\$\{name\} · \$\{reasonText\}` : name\}/,
+  );
   assert.match(pickerSource, /className="placement-node-meta"/);
   assert.match(pickerSource, /className="placement-node-state"/);
 });
@@ -145,4 +170,83 @@ test("changing resources per worker keeps nodes that still fit", () => {
     /const commitSelection = \(next: Set<string>, amount = resourceAmount\)/,
   );
   assert.match(pickerSource, /gpu: kind === "gpu" \? String\(amount\) : "0"/);
+});
+
+function placementRoleResource(nodeSelector) {
+  return {
+    role: "actor",
+    cluster: "cluster-a",
+    nodeSelector,
+    replicas: 1,
+    cpu: "8",
+    memory: "64Gi",
+    gpu: "4",
+    devices: [],
+    image: "busybox:latest",
+    prepareScript: "",
+    envs: [],
+    mounts: [],
+  };
+}
+
+function placementCRD(
+  placementModes,
+  nodeSelector = "kubernetes.io/hostname=node-a",
+) {
+  return generateJobCRD({
+    name: "jo-0123456789abcdef",
+    type: "Custom",
+    headerRole: "actor",
+    roles: ["actor"],
+    roleResources: { actor: placementRoleResource(nodeSelector) },
+    runScript: "echo ready",
+    domain: "",
+    placementModes,
+  });
+}
+
+// 「自动选择」与「指定节点」写出同一份 hostname nodeSelector，所以调度方式必须
+// 单独持久化，否则复制或编辑任务时只能靠歧义的推断还原。
+test("the placement mode survives a round trip through the job resource", () => {
+  const manual = placementCRD({ actor: "manual" });
+  assert.equal(
+    manual.metadata.annotations["rlark.io/placement-modes"],
+    '{"actor":"manual"}',
+  );
+  assert.deepEqual(crdToJob(manual).placementModes, { actor: "manual" });
+
+  const model = placementCRD({ actor: "model" });
+  assert.deepEqual(crdToJob(model).placementModes, { actor: "model" });
+});
+
+test("a job without the placement annotation reports no recorded mode", () => {
+  const crd = placementCRD(undefined);
+  assert.equal(crd.metadata.annotations, undefined);
+  assert.equal(crdToJob(crd).placementModes, undefined);
+});
+
+test("an unreadable placement annotation falls back instead of throwing", () => {
+  const crd = placementCRD({ actor: "manual" });
+  crd.metadata.annotations["rlark.io/placement-modes"] = "not json";
+  assert.equal(crdToJob(crd).placementModes, undefined);
+  crd.metadata.annotations["rlark.io/placement-modes"] = '{"actor":"whatever"}';
+  assert.equal(crdToJob(crd).placementModes, undefined);
+});
+
+test("the placement annotation coexists with the display name annotation", () => {
+  const crd = generateJobCRD({
+    name: "jo-0123456789abcdef",
+    displayName: "训练任务",
+    type: "Custom",
+    headerRole: "actor",
+    roles: ["actor"],
+    roleResources: { actor: placementRoleResource("") },
+    runScript: "echo ready",
+    domain: "",
+    placementModes: { actor: "model" },
+  });
+  assert.deepEqual(crd.metadata.annotations, {
+    "rlark.io/display-name": "训练任务",
+    "rlark.io/placement-modes": '{"actor":"model"}',
+  });
 });

@@ -16,11 +16,11 @@ import (
 
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/kubernetes/podunit"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/binding"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
-	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/process"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/binding"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
+	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/execution/process"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	workloadsupervisor "github.com/rlinf/rlark/apps/rlark/pkg/rlarktools/supervisor"
 )
 

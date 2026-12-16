@@ -16,6 +16,11 @@ Use this guide to register a public key for RLark SSH bastion authentication and
 
 RLark validates the public-key format and requires both the SSH username and public key content to be globally unique. The form shows an inline error before upload when either value already exists. The page also shows the configured jump host command when the Server SSH address is available.
 
+Core-backed keys use stable IDs for deletion; the UI also supports Secret-backed deployments. Deleting a key
+affects subsequent bastion authentication, not existing connections or public keys already injected into
+workloads. Core storage outages do not fall back to old keys. See [security API contracts](../api/reference.md)
+and the [migration guide](../admin-guide/upgrade.md).
+
 The connect command and every listed public key provide a copy button. On success the button briefly turns into a green check, matching the other copy buttons in the console; no success feedback is shown when the copy fails. When the console is served over HTTP (a non-secure context) the browser does not expose the async clipboard API, so copying automatically falls back to a compatible path and does not require switching to HTTPS.
 
 ## Task 2: Select a Key for a Job
@@ -77,4 +82,4 @@ Deleting a registered key prevents subsequent bastion authentication with that u
 
 ## API Equivalent
 
-Use `GET` and `POST /api/v1/ssh-user-keys` and `DELETE /api/v1/ssh-user-keys/{index}?user={user}`. The index is zero-based within that user's registered keys. See [API Reference](../api/reference.md).
+Use `GET` and `POST /api/v1/ssh-user-keys` and `DELETE /api/v1/ssh-user-keys/{id}?user={user}`. The core-backed path requires the returned stable ID; the Secret-backed path uses a zero-based index within the user's keys. See [API Reference](../api/reference.md).

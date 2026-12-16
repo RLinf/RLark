@@ -83,7 +83,15 @@ spec:
 - **路由表**：NodeServer 通过 DomainPeer 查找目标 Pod 所在集群和实际 IP
 - **证书分发**：DomainPeer 携带 Domain 的证书和私钥，Agent 通过它建立跨集群 SSH 隧道
 - **自动更新**：Pod 创建/删除时，Domain Controller 自动更新 DomainPeer 的 pods 列表
-- **归属关系**：Domain Controller 会为它管理的每个 DomainPeer 打上 `rlinf.io/domain` 标签、`rlark.io/parent-uid` 注解，并设置指向 Domain 的 controller `OwnerReference`。Domain 是 cluster-scoped 资源，因此可以拥有 namespaced 的 DomainPeer，删除 Domain 时 Kubernetes 会自动回收其 DomainPeer。元数据表明属于其他 Domain 的 DomainPeer 绝不会被修改或删除；在这套元数据出现之前创建的 DomainPeer 只会被收养一次，之后不再写入。
+- **归属关系**：Domain Controller 会为它管理的每个 DomainPeer 打上 `rlinf.io/domain` 标签、`rlinf.io/domain-name` 注解、`rlark.io/parent-uid` 注解，并设置指向 Domain 的 controller `OwnerReference`。标签记录的是摘要，可读的 Domain name 在注解中，规则见 [API 约定](developer-guide/api-conventions.md)。Domain 是 cluster-scoped 资源，因此可以拥有 namespaced 的 DomainPeer，删除 Domain 时 Kubernetes 会自动回收其 DomainPeer。元数据表明属于其他 Domain 的 DomainPeer 绝不会被修改或删除；在这套元数据出现之前创建的 DomainPeer 只会被收养一次，之后不再写入。
+
+## Cluster（集群）
+
+Cluster 是集群作用域的管理分组，`spec.agentNamespace` 标识 Node 成员范围。
+管理形态与运行时独立：**ClusterAgent** 表示 Kubernetes 统一管理，**NodeOnly**
+表示分散节点服务，可同时包含 Docker 与 Raw Node。旧对象缺省形态时属于
+ClusterAgent；NodeOnly 管理健康不授予任务执行就绪。字段／状态合同见
+[CRD 参考](reference/crd.md)，接入步骤见[节点服务接入](admin-guide/node-service-access.md)。
 
 ## 4. Node（计算节点）
 
@@ -91,7 +99,11 @@ Node 代表数据面集群中的一个**物理/虚拟计算节点**。
 
 ### 概念
 
-Node 由 Agent 的 Push 控制器自动上报，反映节点的实际状态（地址、资源容量、GPU 数量等）。
+Kubernetes Node 由 Agent Push 控制器上报发现的地址和资源。开发中的 Docker/Raw
+服务 Node 通过认证节点服务接入登记，不表示已发现业务容量或支持执行。
+期望标签（`spec.nodeLabels`）、底层注解（`spec.nodeAnnotations`）、实际观察与
+落实反馈彼此独立。控制面管理员 annotations 与底层 annotations 相互独立；参见
+[节点与资源管理](admin-guide/nodes.md)。
 
 ### 关键属性
 
@@ -151,18 +163,7 @@ status:
 
 ### 管理员标注
 
-管理员可在管理端各 Node 的管理面板中设置由管理端和业务端共同使用的元数据：
-
-- `rlark.io/city` Annotation：管理员维护的物理位置
-- `rlark.io/node-category-{cloud,edge,robot}=true` Annotation：一个或多个节点分类
-- `rlark.io/gpu-model` Annotation：云算力节点的 GPU 型号
-- `rlark.io/device-model` Annotation：端算力和端真机节点的具身设备型号
-
-管理端还提供批量设置：在节点列表中多选节点后，只启用需要修改的字段并应用；未启用字段保持原值，清空已启用字段即删除对应 Annotation。这些业务字段以 Annotation 形式存储在 KCP Node CR 上，Agent 刷新 Kubernetes 自动发现状态时会保留它们。一个节点可同时属于多个分类，并同时具有 GPU 和具身设备型号。
-
-业务平台的节点总数和集群详情节点列表包含带有 RLark 分类元数据（Annotation）的可用 Worker；旧版 `rlark.io/node-category` 值、旧版分类 Label 及明确上报 GPU 或具身设备资源的未标注节点仍兼容展示。带有 Kubernetes `master` 或 `control-plane` 角色标签的节点仍只在管理平台中展示，不作为业务任务 Worker 统计和展示。
-
-节点详情中的 CPU、内存和 GPU 占用量按已绑定到该节点且未终态 Pod 的 Kubernetes `resources.requests` 汇总，反映调度器已预留资源，不代表 metrics-server 的实时硬件利用率。Node 能力快照只包含节点本地观测：选定的运行时及版本、原生 `hostNetwork` 支持，以及 Kubernetes 扩展资源。每个扩展资源的 `count` 来自 Node capacity，`available` 是 allocatable 减去未终态 Pod 已预留的 requests；它不表示物理设备健康状态。集群级 StorageClass、跨集群路由、服务暴露和远端操作路径不会由 Node 快照声明。磁盘数据单独来自 kubelet Stats Summary：Agent 汇总 nodefs 与独立 imagefs，并在二者指向同一文件系统时避免重复计算。页面展示真实已使用、总量和剩余量，使用率达到 90% 或 kubelet 上报 `DiskPressure=True` 时显示告警。详情页同时列出该节点上的 Worker、所属 Job、角色、IP、资源申请和运行状态。
+管理员以 Annotation 形式在 Node CR 上附加业务元数据 —— 物理位置、一个或多个节点分类、GPU 型号、具身设备型号。这些 Annotation 归管理员所有：Agent 刷新 Kubernetes 自动发现状态时会保留它们，从而把运维意图与发现到的事实分开。键名参考、编辑流程，以及这些元数据如何影响节点可见性与上报资源，参见[节点与资源管理](admin-guide/nodes.md)。
 
 ## 5. Node 暂停调度与恢复调度（Pause Schedule/Resume Schedule）
 
@@ -174,14 +175,7 @@ status:
 
 ### 使用方式
 
-```bash
-# PATCH 切换不可调度状态
-curl -X PATCH "http://localhost:8080/api/v1/rlinf.io/v1alpha1/nodes/gpu-node-01?namespace=default" \
-  -H "Content-Type: application/merge-patch+json" \
-  -d '{ "spec": { "unschedulable": true } }'
-```
-
-Web UI 在节点详情中为每个节点提供“暂停调度/恢复调度”（Pause Schedule/Resume Schedule）按钮。
+暂停与恢复调度是对 Node CR 的 `spec.unschedulable` 字段做 PATCH；可执行命令与运维注意事项见[节点与资源管理](admin-guide/nodes.md)。Web UI 在节点详情中为每个节点提供“暂停调度/恢复调度”（Pause Schedule/Resume Schedule）按钮。
 
 ## 6. Job（训练作业）
 
@@ -283,7 +277,7 @@ status:
 
 Job Controller 调谐完成后：
 - 每个 Task 模板生成一个 Task CR，名称为 `<job-name>-<task-name>`
-- Task 带有 `rlinf.io/job=<job-name>` 标签，可据此查询
+- Task 带有 `rlinf.io/job` 标签（记录 Job name 的摘要）、`rlinf.io/job-name` 注解（可读 name）和 `rlinf.io/job-uid` 标签。查询时按摘要或按 Job UID 构造 selector；Job UID 标识的是单个 Job 实例，因此不会命中同名旧 Job 的 Task。这些 key 出现之前写下的 Task，需要 Job 控制器协调一次、收敛其元数据之后才能被命中。规则见 [API 约定](developer-guide/api-conventions.md)
 - Task 设置 OwnerReference 指向 Job，删除 Job 时级联删除 Task
 
 ## 7. Job 停止/启动
@@ -294,20 +288,15 @@ Job Controller 调谐完成后：
 
 将 Job 的 `spec.suspended` 设为 `true` 会启动有序停止流程，但不删除 Job 资源。RLark 等待 Job 及其所有子 Task 和 Worker 停止期间显示 `Stopping`，完成后进入 `Stopped`。`ArchiveTTL`（默认 5 分钟）后，Archive Controller 会从 kcp 删除 Job CR（归档），持久化后端（PostgreSQL 或 Kubernetes Secret，测试模式）保留完整配置和最终状态；之后通过 `POST /jobs/:name/start` 从持久化后端恢复同名同 spec 的新 CR。
 
-### 工作原理
+停止是一个持久的期望状态开关，而不是边沿触发的命令：它声明 Job 不应处于运行状态，调谐过程会把子 Task 及其工作负载收敛到该状态。重启是相反性质的动作 —— 它不可重复 —— 因此以 Job 层的操作标识承载，只执行一次，而不会在每次调谐时重放。被恢复或重启的对象会获得新的 Kubernetes UID，但保持相同的业务标识，即 Job 名称。
 
-1. **停止**：RLark 删除子 Task CR，等待其底层工作负载清理完成，同时保留 Job CR 和配置；引用的外部 PVC 仍不由 RLark 管理；Pod 级临时 PVC 随 Pod 删除
-2. **归档**：`ArchiveTTL` 后，Archive Controller 从 kcp 删除 Job CR。持久化后端保留完整 Job 记录（spec + status）；删除 Job CR 释放 etcd 和 controller 内存，业务记录仍可查询可恢复
-3. **启动**：`POST /jobs/:name/start` 是统一启动接口。活跃 Job（KCP 有 CR）直接 PATCH `spec.suspended=false`；归档 Job（KCP CR 已删）从持久化后端恢复同名同 spec 的新 CR，并置 `spec.suspended=false`。新 CR 的 Kubernetes UID 会变化，但业务标识（name）不变。当 Task 模板选中的全部节点都位于 Offline、Cordoned、Draining 或 Delisted 集群，或都不属于任何集群时，启动会以 `409 Conflict` 拒绝。同样的校验适用于把 `spec.suspended` 从 `true` 改为 `false` 的更新和 patch（包括重启），调用方会立即得到错误，而不是让 Job 一直停留在 Pending。创建即运行的 Job（`spec.suspended: false`）也执行相同校验；以 `spec.suspended: true` 创建的 Job 只是模板，允许创建
-4. **重启**：Job controller 将 restart annotation 视为 Job 层操作标识，删除当前 Task 对象，等待每个 Agent-owned cleanup finalizer 完成 Runtime cleanup，再按模板创建具有新 Kubernetes UID 的 Task 对象；Agent 本身不解释 restart annotation。引用的外部 PVC 不受影响，Pod 级临时 PVC 会替换；`Succeeded` 和 `Failed` Job 都会按模板开始一轮新运行
-5. **删除**：先执行停止并等待完成，再删除 Job 和子 Task；RLark 不会删除引用的外部 PVC 和 hostPath 数据，Pod 级临时 PVC 随 Pod 删除；持久化后端记录同步删除（PostgreSQL 行或 Secret）
+归档把 Job 的业务记录与其管理 API 对象分开。`ArchiveTTL` 之后删除 Job CR 可释放 etcd 和 controller 内存，而持久化后端保留完整记录，使 Job 仍可查询、可恢复。
 
-### 关键特性
+存储归属遵循同样的划分。RLark 从不管理通过 `persistentVolumeClaim.claimName` 引用的 PVC，也不管理 hostPath 数据；其生命周期由管理员负责，后续 Task 可以引用同一个 claim 并看到相同数据。Pod 级 `ephemeral.volumeClaimTemplate` claim 由 Kubernetes 随每个 Pod 创建和删除，因此不会在停止、重启或删除后保留。
 
-- **外部持久存储**：停止、重启和删除不会管理通过 `persistentVolumeClaim.claimName` 引用的 PVC；其生命周期由管理员负责
-- **引用 claim**：新 Task 可显式引用同一个已有 PVC。Pod 级 `ephemeral.volumeClaimTemplate` PVC 不同，由 Kubernetes 随 Pod 创建和删除
-- **统一启动接口**：`POST /jobs/:name/start` 同时支持活跃和归档 Job；前端调用时无需感知 Job 是否在 kcp 中
-- **Web UI 集成**：Web UI 提供停止、启动、重启和删除操作，并根据生命周期状态控制可用性
+当 Task 模板选中的节点当前都无法接收工作负载时，启动 Job 会被拒绝，调用方会立即得到结果，而不是留下一个卡在 `Pending` 的 Job。以 `spec.suspended: true` 创建的 Job 只是模板，不执行该校验即被接受。
+
+用户可见的操作、状态、存储注意事项和等价 API，参见 [Job 管理](user-guide/jobs.md)。
 
 停止 Workflow 时，RLark 不会删除当前运行的 Job，而是原地保留：仍然活跃的 Job 会被下传 `spec.suspended: true` 并就地停止；已经进入 `Succeeded` 或 `Failed` 的 Job 保留自身结果，不会被改写。Workflow 在其拥有的全部 Job 停稳之前都显示 `Stopping`，停稳后才进入 `Stopped`。恢复 Workflow 会重新派发 DAG，并把存活的 Job 按模板协调回去，从而撤销挂起；已经完成的 Job 不会重跑。Stopped 的 Job 同样会被归档，`ArchiveTTL`（默认 5 分钟）过后其 CR 会从 kcp 删除，此后恢复 Workflow 会按模板重新创建它们。
 
@@ -328,7 +317,12 @@ metadata:
   name: ppo-cartpole-v1-actor-head
   namespace: agent-beijing
   labels:
-    rlinf.io/job: ppo-cartpole-v1
+    # 标签保存 Job name 的摘要，可读的 name 在注解中。
+    # 此处的值就是 "ppo-cartpole-v1" 的摘要，可以重新计算并比对
+    rlinf.io/job: sha256.5a188f5d26a67bedd7b6a6cfb0225f20
+    rlinf.io/job-uid: 3f0a7c1e-9b42-4d8a-9f3b-2c6d5e1a7b04
+  annotations:
+    rlinf.io/job-name: ppo-cartpole-v1
 spec:
   role: Actor
   placement:
@@ -422,7 +416,7 @@ Pod CR 是数据面 Pod 的**控制面镜像**，由 Agent 的 Push 控制器上
 
 当数据面集群中创建了 Pod 后，Agent 的 Pod Push 控制器会将 Pod 信息上报到控制面，创建对应的 Pod CR。Pod CR 包含 Pod 的标识信息（名称、所属 Task）和运行状态（IP、节点、阶段）。
 
-当本地数据面 Pod 不存在后，对应的管理面 Pod CR 会被清理。这同样适用于尚未携带本地 Pod UID 标签的旧版（legacy）Pod CR：Agent 会先将该 Pod 标记为陈旧（`Unknown`），并在配置的陈旧 TTL 后删除该 CR。
+当本地数据面 Pod 不存在后，对应的管理面 Pod CR 会被清理。
 
 ### 用途
 
@@ -430,7 +424,7 @@ Pod CR 是数据面 Pod 的**控制面镜像**，由 Agent 的 Push 控制器上
 - **SSH 查找**：Server 的 PodCache 基于 Pod CR 快速定位 Pod 所在 Agent
 - **日志查询**：Gateway 通过 Pod CR 找到 Pod 所在 Agent，转发日志请求
 
-## 9. 资源关系总结
+## 10. 资源关系总结
 
 ```mermaid
 graph TD
@@ -441,42 +435,28 @@ graph TD
     node["Node<br/>(Namespaced)<br/>计算节点信息"]
 ```
 
-## 9. 命名约定
+## 11. 命名约定
 
 | 命名空间前缀 | 含义 | 示例 |
 |-------------|------|------|
 | `agent-` | Agent 的 workspace | `agent-beijing-01` |
 | `rlark-system` | Agent 创建的默认 namespace | `rlark-system` |
-| Label `rlinf.io/job` | Pod/Task 所属 Job | `rlinf.io/job=ppo-cartpole-v1` |
+| Label `rlinf.io/job` | 所属 Job name 的摘要（见 [API 约定](developer-guide/api-conventions.md)） | `rlinf.io/job=sha256.<32 位十六进制>` |
+| Annotation `rlinf.io/job-name` | 所属 Job 的可读 name | `rlinf.io/job-name=ppo-cartpole-v1` |
+| Label `rlinf.io/job-uid` | 所属 Job 的 UID | `rlinf.io/job-uid=3f0a7c1e-9b42-4d8a-9f3b-2c6d5e1a7b04` |
 | Annotation `rlinf.io/ray-role` | Ray 集群角色 | `head` / `worker` |
 
-## 9. Ray 集群集成
+## 12. Ray 集群集成
 
-Ray 配置由版本为 `v1` 的 `rlinf.io/ray` workload 的 `spec.workload.parameters` 承载。worker 使用 `parameters.headTaskName` 引用同一 namespace 中的具体 head Task；Job Controller 还会写入 launcher 使用的派生值 `parameters.totalNodes` 和 `parameters.nodeRankStart`。实现必须验证可信 Job 关系，不能只因名称匹配就信任目标对象。既有 Ray annotation 仅作为实现兼容元数据，不应作为新 Task 的 canonical 声明：
+Ray 是一种 Workload 实现，由版本为 `v1` 的 `rlinf.io/ray` workload 类型选中，其配置是承载在 `spec.workload.parameters` 中的类型化 Task 声明：角色、head Task 引用，以及内联的 prepare 和 run 脚本。Job Controller 从 replica 数量派生总节点数与 rank 范围并写入同一组参数，因此 launcher 无需自行推断拓扑。既有 Ray annotation 仅作为兼容元数据保留，不是新 Task 的有效声明。
 
-```yaml
-annotations:
-  rlinf.io/ray-role: "head"          # head | worker
-  rlinf.io/ray-total-nodes: "5"     # 仅 head 需要
-  rlinf.io/ray-head-task-name: "actor-head"  # 仅 worker 需要
-```
+Workload Adapter 拥有所有 Ray 特有的部分 —— launcher 环境、head 发现以及 head Service；而进程监督、工具安装和关闭顺序属于 Runtime 能力，不需要任何 Task 声明。head 发现依据声明的 head Task 解析，而不是依据名称匹配，并且必须先证明存在可信的 Job 关系才会接受该引用。Ray 的平台端口是固定的兼容合同：集群 6379、dashboard 8265、metrics 8080、head SSH 22、worker SSH 2222。Task 与 Job 配置控制角色、replica、head Task、domain 以及 prepare 和 run 脚本；重试次数和端口不是 Task 级配置。
 
-**进程装配与启动流程**：
+关闭顺序以 primary 为先：先停止并等待 Ray launcher 退出，再终止 `sshd` 等辅助进程，因此 Ray 集群不会在 primary 仍在运行时被旁路拆除。
 
-1. Agent 的 Pull 控制器解析 `rlinf.io/ray/v1`，并严格解码 `role`、`headTaskName`、`prepare.inline` 和 `run.inline`
-2. Workload Adapter 只将 `ray-launcher` 声明为 required primary process，SSH Environment Handler 将 `sshd` 声明为 optional auxiliary process。Tools 安装与 supervisor 是 Runtime 强制能力，不需要 Task 或 Adapter 声明。如果 workload unit 没有声明 primary，assembler 会补充 `/rlark-tools/rlark-tools idle`。SSH 故障不会停止 Task：首次启动失败会使 SSH 不可用，非零退出会获得有限次数的重启尝试；重启启动失败或耗尽尝试后 SSH 同样保持不可用。Network 和 TensorBoard 仍是独立管理的 Environment 功能。
-3. Binder 的 Runtime workload assembler 安装 `rlark-tools`，写入归当前 Task incarnation 所有的 supervisor ConfigMap，并把 main container 入口改为 `rlark-tools supervisor`。supervisor 将 `ray-launcher` 与 `sshd` 作为独立 OS 子进程运行；RLark 自有的 Ray 编排不再使用挂载的 shell 脚本。
-4. Adapter 消费 canonical workload 参数并注入 launcher 环境，包括总节点数、rank 元数据与 Head Pod IP。具体而言，没有网络配置时，worker 的 `parameters.headTaskName` 会转换为同一 namespace 中的 Head Service DNS 名称；声明 Network Environment 时则转换为 `<headTaskName>-0.rlark-domain`。后一种情况下 Adapter 还会启用 launcher 内置的网络屏障：执行 prepare script 前，Head 等待自身 `.rlark-domain` 名称可解析，Worker 等待 Head 虚拟域名可解析；取消操作会终止等待。该 Go 实现替代了已不再生效的外部 `WAIT_NETWORK_SCRIPT` 兼容 hook。这些值不以兼容 annotation 为来源。
-5. Head 节点创建属于当前 Task incarnation 的 Service（暴露 6379/8265/8080 端口）。RLark拥有的Service字段发生漂移时使用删除后重建的Replace语义，可能短暂中断访问并改变API Server分配的地址或端口；仅有Kubernetes默认值和分配字段不会触发Replace。
-6. `ray-launcher` 在执行 Ray 命令前会确认配置的 Ray CLI 可执行。随后 Worker 解析并等待 Head 后加入集群。Head 等待声明的节点数量并运行 `ray status`；为保持兼容，集群就绪检查失败仍不作为致命错误，但 `ray status` 失败属于致命错误。
+Ray 参数合同、launcher 环境与 head Service 处理，参见 [Ray Kubernetes Workload Adapter 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes/README.md)。进程监督、辅助进程策略与关闭顺序，参见 [Runtime supervision 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes/supervision/README.md)。
 
-supervisor 配置变化会更新 Pod template revision annotation，从而触发 workload rollout。首次迁移 rollout 后，SSH 公钥轮换只更新独立 projection 的 Secret；原始 key bytes 不会写入 supervisor ConfigMap。
-
-关闭顺序以 primary 为先。Pod 终止时，supervisor 先请求 `ray-launcher` 停止并等待它实际退出，此阶段不启动 supervisor 自身的超时；若 primary 卡住，Kubernetes 的 Pod 终止宽限期仍是最终边界。只有 primary 退出后，supervisor 才终止 `sshd` 等已声明 auxiliary，并给予它们最多 15 秒，随后强制结束仍未退出的进程。
-
-Ray 平台端口仍是固定兼容合同：集群 6379、dashboard 8265、metrics 8080、head SSH 22、worker SSH 2222。Task/Job 配置可控制 role、replica（据此派生总节点数与 rank 范围）、head Task、domain、`prepare.inline` 和 `run.inline`。workload image 仍可设置 `RAY_TEMP_DIR` 以及既有的 `RAY_health_check_*` / `RAY_num_heartbeats_timeout` 环境变量。重试次数和端口目前不是 Task 级配置。单独调用 `ray-launcher` 命令时还可指定 Ray、Bash 与 Python binary flag，但内置 Adapter 使用其默认值。
-
-## 14. 对象存储与 PVC
+## 13. 对象存储与 PVC
 
 RLark 通过 Kubernetes 通用临时卷为训练任务挂载远程存储。
 
@@ -513,7 +493,7 @@ workload:
 
 `pvcStorageMap` 和 `pvcSizeGbMap` 不属于 canonical Task Schema。请使用 `ephemeral.volumeClaimTemplate`；升级部署时可能需要删除并重建旧 Task 或 Job。
 
-## 15. 用户认证
+## 14. 用户认证
 
 RLark 使用短期 JWT access token 认证 Web UI 和 API 请求。经验证的 `admin` 与 `user` 角色用于执行粗粒度 API 授权：平台业务操作对两个角色开放，控制面配置和凭据管理仅允许 `admin`。
 
@@ -526,7 +506,7 @@ RLark 使用短期 JWT access token 认证 Web UI 和 API 请求。经验证的 
 
 `user` 可管理 Job、Workflow、Task、Pod、终端会话、SSH 密钥和存储对象，并读取集群、节点、Domain、镜像、StorageClass 和系统配置。节点和 Domain 变更、证书、镜像仓库、系统配置更新、StorageClass 管理以及 Addon 管理要求 `admin`。这是角色级授权，尚未实施逐用户资源所有权隔离，包括 SSH 密钥所有权限制。
 
-## 16. Addon（组件管理）
+## 15. Addon（组件管理）
 
 Addon 是 RLark 的组件管理系统，允许用户在多个数据面集群中安装、配置和管理第三方组件（设备插件、监控代理等）。
 
@@ -536,7 +516,7 @@ Addon 通过三个层次进行管理：
 
 1. **Addon 目录**（`/api/v1/addons`）— 精选的可用 Addon 列表（如 `embodied-runtime-device-plugin`）。每个 Addon 包含 Kubernetes 清单（DaemonSet、ConfigMap、RBAC）和可配置的值。
 2. **Addon CRD**（`rlinf.io/v1alpha1/Addon`）— 代表在特定数据面集群中安装的 Addon 实例的 Kubernetes 风格 CR。Spec 指定 Addon 名称、版本和配置值。
-3. **Addon 控制器**（`../pkg/agent/controllers/addon/pull.go`）— Agent 的 Pull 控制器监听 Addon CR，使用配置的值渲染 Addon 清单，并应用到本地 Kubernetes 集群。
+3. **Addon 控制器** — Agent 的 Pull 控制器监听 Addon CR，使用配置的值渲染 Addon 清单，并应用到本地 Kubernetes 集群。
 
 ### Addon 生命周期
 
@@ -584,7 +564,7 @@ status:
 - **自动应用**：Agent 的 Pull 控制器在 Addon CR 创建或更新时自动应用清单
 - **Mutating Webhook**：Device Plugin 内置 mutating admission webhook，自动向申请 `rlinf.io/device` 的 Pod 注入 `devinit` init 容器，在 Pod 网络命名空间中创建 macvlan，无需手动配置
 
-## 17. Web Terminal（Web 终端）
+## 16. Web Terminal（Web 终端）
 
 Web Terminal 提供从 Web UI 直接交互式访问 Pod 终端的能力。
 
@@ -600,16 +580,9 @@ Web Terminal 允许用户打开任何 RLark 管理的 Pod 的终端会话，无�
 
 ### 工作原理
 
-1. 用户在 Web UI 中点击 Pod 的“终端”按钮，会在浏览器新标签页中打开会话，因此可以同时打开多个 Pod 终端
-2. 新标签页通过 WebSocket 连接到 Gateway 的 `GET /api/v1/rlinf.io/v1alpha1/pods/{name}/terminal`
-3. Gateway 通过 Server 将 WebSocket 连接代理到 Pod 所在的 Agent
-4. Agent 打开 Pod 容器的 exec 会话，流式传输 I/O
-5. 终端会话保持到 WebSocket 关闭
+每个终端会话都运行在单条 WebSocket 上，由 Gateway 经 Server 代理到 Pod 所在的 Agent，Agent 打开容器的 exec 会话并流式传输 I/O。会话在独立的浏览器标签页中打开，因此可以同时为多个 Pod 保持活跃终端，会话存活时长与其 WebSocket 完全一致。由于传输层是纯字节流，Vim 等交互式全屏程序可以正常工作；可打印字符和终端控制键会被转发，而浏览器快捷键与输入法组合输入仍由浏览器处理。Shell 退出会以带退出码的正常关闭上报，使进程退出与传输故障保持可区分。端点合同参见 [API 参考](api/reference.md)；控制台操作流程参见 [Job 管理](user-guide/jobs.md)。
 
-Web Terminal 支持在 macOS Safari 中使用 Vim 等交互式全屏程序。可打印字符和终端控制键会直接传给终端，同时保留浏览器快捷键及输入法组合输入的正常行为。
-Shell 退出（例如执行 `exit`）时，代理链会转发 WebSocket 正常关闭帧；非零退出状态会在页面保留退出码，传输故障则与进程退出明确区分。
-
-## 18. Pod HTTP Proxy（Pod HTTP 代理）
+## 17. Pod HTTP Proxy（Pod HTTP 代理）
 
 Pod HTTP Proxy 允许通过 Server → Agent 代理链直接向 RLark 管理的 Pod 发送 HTTP 请求。
 
@@ -625,21 +598,16 @@ Pod HTTP Proxy 使用户无需知道 Pod 的真实 IP 地址或建立 SSH 隧道
 
 ### 工作原理
 
-1. 客户端向 Gateway 发送 `ANY /api/podproxy/{podName}:{port}/*path` 或 `ANY /api/taskproxy/{taskName}:{port}/*path`
-2. Gateway 将请求转发到 Server
-3. Server 在 Pod 缓存中查找 Pod（通过 Pod 名称或 Task 名称），获取 Pod 的真实 IP 和 Agent ID
-4. Server 构造到目标 Agent 的反向代理，目标为 `0.0.0.0:1`（Agent 的本地服务器）
-5. Agent 收到 `/api/proxy/http://<podIP>:<port>/<path>` 请求，反向代理到 Pod
-6. 响应通过相同链路返回
+请求指定一个 Pod 或一个 Task 加端口。Server 从其 Pod 缓存中把该名称解析为 Pod 的真实地址和归属 Agent，然后通过该 Agent 的隧道把请求反向代理进 Pod。因此调用方无需知道 Pod IP，也不需要任何进入数据面集群的入向路由。代理对 HTTP 方法和负载透明，访问权限由客户端证书的权限决定，而不是由代理本身决定。端点合同参见 [API 参考](api/reference.md)。
 
 ### 关键特性
 
 - **无需 Pod IP**：用户只需 Pod 名称或 Task 名称和端口
-- **双重解析**：支持通过 Pod 名称（`/api/podproxy/`）或 Task 名称（`/api/taskproxy/`）代理
+- **双重解析**：支持通过 Pod 名称或 Task 名称代理
 - **基于证书的访问控制**：访问权限由客户端证书的权限决定
 - **透明代理**：支持所有 HTTP 方法（GET、POST、PUT、DELETE 等）
 
-## 19. TensorBoard Proxy（TensorBoard 代理）
+## 18. TensorBoard Proxy（TensorBoard 代理）
 
 TensorBoard Proxy 提供基于 Web 的训练指标可视化仪表板（损失曲线、标量摘要、直方图等），可直接从 RLark Web UI 访问，无需对外暴露 TensorBoard 端口。
 
@@ -655,13 +623,7 @@ TensorBoard Proxy 提供基于 Web 的训练指标可视化仪表板（损失曲
 
 ### 工作原理
 
-1. `rlinf.io/tensorboard/v1` Environment Handler 在 `parameters.logDir` 非空时将 TensorBoard 声明为可重启的 Kubernetes sidecar；它独立于 Ray supervisor process
-2. Gateway 在 Task 状态响应中注入 `tensorBoardProxy` 字段，指向代理 URL
-3. 用户在 Web UI 中点击 TensorBoard 链接
-4. 浏览器发送请求到 `GET /api/v1/rlinf.io/v1alpha1/tasks/{name}/tensorboard/`
-5. Gateway 通过 KCP API 解析 Task 对应的 Pod，并将请求代理到 Server 的 Pod Proxy
-6. Gateway 重写 HTML/CSS 响应，确保所有资源路径（字体、JS、API 调用）通过代理前缀正常工作
-7. TensorBoard UI 在浏览器中渲染，如同直接访问
+TensorBoard 是显式请求的 Environment，而不是隐式特性：`rlinf.io/tensorboard/v1` Environment Handler 在 `parameters.logDir` 非空时将其声明为可重启的 Kubernetes sidecar，独立于任何 Ray supervisor process。Gateway 在 Task 状态响应中公布生成的代理 URL，并通过 Pod HTTP Proxy 链路提供该仪表板，同时重写页面与静态资源路径，使 UI 在代理前缀下正常工作。因此 6006 端口始终保持在 Pod 内部。端点合同参见 [API 参考](api/reference.md)。
 
 ### 关键特性
 
@@ -678,19 +640,19 @@ environments:
       logDir: /data/tensorboard
 ```
 
-## 20. SSH 密钥管理
+## 19. SSH 密钥管理
 
 SSH 密钥管理允许用户通过 API 或 Web UI 上传 SSH 公钥。已登记的密钥用于以对应用户名认证到 RLark SSH 堡垒机。workload SSH 通过 `rlinf.io/ssh/v1` 声明，其 `parameters.authorizedKeys` 数组是公钥认证配置，可保留在 Agent 本地 execution snapshot 中，但不会进入 portable Plan 或远程 workload transport。
 
 ### 概念
 
-密钥按用户名存储在控制平面命名空间的 Kubernetes Secret（`rlark-ssh-user-keys`）中。SSH Server 会验证客户端密钥是否登记在当前 SSH 用户名下。当前实现**没有**检查该用户是否获准访问某个 Pod，即堡垒机认证通过后不存在按用户或按 Pod 的授权策略。创建 Job 时选择密钥与堡垒机授权是两件独立的事：前者只是把公钥写入生成的工作负载配置。
+注册公钥属于核心安全存储。已配置数据库的 Server 导入旧 Secret，Gateway 启用 `--core-security` 后使用该服务；Secret 模式仍用于兼容。SSH Server 验证当前用户名及公钥，但未实现按个人或 Pod 授权。为 Job 选择公钥是独立行为，只向工作负载配置写入公钥材料。接口及切换流程见 [API 参考](api/reference.md)和[升级指南](admin-guide/upgrade.md)。
 
 ### API
 
 - `GET /api/v1/ssh-user-keys` — 列出所有 SSH 密钥（可按用户过滤）
 - `POST /api/v1/ssh-user-keys` — 为用户添加新的 SSH 公钥
-- `DELETE /api/v1/ssh-user-keys/:id` — 按索引删除密钥
+- `DELETE /api/v1/ssh-user-keys/:id` — 使用后端对应的标识删除密钥，见 [API 参考](api/reference.md)
 
 ### 关键特性
 
@@ -699,3 +661,6 @@ SSH 密钥管理允许用户通过 API 或 Web UI 上传 SSH 公钥。已登记�
 - **冲突检测**：重复密钥会被检测并返回 409 响应
 - **写入重试**：API 在写入冲突时自动重试（最多 5 次）
 - **密钥验证**：使用 `golang.org/x/crypto/ssh` 在存储前验证公钥格式
+## UniversalPod
+
+UniversalPod 是控制面从 Task 生成的、绑定单节点的期望容器组。即使含有多个容器，一个组仍是一个执行实例。Task UID 标识所属对象实例；节点业务身份和 UID 标识绑定；运行 ID 和版本用于隔离运行及期望定义。Pod 仍是观测实例资源，不承载期望定义。这是控制面持久化预览，不代表 Docker 执行支持。能力边界见 [API 参考](api/reference.md)。

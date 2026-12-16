@@ -6,18 +6,16 @@ import { readStyles } from "./read-styles.mjs";
 const readSource = (path) =>
   readFile(new URL(`../src/${path}`, import.meta.url), "utf8");
 
-const [styles, domains, workflows, registries, sshKeys, addons] =
-  await Promise.all([
-    readStyles(),
-    readSource("pages/Domains.tsx"),
-    readSource("pages/Workflows.tsx"),
-    readSource("pages/ImageRegistries.tsx"),
-    readSource("pages/SSHKeys.tsx"),
-    readSource("admin/Addons.tsx"),
-  ]);
+const [styles, domains, registries, sshKeys, addons] = await Promise.all([
+  readStyles(),
+  readSource("pages/Domains.tsx"),
+  readSource("pages/ImageRegistries.tsx"),
+  readSource("pages/SSHKeys.tsx"),
+  readSource("admin/Addons.tsx"),
+]);
 
 test("resource table action columns use the shared compact layout", () => {
-  for (const source of [domains, workflows, registries, sshKeys]) {
+  for (const source of [domains, registries, sshKeys]) {
     assert.match(source, /className="table-actions-col"/);
     assert.match(source, /className="row-actions"/);
     assert.match(

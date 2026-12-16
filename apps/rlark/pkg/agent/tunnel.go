@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"net"
 	"net/http"
@@ -18,6 +19,9 @@ func (a *Agent) runTunnel(ctx context.Context, role string) error {
 
 func (a *Agent) runRegistrationTunnel(ctx context.Context, role string, registered func()) error {
 	logger := log.FromContext(ctx)
+	m.incTunnelActive(role)
+	defer m.decTunnelActive(role)
+
 	auth := func(proto, address string) bool {
 		return true
 	}
@@ -35,9 +39,13 @@ func (a *Agent) runRegistrationTunnel(ctx context.Context, role string, register
 	connect := func() error {
 		startedAt := time.Now()
 		ws, _, err := a.serverClient.DialWebsocket(ctx, header)
+		elapsed := time.Since(startedAt).Seconds()
 		if err != nil {
+			status := "error"
+			m.incTunnelConnect(role, status, elapsed)
 			return err
 		}
+		m.incTunnelConnect(role, "success", elapsed)
 		defer func() { _ = ws.Close() }()
 		// Serve can block in mux.AcceptStream, and session construction can
 		// block in the control handshake. Context cancellation alone cannot
@@ -64,12 +72,13 @@ func (a *Agent) runRegistrationTunnel(ctx context.Context, role string, register
 		_, err = session.Serve(sessCtx)
 		stage, duration := session.Diagnostics()
 		logger.Info("tunnel session ended", "role", role, "duration", duration, "stage", stage)
-		_ = startedAt
 		return err
 	}
 
 	for {
-		if err := connect(); err != nil {
+		err := connect()
+		if err != nil {
+			m.incTunnelReconnect(role, classifyTunnelError(err, ctx))
 			logger.Error(err, "tunnel connection error")
 		}
 		select {
@@ -78,4 +87,15 @@ func (a *Agent) runRegistrationTunnel(ctx context.Context, role string, register
 		case <-time.After(time.Duration(4_000+rand.Intn(2_001)) * time.Millisecond):
 		}
 	}
+}
+
+// classifyTunnelError maps a tunnel reconnect error to a closed-set reason label.
+func classifyTunnelError(err error, ctx context.Context) string {
+	if ctx.Err() != nil {
+		return ReasonContextCanceled
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ReasonContextCanceled
+	}
+	return ReasonSessionClosed
 }

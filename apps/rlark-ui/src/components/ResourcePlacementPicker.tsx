@@ -323,27 +323,32 @@ export function ResourcePlacementPicker({
       resourceOptions[0];
 
     setSelectedOptionId(matchingOption.id);
-    if (selectedNames.size > 0) {
-      const matchingNames = matchingOption.resources
-        .filter(
-          (resource) =>
-            isAvailable(resource) &&
-            (!resource.configured || resource.free >= resourceAmount),
-        )
-        .map((resource) => resource.node.metadata.name);
-      const restoresAutomaticMode =
-        matchingNames.length > 0 &&
-        matchingNames.every((name) => selectedNames.has(name)) &&
-        selectedNames.size === matchingNames.length;
-      const restoredMode =
-        placementMode ?? (restoresAutomaticMode ? "model" : "manual");
-      setMode(restoredMode);
-      onPlacementModeChange?.(restoredMode);
-      if (restoredMode === "manual") {
-        setSelected(
-          new Set(matchingNames.filter((name) => selectedNames.has(name))),
-        );
-      }
+    const matchingNames = matchingOption.resources
+      .filter(
+        (resource) =>
+          isAvailable(resource) &&
+          (!resource.configured || resource.free >= resourceAmount),
+      )
+      .map((resource) => resource.node.metadata.name);
+    // 「自动选择」与「指定节点」写出的 nodeSelector 完全相同，CR 无法区分两者，
+    // 所以调度方式必须以任务上持久化的 placementMode 为准。只有没有这条记录的
+    // 历史任务才退回推断，而推断本身是有歧义的：选中节点恰好等于当前全部可用
+    // 节点时无法判断用户当初是手选了全部，还是让系统自动选。
+    const restoresAutomaticMode =
+      selectedNames.size > 0 &&
+      matchingNames.length > 0 &&
+      matchingNames.every((name) => selectedNames.has(name)) &&
+      selectedNames.size === matchingNames.length;
+    const restoredMode =
+      placementMode ?? (restoresAutomaticMode ? "model" : "manual");
+    setMode(restoredMode);
+    onPlacementModeChange?.(restoredMode);
+    // 指定节点时必须回填已选节点。这一步不能被「选中集合为空」挡住：节点可能
+    // 已被裁剪或下线，此时仍要保留用户选择的调度方式。
+    if (restoredMode === "manual") {
+      setSelected(
+        new Set(matchingNames.filter((name) => selectedNames.has(name))),
+      );
     }
     if (matchingOption.resources.every((resource) => !resource.configured)) {
       setResourceAmount(0);

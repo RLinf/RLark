@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +21,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
+	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
 // pushPodReconciler watches local K8s Pods and reports their info to management Pod CRs.
@@ -27,7 +31,12 @@ type pushPodReconciler struct {
 
 // Reconcile reconciles the resource.
 func (r *pushPodReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	logger := log.FromContext(ctx).WithValues("pod", req.NamespacedName)
+	logger := log.FromContext(ctx).WithValues(
+		"controller", "pod",
+		"resource", "Pod",
+		"namespace", req.Namespace,
+		"name", req.Name,
+	)
 	for _, uid := range r.c.pendingDeleteUIDs(req.NamespacedName) {
 		if _, err := r.deleteManagementPod(ctx, logger, uid); err != nil {
 			return reconcile.Result{}, err
@@ -131,9 +140,7 @@ func validateManagementPodIdentity(existing, desired *rlarkv1alpha1.Pod) error {
 	checks := []struct{ name, got, want string }{
 		{"object name", existing.Name, desired.Name},
 		{"local Pod UID", existing.Labels[rlarkv1alpha1.PodLabelLocalPodUID], desired.Labels[rlarkv1alpha1.PodLabelLocalPodUID]},
-		{"local Pod name", existing.Labels[rlarkv1alpha1.PodLabelLocalPodName], desired.Labels[rlarkv1alpha1.PodLabelLocalPodName]},
 		{"local Pod namespace", existing.Labels[rlarkv1alpha1.PodLabelLocalPodNamespace], desired.Labels[rlarkv1alpha1.PodLabelLocalPodNamespace]},
-		{"Task name", existing.Labels[rlarkv1alpha1.PodLabelTaskName], desired.Labels[rlarkv1alpha1.PodLabelTaskName]},
 		{"Task UID", existing.Labels[rlarkv1alpha1.PodLabelTaskUID], desired.Labels[rlarkv1alpha1.PodLabelTaskUID]},
 		{"agent scope", existing.Labels[rlarkv1alpha1.PodLabelAgentScope], desired.Labels[rlarkv1alpha1.PodLabelAgentScope]},
 		{"spec local Pod name", existing.Spec.PodName, desired.Spec.PodName},
@@ -141,6 +148,12 @@ func validateManagementPodIdentity(existing, desired *rlarkv1alpha1.Pod) error {
 		{"spec Task name", existing.Spec.TaskName, desired.Spec.TaskName},
 		{"spec Task namespace", existing.Spec.TaskNamespace, desired.Spec.TaskNamespace},
 	}
+	// The name labels are deliberately absent. They hold a digest of a name
+	// whose stored form changed, so an object written before the change carries
+	// the name verbatim while the desired object carries its digest. Comparing
+	// them would report a conflict for every such object and stop the agent from
+	// ever updating it again. The same names are compared through the spec
+	// fields above, which are authoritative and were never rewritten.
 	for _, check := range checks {
 		if check.got != "" && check.want != "" && check.got != check.want {
 			return apierrors.NewConflict(rlarkv1alpha1.Resource("pods"), existing.Name, fmt.Errorf("%s is %q, not %q", check.name, check.got, check.want))
@@ -151,6 +164,46 @@ func validateManagementPodIdentity(existing, desired *rlarkv1alpha1.Pod) error {
 		return apierrors.NewConflict(rlarkv1alpha1.Resource("pods"), existing.Name, fmt.Errorf("controller owner does not match reporting Task"))
 	}
 	return nil
+}
+
+// extractAliases extracts aliases from a K8s Pod.
+func extractAliases(k8sPod *corev1.Pod) []string {
+	annotation := k8sPod.Annotations[rlarkv1alpha1.PodAliasesAnnotation]
+	if annotation == "" {
+		return nil
+	}
+	var aliases []string
+	for _, alias := range strings.Split(annotation, ",") {
+		if alias = strings.TrimSpace(alias); alias != "" {
+			aliases = append(aliases, alias)
+		}
+	}
+	return aliases
+}
+
+func extractInstanceIndex(pod *corev1.Pod) string {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil {
+		return ""
+	}
+	var value string
+	switch {
+	case owner.APIVersion == appsv1.SchemeGroupVersion.String() && owner.Kind == "StatefulSet":
+		value = pod.Labels[appsv1.PodIndexLabel]
+		// Older Kubernetes versions omit the index label; StatefulSet Pod names end in the ordinal.
+		if value == "" && strings.HasPrefix(pod.Name, owner.Name+"-") {
+			value = strings.TrimPrefix(pod.Name, owner.Name+"-")
+		}
+	case owner.APIVersion == batchv1.SchemeGroupVersion.String() && owner.Kind == "Job":
+		value = pod.Annotations[batchv1.JobCompletionIndexAnnotation]
+	default:
+		return ""
+	}
+	index, err := strconv.ParseUint(value, 10, 31)
+	if err != nil {
+		return ""
+	}
+	return strconv.FormatUint(index, 10)
 }
 
 func (r *pushPodReconciler) buildRLarkPodFromK8sPod(ctx context.Context, k8sPod *corev1.Pod, taskName, taskNamespace, taskUID string) (*rlarkv1alpha1.Pod, error) {
@@ -171,6 +224,7 @@ func (r *pushPodReconciler) buildRLarkPodFromK8sPod(ctx context.Context, k8sPod 
 		TaskName:      taskName,
 		PodNamespace:  k8sPod.Namespace,
 		PodName:       k8sPod.Name,
+		Aliases:       extractAliases(k8sPod),
 	}
 	// Domain is read from pod annotation set by task pull controller
 	if domain := k8sPod.Annotations["rlark.io/management-task-domain"]; domain != "" {
@@ -185,20 +239,34 @@ func (r *pushPodReconciler) buildRLarkPodFromK8sPod(ctx context.Context, k8sPod 
 	}
 
 	// Labels enable lookup by k8s pod name/namespace (e.g. for deletion when only the
-	// pod name is available, not the UID).
+	// pod name is available, not the UID). Names can be longer than a label value
+	// allows, so name-derived values are recorded through utils.ParentLabelValue;
+	// the exact names stay in the Pod spec and, in the same shape every other
+	// resource uses, in the annotation paired with each name label.
 	labels := map[string]string{
-		rlarkv1alpha1.PodLabelLocalPodName:      k8sPod.Name,
+		rlarkv1alpha1.PodLabelLocalPodName:      utils.ParentLabelValue(k8sPod.Name),
 		rlarkv1alpha1.PodLabelLocalPodNamespace: k8sPod.Namespace,
 		rlarkv1alpha1.PodLabelLocalPodUID:       string(k8sPod.UID),
-		rlarkv1alpha1.PodLabelTaskName:          taskName,
+		rlarkv1alpha1.PodLabelTaskName:          utils.ParentLabelValue(taskName),
 		rlarkv1alpha1.PodLabelTaskUID:           taskUID,
 		rlarkv1alpha1.PodLabelAgentScope:        r.c.ManagementNamespace,
 	}
+	annotations := map[string]string{
+		utils.ParentNameAnnotation(rlarkv1alpha1.PodLabelLocalPodName): k8sPod.Name,
+		utils.ParentNameAnnotation(rlarkv1alpha1.PodLabelTaskName):     taskName,
+	}
+	if podSpec.Domain != "" {
+		annotations[utils.ParentNameAnnotation(rlarkv1alpha1.PodLabelDomain)] = podSpec.Domain
+	}
+	if index := extractInstanceIndex(k8sPod); index != "" {
+		labels[rlarkv1alpha1.PodLabelInstanceIndex] = index
+	}
 	mgmtPod := &rlarkv1alpha1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      string(k8sPod.UID),
-			Namespace: r.c.ManagementNamespace,
-			Labels:    labels,
+			Name:        string(k8sPod.UID),
+			Namespace:   r.c.ManagementNamespace,
+			Labels:      labels,
+			Annotations: annotations,
 		},
 		Spec:   podSpec,
 		Status: podStatus,
@@ -298,7 +366,7 @@ func (r *pushPodReconciler) deleteManagementPod(ctx context.Context, logger logr
 		return reconcile.Result{}, nil
 	}
 	if err := r.c.ManagementClient.Delete(ctx, &candidate); err != nil && client.IgnoreNotFound(err) != nil {
-		logger.Error(err, "failed to delete management Pod", "managementPod", candidate.Name)
+		logger.Error(err, "failed to delete management Pod", "managementPodName", candidate.Name)
 		return reconcile.Result{}, err
 	}
 	return reconcile.Result{}, nil
@@ -326,6 +394,7 @@ var podManagedLabelKeys = []string{
 	rlarkv1alpha1.PodLabelLocalPodNamespace,
 	rlarkv1alpha1.PodLabelLocalPodUID,
 	rlarkv1alpha1.PodLabelAgentScope,
+	rlarkv1alpha1.PodLabelInstanceIndex,
 }
 
 func convergeMetadata(existing, managed map[string]string, managedKeys []string) map[string]string {

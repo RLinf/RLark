@@ -2,17 +2,21 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
 )
 
 const (
@@ -34,7 +38,7 @@ const (
 	nodeUnmanagedConfirmationWindow = nodeOfflineSweepInterval
 	// nodeStaleSinceAnnotation records when the sweeper first observed the CR
 	// as stale. The push reconciler drops it when the Node is managed again.
-	nodeStaleSinceAnnotation = "rlark.io/stale-since"
+	nodeStaleSinceAnnotation = nodemetadata.StaleSince
 )
 
 // OfflineSweeper deletes management Node CRs whose local Kubernetes Node no
@@ -90,6 +94,10 @@ func (s *OfflineSweeper) Start(ctx context.Context) error {
 func (s *OfflineSweeper) NeedLeaderElection() bool { return true }
 
 func (s *OfflineSweeper) Sweep(ctx context.Context) error {
+	scope, err := s.discoveryScope(ctx)
+	if err != nil {
+		return err
+	}
 	var nodes rlarkv1alpha1.NodeList
 	opts := &client.ListOptions{Namespace: s.c.ManagementNamespace}
 	client.MatchingLabels{rlarkv1alpha1.LabelAgentType: s.c.AgentType}.ApplyToList(opts)
@@ -100,7 +108,12 @@ func (s *OfflineSweeper) Sweep(ctx context.Context) error {
 	var errs []error
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		logger := log.FromContext(ctx).WithValues("node", client.ObjectKeyFromObject(node))
+		logger := log.FromContext(ctx).WithValues(
+			"controller", "node",
+			"resource", "Node",
+			"namespace", node.Namespace,
+			"name", node.Name,
+		)
 
 		if !node.DeletionTimestamp.IsZero() {
 			// Deletion is already in progress. Finalizers are owned by other
@@ -111,11 +124,20 @@ func (s *OfflineSweeper) Sweep(ctx context.Context) error {
 			logger.V(1).Info("skipping management Node CR without an agent-reported Kubernetes node UID")
 			continue
 		}
+		if err := nodemetadata.ValidateKubernetesScope(node, scope); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 
 		var local corev1.Node
 		err := s.c.LocalKubeClient.Get(ctx, client.ObjectKey{Name: node.Name}, &local)
 		switch {
 		case err == nil:
+			if local.UID != node.Status.KubernetesNodeUID {
+				// A name match is not proof that this is the reported instance.
+				// Discovery must resolve the replacement before cleanup proceeds.
+				continue
+			}
 			if local.Labels[nodeEnabledLabel] == "true" {
 				s.clearStaleMarker(ctx, logger, node)
 				continue
@@ -164,12 +186,8 @@ func (s *OfflineSweeper) requestDeletion(ctx context.Context, logger logr.Logger
 }
 
 func (s *OfflineSweeper) markStale(ctx context.Context, logger logr.Logger, node *rlarkv1alpha1.Node, now time.Time, reason string) {
-	original := node.DeepCopy()
-	if node.Annotations == nil {
-		node.Annotations = map[string]string{}
-	}
-	node.Annotations[nodeStaleSinceAnnotation] = now.UTC().Format(time.RFC3339Nano)
-	if err := s.c.ManagementClient.Patch(ctx, node, client.MergeFrom(original)); err != nil {
+	value := now.UTC().Format(time.RFC3339Nano)
+	if err := s.patchStaleMarker(ctx, node, &value); err != nil {
 		logger.Error(err, "mark management Node CR as stale")
 		return
 	}
@@ -180,11 +198,20 @@ func (s *OfflineSweeper) clearStaleMarker(ctx context.Context, logger logr.Logge
 	if node.Annotations[nodeStaleSinceAnnotation] == "" {
 		return
 	}
-	original := node.DeepCopy()
-	delete(node.Annotations, nodeStaleSinceAnnotation)
-	if err := s.c.ManagementClient.Patch(ctx, node, client.MergeFrom(original)); err != nil {
+	if err := s.patchStaleMarker(ctx, node, nil); err != nil {
 		logger.Error(err, "clear stale marker on management Node CR")
 	}
+}
+
+func (s *OfflineSweeper) patchStaleMarker(ctx context.Context, node *rlarkv1alpha1.Node, value *string) error {
+	data, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"uid": node.UID, "resourceVersion": node.ResourceVersion,
+		"annotations": map[string]any{nodeStaleSinceAnnotation: value},
+	}})
+	if err != nil {
+		return err
+	}
+	return s.c.ManagementClient.Patch(ctx, node.DeepCopy(), client.RawPatch(types.MergePatchType, data))
 }
 
 // currentlyStale re-reads the CR and confirms that both the identity and the
@@ -198,17 +225,24 @@ func (s *OfflineSweeper) currentlyStale(ctx context.Context, observed *rlarkv1al
 		}
 		return nil, false, err
 	}
-	if current.UID != observed.UID || current.Annotations[nodeStaleSinceAnnotation] != observed.Annotations[nodeStaleSinceAnnotation] {
+	if current.UID != observed.UID || current.Status.KubernetesNodeUID != observed.Status.KubernetesNodeUID || !current.DeletionTimestamp.IsZero() || current.Annotations[nodeStaleSinceAnnotation] != observed.Annotations[nodeStaleSinceAnnotation] {
 		return &current, false, nil
 	}
 	if !s.agentOwns(&current) {
 		return &current, false, nil
 	}
+	scope, err := s.discoveryScope(ctx)
+	if err != nil {
+		return &current, false, err
+	}
+	if err := nodemetadata.ValidateKubernetesScope(&current, scope); err != nil {
+		return &current, false, err
+	}
 
 	var local corev1.Node
-	err := s.c.LocalKubeClient.Get(ctx, client.ObjectKey{Name: current.Name}, &local)
+	err = s.c.LocalKubeClient.Get(ctx, client.ObjectKey{Name: current.Name}, &local)
 	if err == nil {
-		return &current, local.Labels[nodeEnabledLabel] != "true", nil
+		return &current, local.UID == current.Status.KubernetesNodeUID && local.Labels[nodeEnabledLabel] != "true", nil
 	}
 	if client.IgnoreNotFound(err) == nil {
 		return &current, true, nil
@@ -216,12 +250,20 @@ func (s *OfflineSweeper) currentlyStale(ctx context.Context, observed *rlarkv1al
 	return &current, false, err
 }
 
+func (s *OfflineSweeper) discoveryScope(ctx context.Context) (*rlarkv1alpha1.Cluster, error) {
+	var clusters rlarkv1alpha1.ClusterList
+	if err := s.c.ManagementClient.List(ctx, &clusters); err != nil {
+		return nil, err
+	}
+	return nodemetadata.ClusterForNamespace(clusters.Items, s.c.ManagementNamespace)
+}
+
 // deleteNodeCR requests deletion of the management Node CR. Finalizers belong
 // to the controllers that added them and this Agent never clears them. A
 // normal Delete lets each owner run its cleanup contract; a CR that stays in
 // Terminating is surfaced to operators instead of being silently force-deleted.
 func (s *OfflineSweeper) deleteNodeCR(ctx context.Context, logger logr.Logger, node *rlarkv1alpha1.Node, reason string) {
-	if err := s.c.ManagementClient.Delete(ctx, node); err != nil {
+	if err := s.c.ManagementClient.Delete(ctx, node, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &node.UID, ResourceVersion: &node.ResourceVersion}}); err != nil {
 		if client.IgnoreNotFound(err) != nil {
 			logger.Error(err, "failed to delete stale management Node CR")
 		}

@@ -181,16 +181,10 @@ status, err := client.GetStatus(ctx)
 
 ## 节点类别
 
-节点使用 `rlark.io/node-category` 标签标识其类型：
-
-| 类别 | 说明 |
-|------|------|
-| `cloud` | 云端 GPU 计算节点 |
-| `edge` | 带有具身设备的边缘计算节点 |
-| `robot` | 与机械臂绑定的 NUC、工控机或移动机器人的车载计算机 |
-
-!!! note "节点类别筛选"
-    在控制台中使用节点类别标签筛选节点，并在 Job 的 nodeSelector 中针对特定硬件类型。
+测试设备集成时，按[管理员步骤](../admin-guide/nodes.md)配置管理 Node 的规范分类
+annotations，不要把管理描述键当作原生 Node 标签写入。分类键及兼容匹配以
+[API 参考](../api/reference.md)为准。分类选择不证明设备库存或工作负载能力；还需
+验证设备插件上报的扩展资源。
 
 ## 参考材料
 

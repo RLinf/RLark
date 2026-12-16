@@ -280,7 +280,7 @@ func (s *Server) runCommand(ch gossh.Channel, cmd *exec.Cmd, ptyReq *ptyRequestM
 		if errors.As(err, &ee) {
 			exitCode = ee.ExitCode()
 		}
-		log.GetLogger().Info("sshd command exited with error", "err", err, "exitCode", exitCode)
+		log.GetLogger().Info("sshd command exited with error", "error", err, "exitCode", exitCode)
 	} else {
 		log.GetLogger().Info("sshd command exited cleanly")
 	}

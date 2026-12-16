@@ -14,7 +14,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
 )
 
 // This test runs actual controller-runtime cache/list/watch sources against a

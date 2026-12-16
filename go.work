@@ -4,6 +4,8 @@ use (
 	./api
 	./apps/embodied-runtime
 	./apps/rlark
+	./apps/rlark-gateway
+	./apps/rlarkadm
 	./sdks/embodied-runtime-go
 	./sdks/execution-go
 	./test/e2e

@@ -39,14 +39,14 @@ For each node, check:
 - **Online status**: Is the node ready to accept work?
 - **Scheduling status**: Is the node schedulable or cordoned?
 - **GPU count and model**: Does the node have the GPUs your job needs?
-- **Labels**: What labels are applied (e.g., `rlark.io/node-category`, `rlark.io/gpu-model`)?
+- **Descriptions and native labels**: Check category and hardware descriptions separately from observed backend labels; see [Node categories](clusters-nodes.md#node-categories-and-visibility).
 
 Click on a node to see detailed resource usage:
 
 ![Node detail](../images/ui/first-login-node-detail.png)
 
 !!! tip "Record your node selectors"
-    Write down the exact label keys and values you will use as node selectors. For example: `rlark.io/node-category=cloud`, `rlark.io/gpu-model=A100`.
+    Record exact selector keys and values, for example `rlark.io/node-category-cloud=true` and `rlark.io/gpu-model=A100`. These are registered description predicates; ordinary custom keys match observed native labels. See the [matching contract](../api/reference.md#effective-descriptions-and-placement).
 
 ---
 
@@ -141,7 +141,7 @@ Before creating the job, gather the following from your existing RLinf setup:
    | Field | Description |
    |-------|-------------|
    | **Cluster** | Select the cluster for this role |
-   | **Node Selector** | Add labels to target specific nodes (e.g., `rlark.io/gpu-model=A100`) |
+    | **Node Selector** | Match descriptions or observed native labels (e.g., `rlark.io/gpu-model=A100`) |
    | **Selected Nodes** | Must match the expected Worker count for this role |
    | **GPU** | Number of GPUs per Worker |
    | **Image** | Full image path with version tag or digest |

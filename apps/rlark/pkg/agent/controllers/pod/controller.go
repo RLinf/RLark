@@ -2,12 +2,16 @@ package pod
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/client-go/util/workqueue"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -19,8 +23,9 @@ import (
 // Controller manages pod reporting from data-plane to management cluster.
 type Controller struct {
 	base.Controller
-	deleteMu   sync.Mutex
-	deleteUIDs map[types.NamespacedName][]types.UID
+	deleteMu        sync.Mutex
+	deleteUIDs      map[types.NamespacedName][]types.UID
+	signalContainer func(context.Context, *corev1.Pod, string) error
 }
 
 var _ base.Reconciler = (*Controller)(nil)
@@ -30,6 +35,9 @@ func NewPodController(bc base.Controller) *Controller {
 	pc := &Controller{
 		Controller: bc,
 		deleteUIDs: map[types.NamespacedName][]types.UID{},
+	}
+	pc.signalContainer = func(ctx context.Context, pod *corev1.Pod, container string) error {
+		return execContainerSignal(ctx, pc.LocalKubeConfig, pod, container, remotecommand.NewSPDYExecutor)
 	}
 	pc.C = pc
 	return pc
@@ -109,4 +117,21 @@ func (c *Controller) AsDockerPushReconcilers() map[base.DockerResource]base.Dock
 // AsRawPushReconcilers is an exported method.
 func (c *Controller) AsRawPushReconcilers() map[base.RawResource]base.RawReconciler {
 	return nil
+}
+
+// SetupSignalController keeps local container shutdown independent of management Pod reporting.
+func (c *Controller) SetupSignalController(mgr ctrl.Manager, config SignalControllerConfig) error {
+	if !config.Enabled {
+		return nil
+	}
+	if config.OwnerKind.Version == "" || config.OwnerKind.Kind == "" {
+		return fmt.Errorf("container signal controller requires a workload owner kind")
+	}
+	builder := ctrl.NewControllerManagedBy(mgr).
+		For(&corev1.Pod{}).
+		Named("pod-signal")
+	if c.PushMaxConcurrentReconciles > 0 {
+		builder = builder.WithOptions(controller.Options{MaxConcurrentReconciles: c.PushMaxConcurrentReconciles})
+	}
+	return builder.Complete(&signalReconciler{c: c, config: config})
 }

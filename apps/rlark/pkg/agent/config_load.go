@@ -30,7 +30,7 @@ type InputError struct {
 func (e *InputError) Error() string { return e.Message }
 func (e *InputError) Unwrap() error { return e.Cause }
 
-var configPathOptions = map[string]bool{"client-cert": true, "client-key": true, "ca-cert": true, "kubeconfig": true, "kubelet-dir": true, "containerd-socket": true, "nodeserver-unix-socket": true}
+var configPathOptions = map[string]bool{"node-state-dir": true, "client-cert": true, "client-key": true, "ca-cert": true, "kubeconfig": true, "kubelet-dir": true, "containerd-socket": true, "nodeserver-unix-socket": true}
 
 // LoadStartupConfig reuses the registered flag contracts for a strict v1 YAML
 // options map. Explicit CLI wins over file, then compatibility environment/defaults.
@@ -41,7 +41,7 @@ func LoadStartupConfig(path string, cli *pflag.FlagSet) (EffectiveConfig, error)
 	c.SetupFlags(fs)
 	result := EffectiveConfig{Sources: map[string]string{}, Options: map[string]string{}}
 	fs.VisitAll(func(f *pflag.Flag) { result.Sources[f.Name] = "default" })
-	for name, env := range map[string]string{"node-name": "NODE_NAME", "kubeconfig": "KUBECONFIG", "tensorboard-image": "RLARK_TENSORBOARD_IMAGE", "restartable-init-containers": "KUBERNETES_SUPPORT_SIDECAR_FEATURE"} {
+	for name, env := range map[string]string{"node-name": "NODE_NAME", "kubeconfig": "KUBECONFIG", "tensorboard-image": "RLARK_TENSORBOARD_IMAGE", "sidecar-containers": "KUBERNETES_SUPPORT_SIDECAR_FEATURE"} {
 		if os.Getenv(env) != "" {
 			result.Sources[name] = "environment:" + env
 		}
@@ -144,7 +144,7 @@ func LoadStartupConfig(path string, cli *pflag.FlagSet) (EffectiveConfig, error)
 			return EffectiveConfig{}, fmt.Errorf("resolve option %q", name)
 		}
 	}
-	for _, name := range []string{"node-startup", "embedded-node-metrics-bind-address", "tensorboard-image", "restartable-init-containers"} {
+	for _, name := range []string{"node-startup", "embedded-node-metrics-bind-address", "tensorboard-image", "sidecar-containers"} {
 		if result.Sources[name] == "file" || result.Sources[name] == "cli" {
 			if c.Mode != "cluster" {
 				return EffectiveConfig{}, fmt.Errorf("option %q is cluster-only", name)
@@ -156,6 +156,23 @@ func LoadStartupConfig(path string, cli *pflag.FlagSet) (EffectiveConfig, error)
 	}
 	if err := c.Validate(); err != nil {
 		return EffectiveConfig{}, err
+	}
+	if c.RuntimeKind() != "Kubernetes" {
+		for _, name := range []string{"node-name", "kubeconfig", "master", "in-cluster", "image", "tensorboard-image", "sidecar-containers", "containerd-socket", "containerd-namespace", "nodeserver-unix-socket", "rlark-server-ssh-address", "rlark-server-ssh-host-key", "kubelet-dir"} {
+			if result.Sources[name] == "file" || result.Sources[name] == "cli" {
+				return EffectiveConfig{}, fmt.Errorf("option %q is not supported by Docker/Raw node services", name)
+			}
+		}
+		if (result.Sources["image-pull-enabled"] == "file" || result.Sources["image-pull-enabled"] == "cli") && c.ImagePullEnabled {
+			return EffectiveConfig{}, fmt.Errorf("image pre-pull is unsupported by node services")
+		}
+		c.ImagePullEnabled = false
+	} else {
+		for _, name := range []string{"node-state-dir", "docker-endpoint"} {
+			if result.Sources[name] == "file" || result.Sources[name] == "cli" {
+				return EffectiveConfig{}, fmt.Errorf("option %q is Docker/Raw service-only", name)
+			}
+		}
 	}
 	fs.VisitAll(func(f *pflag.Flag) {
 		value := f.Value.String()

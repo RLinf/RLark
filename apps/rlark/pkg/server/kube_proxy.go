@@ -48,7 +48,7 @@ func (p *KubeProxy) GetHandler() http.Handler {
 		req.Host = p.apiServer.Host
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		logger.Error(nil, "KubeProxy error", "err", err)
+		logger.Error(err, "KubeProxy error")
 		http.Error(w, "KubeProxy error: "+err.Error(), http.StatusBadGateway)
 	}
 	return proxy

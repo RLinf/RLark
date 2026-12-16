@@ -90,7 +90,10 @@ func (r *Reconciler) mapNodeToTasks(ctx context.Context, obj client.Object) []re
 		// A failed mapping would silently lose the wakeup. Log it and rely on
 		// the periodic freshness resync as the bounded fallback.
 		log.FromContext(ctx).Error(err, "failed to map Node to observing Tasks",
-			"node", node.Namespace+"/"+node.Name)
+			"resource", "Node",
+			"namespace", node.Namespace,
+			"name", node.Name,
+		)
 		return nil
 	}
 

@@ -26,7 +26,24 @@ import (
 //
 // NodeSpec contains only management-owned durable desired state. Agents must not
 // write this section; administrative APIs own Unschedulable and Operations.
+// Runtime-specific identity and operation policy is enforced by administrative
+// APIs and authenticated service/reconciliation logic, not type-dependent CEL.
+// Direct management API writes may save unsupported intent without granting
+// authenticated access or execution support.
 type NodeSpecApplyConfiguration struct {
+	// NodeLabels is the administrator's desired RLark-managed node label set.
+	// Backends apply these labels without adopting unrelated existing labels.
+	// Removing a key releases only labels proven to belong to this contract.
+	// An omitted map with no prior ownership leaves backend labels untouched.
+	// Label syntax and reserved domains are validated by Gateway and backend
+	// reconcilers before effects. Direct management API writes can store invalid
+	// intent, but reconcilers must not apply it. Avoid unbounded map CEL rules.
+	NodeLabels map[string]string `json:"nodeLabels,omitempty"`
+	// NodeAnnotations is durable backend annotation intent, separate from
+	// management metadata.annotations. Only proven-owned keys may be released.
+	// Gateway and reconcilers validate names, reserved domains and the payload
+	// budget before effects; values are unrestricted annotation strings.
+	NodeAnnotations map[string]string `json:"nodeAnnotations,omitempty"`
 	// AgentType is a reserved compatibility field for the Node access form.
 	//
 	// Deprecated: use Runtime.Type for new integrations. This field must remain in
@@ -47,6 +64,34 @@ type NodeSpecApplyConfiguration struct {
 // apply.
 func NodeSpec() *NodeSpecApplyConfiguration {
 	return &NodeSpecApplyConfiguration{}
+}
+
+// WithNodeLabels puts the entries into the NodeLabels field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the NodeLabels field,
+// overwriting an existing map entries in NodeLabels field with the same key.
+func (b *NodeSpecApplyConfiguration) WithNodeLabels(entries map[string]string) *NodeSpecApplyConfiguration {
+	if b.NodeLabels == nil && len(entries) > 0 {
+		b.NodeLabels = make(map[string]string, len(entries))
+	}
+	for k, v := range entries {
+		b.NodeLabels[k] = v
+	}
+	return b
+}
+
+// WithNodeAnnotations puts the entries into the NodeAnnotations field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the NodeAnnotations field,
+// overwriting an existing map entries in NodeAnnotations field with the same key.
+func (b *NodeSpecApplyConfiguration) WithNodeAnnotations(entries map[string]string) *NodeSpecApplyConfiguration {
+	if b.NodeAnnotations == nil && len(entries) > 0 {
+		b.NodeAnnotations = make(map[string]string, len(entries))
+	}
+	for k, v := range entries {
+		b.NodeAnnotations[k] = v
+	}
+	return b
 }
 
 // WithAgentType sets the AgentType field in the declarative configuration to the given value

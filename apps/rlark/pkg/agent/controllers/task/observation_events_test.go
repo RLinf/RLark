@@ -24,8 +24,8 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/observation"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
 )
 
 var trainingGVK = schema.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "TrainingJob"}

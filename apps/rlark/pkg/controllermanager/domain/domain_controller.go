@@ -2,10 +2,12 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -28,7 +30,10 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/configs"
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
+	"github.com/rlinf/rlark/apps/rlark/pkg/server"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -54,12 +59,14 @@ const (
 // Reason codes this reconciler attaches to a classified pass. Closed set: they
 // are used as a metric label.
 const (
-	reasonDomainSynced     = "DomainSynced"
-	reasonPeersDeleted     = "DomainPeersDeleted"
-	reasonPeerWriteFailed  = "DomainPeerWriteFailed"
-	reasonPodListFailed    = "PodListFailed"
-	reasonIPPoolExhausted  = "IPPoolExhausted"
-	reasonTaskLookupFailed = "TaskLookupFailed"
+	reasonDomainSynced        = "DomainSynced"
+	reasonPeersDeleted        = "DomainPeersDeleted"
+	reasonPeerWriteFailed     = "DomainPeerWriteFailed"
+	reasonPolicyBlocked       = "DomainCredentialPolicyBlocked"
+	reasonPodListFailed       = "PodListFailed"
+	reasonIPPoolExhausted     = "IPPoolExhausted"
+	reasonTaskLookupFailed    = "TaskLookupFailed"
+	reasonPodIdentityConflict = rlarkv1alpha1.ConditionReasonPodIdentityConflict
 )
 
 // Reconciler watches Domain and Pod CRs, and generates DomainPeer
@@ -77,10 +84,68 @@ type Reconciler struct {
 	KubeClientConfig configs.KubernetesClientConfig
 	// Server Address
 	ServerAddress string
+	// CredentialSigner permits explicit signing/policy injection in tests.
+	CredentialSigner certSigner
 
 	// Shell classifies the pass, records it, and emits events. The zero value
 	// is silent, so a test may leave it unset.
 	Shell controller.Shell
+}
+
+// Only exclusively configuration failures use paced polling. A joined API or
+// write failure must keep controller-runtime's error backoff semantics.
+func onlyPolicyConfigurationFailures(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !onlyPolicyConfigurationFailures(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if _, ok := err.(*policyConfigurationFailure); ok {
+		return true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return onlyPolicyConfigurationFailures(wrapped.Unwrap())
+	}
+	return false
+}
+
+func (r *Reconciler) peerFailureResult(ctx context.Context, domain *rlarkv1alpha1.Domain, err error) (controller.Result, error) {
+	reason := "PolicyReconcileFailed"
+	configurationOnly := onlyPolicyConfigurationFailures(err)
+	if configurationOnly {
+		var configuration *policyConfigurationFailure
+		if errors.As(err, &configuration) {
+			reason = configuration.reason
+		}
+	}
+	if writeErr := r.setCredentialPolicyCondition(ctx, domain, metav1.ConditionFalse, reason); writeErr != nil {
+		return statusWriteFailure(writeErr), errors.Join(err, writeErr)
+	}
+	if configurationOnly {
+		return controller.Result{
+			Outcome: sharedreconcile.OutcomeBlocked, Reason: reasonPolicyBlocked,
+			Retry: sharedreconcile.RetryDirective{Class: sharedreconcile.RetryTransient, After: time.Minute},
+		}, nil
+	}
+	return controller.Result{Reason: reasonPeerWriteFailed}, err
+}
+
+func (r *Reconciler) setCredentialPolicyCondition(ctx context.Context, domain *rlarkv1alpha1.Domain, status metav1.ConditionStatus, reason string) error {
+	before := domain.DeepCopy()
+	if !sharedreconcile.ApplyConditionMutations(&domain.Status.Conditions, domain.Generation, []sharedreconcile.ConditionMutation{{Condition: metav1.Condition{
+		Type: rlarkv1alpha1.ConditionTypeCredentialPolicyReady, Status: status, Reason: reason,
+		ObservedGeneration: domain.Generation,
+	}}}) {
+		return nil
+	}
+	return r.Status().Patch(ctx, domain, client.MergeFrom(before))
 }
 
 // +kubebuilder:rbac:groups=rlinf.io,resources=domains,verbs=get;list;watch;update;patch
@@ -98,7 +163,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 }
 
 func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controller.Result, error) {
-	logger := log.FromContext(ctx).WithValues("domain", req.Name)
+	if err := ctx.Err(); err != nil {
+		return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+	}
+	logger := log.FromContext(ctx).WithValues(
+		"controller", "domain",
+		"resource", "Domain",
+		"name", req.Name,
+	)
 
 	// 1. Get Domain
 	var domain rlarkv1alpha1.Domain
@@ -140,7 +212,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 		// in the Validated condition, surface it to the user as an event, and
 		// stop reconciling until the Spec changes.
 		logger.Info("invalid CIDR in Domain spec, blocking until the Spec changes",
-			"cidr", domain.Spec.CIDR, "error", err.Error())
+			"cidr", domain.Spec.CIDR, "error", err)
 		r.Shell.Warnf(&domain, domainReasonCIDRInvalid, "Invalid CIDR %q: %v", domain.Spec.CIDR, err)
 		if writeErr := r.markDomainInvalid(ctx, &domain, before, err.Error()); writeErr != nil {
 			return statusWriteFailure(writeErr), writeErr
@@ -158,12 +230,59 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 		logger.Error(err, "failed to list Pods")
 		return controller.Result{Reason: reasonPodListFailed}, err
 	}
+	// Cache/list ordering is not an authority for choosing a replacement Pod.
+	// Reject overlapping routable reports for the same local Pod identity before
+	// committing allocations or routes. Terminating reports retain peer lifetime,
+	// but do not compete with a replacement for an address.
+	sort.Slice(podList.Items, func(i, j int) bool {
+		a, b := podList.Items[i], podList.Items[j]
+		if a.Namespace != b.Namespace {
+			return a.Namespace < b.Namespace
+		}
+		return a.Name < b.Name
+	})
+	activeIdentities := make(map[string]string)
+	for _, pod := range podList.Items {
+		if pod.Spec.Domain != domain.Name || !routableDomainPod(&pod) {
+			continue
+		}
+		key := pod.Namespace + "/" + pod.Spec.PodNamespace + "/" + pod.Spec.PodName
+		if previous := activeIdentities[key]; previous != "" {
+			conflict := fmt.Errorf("ambiguous active Pod reports for %s: %s and %s", key, previous, pod.Name)
+			// Ambiguous routing must not freeze independent security policy.
+			// Keep every existing route and allocation; only maintain credentials
+			// and policy for namespaces represented in this snapshot.
+			signer := r.CredentialSigner
+			if signer == nil {
+				signer = newSigner(r)
+			}
+			var namespaces []string
+			retained := make(map[string]bool)
+			for _, report := range podList.Items {
+				if report.Spec.Domain == domain.Name && !retained[report.Namespace] {
+					namespaces = append(namespaces, report.Namespace)
+					retained[report.Namespace] = true
+				}
+			}
+			policyErr := r.reconcileDomainPeers(ctx, logger, &domain, namespaces, nil, signer, ippool.PrefixLength(), retained)
+			// Shell.Run drops Result on error, so publish the blocking state
+			// explicitly even when independent policy maintenance succeeded.
+			if writeErr := r.setCredentialPolicyCondition(ctx, &domain, metav1.ConditionFalse, rlarkv1alpha1.ConditionReasonPodIdentityConflict); writeErr != nil {
+				return statusWriteFailure(writeErr), errors.Join(conflict, policyErr, writeErr)
+			}
+			return controller.Result{Reason: reasonPodIdentityConflict}, errors.Join(conflict, policyErr)
+		}
+		activeIdentities[key] = pod.Name
+	}
 
 	// 3. Generate IP Allocation Map for the domain.
 	// Keep the first allocation per pod key so that a pod reclaims its original
 	// IP after a restart (later duplicate records are ignored).
 	oldIPAllocMap := make(map[string]rlarkv1alpha1.DomainIPAllocation)
 	for _, ipAlloc := range domain.Status.IPAllocations {
+		if !ippool.ContainsUsable(ipAlloc.IP) {
+			continue
+		}
 		if _, exists := oldIPAllocMap[ipAlloc.Pod]; !exists {
 			oldIPAllocMap[ipAlloc.Pod] = ipAlloc
 		}
@@ -193,14 +312,13 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 		// are identity, not observed state, so they stay usable for an
 		// allocation retained from an earlier pass whose Pod has since gone
 		// terminal.
-		podTaskRefs[pod.Namespace+"/"+pod.Spec.PodNamespace+"/"+pod.Spec.PodName] = podTaskRef{
-			namespace: pod.Spec.TaskNamespace,
-			name:      pod.Spec.TaskName,
+		refKey := pod.Namespace + "/" + pod.Spec.PodNamespace + "/" + pod.Spec.PodName
+		// A routable replacement is stronger evidence than a terminal or
+		// incomplete old report. Do not let list ordering restore old ownership.
+		if _, exists := podTaskRefs[refKey]; !exists || routableDomainPod(&pod) {
+			podTaskRefs[refKey] = podTaskRef{namespace: pod.Spec.TaskNamespace, name: pod.Spec.TaskName}
 		}
-		if pod.Status.Phase == rlarkv1alpha1.PodPhaseSucceeded || pod.Status.Phase == rlarkv1alpha1.PodPhaseFailed {
-			continue
-		}
-		if pod.Status.Node == "" || pod.Status.IP == "" {
+		if !routableDomainPod(&pod) {
 			continue
 		}
 		ns := pod.Namespace
@@ -216,6 +334,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 				Node:            pod.Status.Node,
 				IP:              alloc.IP,
 				LocalIP:         pod.Status.IP,
+				Aliases:         pod.Spec.Aliases,
 			})
 			ippool.MarkAllocated(alloc.IP) // mark IP as allocated
 			delete(oldIPAllocMap, podKey)  // mark as allocated
@@ -228,6 +347,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 				Node:            pod.Status.Node,
 				IP:              "",
 				LocalIP:         pod.Status.IP,
+				Aliases:         pod.Spec.Aliases,
 			})
 		}
 	}
@@ -241,6 +361,9 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 		expireIPCount = 0
 	}
 	for _, ipAlloc := range domain.Status.IPAllocations {
+		if !ippool.ContainsUsable(ipAlloc.IP) {
+			continue
+		}
 		if seenPods[ipAlloc.Pod] {
 			continue // skip duplicate IP allocations
 		}
@@ -269,14 +392,20 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	domain.Status.IPAllocations = newIPAllocations
 
 	// 6. Allocate IPs for pods that don't have an allocation yet
-	for ns, pods := range nonAllocPodsByNamespace {
+	allocationNamespaces := make([]string, 0, len(nonAllocPodsByNamespace))
+	for ns := range nonAllocPodsByNamespace {
+		allocationNamespaces = append(allocationNamespaces, ns)
+	}
+	sort.Strings(allocationNamespaces)
+	for _, ns := range allocationNamespaces {
+		pods := nonAllocPodsByNamespace[ns]
 		for _, pod := range pods {
 			ip, err := ippool.Allocate()
 			if err != nil {
 				// The pool is sized by the Spec CIDR, so retrying the same
 				// input cannot help until pods release addresses or the Spec
 				// widens the pool.
-				logger.Error(err, "failed to allocate IP for pod", "namespace", ns, "pod", pod.Name)
+				logger.Error(err, "failed to allocate IP for pod", "namespace", ns, "podName", pod.Name)
 				r.Shell.Warnf(&domain, reasonIPPoolExhausted,
 					"Cannot allocate an IP for pod %s/%s: %v", ns, pod.Name, err)
 				return controller.Result{Reason: reasonIPPoolExhausted}, err
@@ -326,7 +455,10 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	}
 
 	// 9. Create or update DomainPeer per namespace
-	signer := newSigner(r)
+	signer := r.CredentialSigner
+	if signer == nil {
+		signer = newSigner(r)
+	}
 	allPods := make([]rlarkv1alpha1.DomainPodInfo, 0)
 	for _, pods := range podsByNamespace {
 		allPods = append(allPods, pods...)
@@ -340,22 +472,33 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 		}
 		return allPods[i].Name < allPods[j].Name
 	})
-	for ns := range podsByNamespace {
-		if err := r.createOrUpdateDomainPeer(ctx, logger, &domain, ns, allPods, signer, ippool.PrefixLength()); err != nil {
-			return controller.Result{Reason: reasonPeerWriteFailed}, err
-		}
+	namespaces := make([]string, 0, len(knownNamespaces))
+	retained := make(map[string]bool)
+	for ns := range knownNamespaces {
+		namespaces = append(namespaces, ns)
+		retained[ns] = len(podsByNamespace[ns]) == 0
 	}
+	peerErr := r.reconcileDomainPeers(ctx, logger, &domain, namespaces, allPods, signer, ippool.PrefixLength(), retained)
 
 	// 10. Delete DomainPeers in namespaces that no longer have pods for this domain
-	if err := r.cleanupStaleDomainPeers(ctx, logger, &domain, knownNamespaces); err != nil {
-		return controller.Result{Reason: reasonPeerWriteFailed}, err
+	cleanupErr := r.cleanupStaleDomainPeers(ctx, logger, &domain, knownNamespaces)
+	if err := errors.Join(peerErr, cleanupErr); err != nil {
+		return r.peerFailureResult(ctx, &domain, err)
+	}
+	if err := r.setCredentialPolicyCondition(ctx, &domain, metav1.ConditionTrue, "PolicyApplied"); err != nil {
+		return statusWriteFailure(err), err
 	}
 
 	return controller.Result{
 		Outcome: sharedreconcile.OutcomeSucceeded,
 		Reason:  reasonDomainSynced,
-		Retry:   sharedreconcile.RetryDirective{Class: sharedreconcile.RetryOnChange},
+		Retry:   sharedreconcile.RetryDirective{Class: sharedreconcile.RetryInProgress, After: time.Minute},
 	}, nil
+}
+
+func routableDomainPod(pod *rlarkv1alpha1.Pod) bool {
+	return pod.DeletionTimestamp.IsZero() && pod.Status.Phase != rlarkv1alpha1.PodPhaseSucceeded &&
+		pod.Status.Phase != rlarkv1alpha1.PodPhaseFailed && pod.Status.Node != "" && pod.Status.IP != ""
 }
 
 // statusWriteFailure classifies a failed status write. A conflict is the
@@ -425,18 +568,18 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Named("domain").
 		Watches(
 			&rlarkv1alpha1.Pod{},
-			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-				pod, ok := obj.(*rlarkv1alpha1.Pod)
-				if !ok || pod.Spec.Domain == "" {
-					return nil
-				}
-				return []reconcile.Request{{
-					NamespacedName: types.NamespacedName{Name: pod.Spec.Domain},
-				}}
-			}),
+			handler.EnqueueRequestsFromMapFunc(domainsForPod),
 		).
 		WithOptions(controllerconfig.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Complete(r)
+}
+
+func domainsForPod(_ context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*rlarkv1alpha1.Pod)
+	if !ok || pod.Spec.Domain == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: pod.Spec.Domain}}}
 }
 
 // domainChangedPredicate admits the updates this reconciler has to act on.
@@ -517,16 +660,18 @@ func domainsForPeer(_ context.Context, obj client.Object) []reconcile.Request {
 // reconcile.
 func (r *Reconciler) setPeerOwnership(domain *rlarkv1alpha1.Domain, peer *rlarkv1alpha1.DomainPeer) (bool, error) {
 	changed := false
-	if peer.Labels[domainPeerLabel] != domain.Name {
+	if labelValue := utils.ParentLabelValue(domain.Name); peer.Labels[domainPeerLabel] != labelValue {
 		if peer.Labels == nil {
 			peer.Labels = map[string]string{}
 		}
-		peer.Labels[domainPeerLabel] = domain.Name
+		peer.Labels[domainPeerLabel] = labelValue
 		changed = true
 	}
-	if peer.Annotations[utils.ParentUIDAnnotation] != string(domain.UID) {
+	if peer.Annotations[utils.ParentUIDAnnotation] != string(domain.UID) ||
+		peer.Annotations[utils.ParentNameAnnotation(domainPeerLabel)] != domain.Name {
 		peer.Annotations = utils.MergeAnnotations(peer.Annotations, map[string]string{
-			utils.ParentUIDAnnotation: string(domain.UID),
+			utils.ParentUIDAnnotation:                   string(domain.UID),
+			utils.ParentNameAnnotation(domainPeerLabel): domain.Name,
 		})
 		changed = true
 	}
@@ -544,28 +689,110 @@ func (r *Reconciler) setPeerOwnership(domain *rlarkv1alpha1.Domain, peer *rlarkv
 func (r *Reconciler) createOrUpdateDomainPeer(
 	ctx context.Context, logger logr.Logger,
 	domain *rlarkv1alpha1.Domain, namespace string, pods []rlarkv1alpha1.DomainPodInfo,
-	signer *signer, prefixLen int,
+	signer certSigner, prefixLen int,
+) error {
+	if _, err := cert.LoadDomainCA(domain.Spec.SSHCACert, domain.Spec.SSHCAKey); err != nil {
+		return err
+	}
+	return r.writeDomainPeer(ctx, logger, domain, namespace, pods, signer, prefixLen)
+}
+
+// reconcileDomainPeers validates shared material once, then isolates failures
+// per namespace. Policies remain cluster-scoped and are never shared between
+// distinct namespaces or retained across passes.
+func (r *Reconciler) reconcileDomainPeers(
+	ctx context.Context, logger logr.Logger,
+	domain *rlarkv1alpha1.Domain, namespaces []string, pods []rlarkv1alpha1.DomainPodInfo,
+	signer certSigner, prefixLen int,
+	retained ...map[string]bool,
+) error {
+	if len(namespaces) == 0 {
+		return nil
+	}
+	if _, err := cert.LoadDomainCA(domain.Spec.SSHCACert, domain.Spec.SSHCAKey); err != nil {
+		return &policyConfigurationFailure{reason: security.DomainPolicyInvalidCA}
+	}
+	if _, ok := signer.(credentialPolicyReader); !ok {
+		return fmt.Errorf("domain credential signer does not provide policy")
+	}
+	namespaces = slices.Clone(namespaces)
+	sort.Strings(namespaces)
+	namespaces = slices.Compact(namespaces)
+	var failures []error
+	for _, namespace := range namespaces {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		preserveRoutes := len(retained) > 0 && retained[0][namespace]
+		err := r.writeDomainPeer(ctx, logger, domain, namespace, pods, signer, prefixLen, preserveRoutes)
+		if err == nil {
+			continue
+		}
+		failures = append(failures, fmt.Errorf("reconcile DomainPeer namespace %s: %w", namespace, err))
+		var configuration *policyConfigurationFailure
+		if errors.As(err, &configuration) {
+			switch configuration.reason {
+			case security.DomainPolicyInvalidCA, security.DomainPolicyCAConflict,
+				security.DomainPolicyInvalidFingerprint, security.DomainPolicyDomainUnavailable:
+				// These inputs are common to every cluster in this Domain.
+				return errors.Join(failures...)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (r *Reconciler) writeDomainPeer(
+	ctx context.Context, logger logr.Logger,
+	domain *rlarkv1alpha1.Domain, namespace string, pods []rlarkv1alpha1.DomainPodInfo,
+	signer certSigner, prefixLen int,
+	retained ...bool,
 ) error {
 	domainName := domain.Name
+	preserveRoutes := len(retained) > 0 && retained[0]
+	if preserveRoutes {
+		var peer rlarkv1alpha1.DomainPeer
+		if err := r.Get(ctx, client.ObjectKey{Name: domainName, Namespace: namespace}, &peer); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+	}
+	reader, hasPolicy := signer.(credentialPolicyReader)
+	if !hasPolicy {
+		return fmt.Errorf("domain credential signer does not provide policy")
+	}
+	policy, err := reader.Policy(ctx, domainName, namespace)
+	if err != nil {
+		return fmt.Errorf("read Domain credential policy: %w", err)
+	}
+	if len(policy.PublicKeys) == 0 {
+		return fmt.Errorf("domain credential policy has no trusted CA public keys")
+	}
 	desiredPeer := &rlarkv1alpha1.DomainPeer{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      domainName,
 			Namespace: namespace,
 		},
 		Spec: rlarkv1alpha1.DomainPeerSpec{
-			PrefixLen: prefixLen,
-			Pods:      pods,
+			PrefixLen:                       prefixLen,
+			Pods:                            pods,
+			SSHCAPublicKeys:                 policy.PublicKeys,
+			DeniedPeerPublicKeyFingerprints: policy.DeniedKeys,
 		},
 	}
 
 	var existingPeer rlarkv1alpha1.DomainPeer
-	err := r.Get(ctx, types.NamespacedName{Name: domainName, Namespace: namespace}, &existingPeer)
+	err = r.Get(ctx, types.NamespacedName{Name: domainName, Namespace: namespace}, &existingPeer)
 	if err != nil && client.IgnoreNotFound(err) != nil {
 		logger.Error(err, "failed to get DomainPeer", "namespace", namespace)
 		return err
 	}
 
 	if err != nil {
+		if policy.Disabled || preserveRoutes {
+			// Do not publish an unusable peer with empty credentials. Existing
+			// peers retain their keys and still receive current denial policy.
+			return nil
+		}
 		logger.Info("creating DomainPeer", "namespace", namespace, "podCount", len(pods))
 		if _, err := r.setPeerOwnership(domain, desiredPeer); err != nil {
 			return err
@@ -573,6 +800,9 @@ func (r *Reconciler) createOrUpdateDomainPeer(
 		cert, key, err := signer.Sign(ctx, domainName, namespace)
 		if err != nil {
 			logger.Error(err, "failed to sign certificate for DomainPeer", "namespace", namespace)
+			return err
+		}
+		if err := validateSignedCredential(cert, key, domainName, policy); err != nil {
 			return err
 		}
 		desiredPeer.Spec.Cert = string(cert)
@@ -589,11 +819,28 @@ func (r *Reconciler) createOrUpdateDomainPeer(
 	if err != nil {
 		return err
 	}
-	changed = changed || existingPeer.Spec.PrefixLen != prefixLen || !reflect.DeepEqual(existingPeer.Spec.Pods, pods)
-	existingPeer.Spec.PrefixLen = prefixLen
-	existingPeer.Spec.Pods = pods
+	if !preserveRoutes {
+		changed = changed || existingPeer.Spec.PrefixLen != prefixLen || !reflect.DeepEqual(existingPeer.Spec.Pods, pods)
+		existingPeer.Spec.PrefixLen = prefixLen
+		existingPeer.Spec.Pods = pods
+	}
+	changed = changed || !reflect.DeepEqual(existingPeer.Spec.SSHCAPublicKeys, policy.PublicKeys) || !reflect.DeepEqual(existingPeer.Spec.DeniedPeerPublicKeyFingerprints, policy.DeniedKeys)
+	existingPeer.Spec.SSHCAPublicKeys = policy.PublicKeys
+	existingPeer.Spec.DeniedPeerPublicKeyFingerprints = policy.DeniedKeys
+	// Publish the current policy with the old credential before renewal. Signing
+	// or returned-credential validation failures must not retain stale trust or
+	// denials. A failed write stops renewal and retries from fresh API state.
+	if changed {
+		if err := r.Update(ctx, &existingPeer); err != nil {
+			return fmt.Errorf("publish DomainPeer policy: %w", err)
+		}
+	}
 	certData, err := cert.LoadData([]byte(existingPeer.Spec.Cert), []byte(existingPeer.Spec.Key))
-	if err != nil || certData.SSHCert == nil || !certData.IsValid() {
+	needsCert := err != nil || validateDomainCredential(certData, domainName, policy) != nil
+	// Denial is a replacement guard, not a separate validation path: a denied
+	// existing key must not be replaced with a fresh key to bypass the policy.
+	keyDenied := certData != nil && certData.SSHCert != nil && slices.Contains(policy.DeniedKeys, ssh.FingerprintSHA256(certData.SSHCert.Key))
+	if !policy.Disabled && !keyDenied && needsCert {
 		// 重新签发证书
 		logger.Info("existing DomainPeer certificate is invalid or expired, re-signing", "namespace", namespace)
 		cert, key, err := signer.Sign(ctx, domainName, namespace)
@@ -601,20 +848,33 @@ func (r *Reconciler) createOrUpdateDomainPeer(
 			logger.Error(err, "failed to sign certificate for DomainPeer", "namespace", namespace)
 			return err
 		}
+		if err := validateSignedCredential(cert, key, domainName, policy); err != nil {
+			return err
+		}
 		existingPeer.Spec.Cert = string(cert)
 		existingPeer.Spec.Key = string(key)
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	if err := r.Update(ctx, &existingPeer); err != nil {
-		logger.Error(err, "failed to update DomainPeer", "namespace", namespace)
-		return err
+		if err := r.Update(ctx, &existingPeer); err != nil {
+			return fmt.Errorf("publish renewed DomainPeer credential: %w", err)
+		}
 	}
 
 	logger.V(1).Info("DomainPeer updated", "namespace", namespace, "podCount", len(pods))
 	return nil
+}
+
+func validateSignedCredential(certPEM, keyPEM []byte, domain string, policy server.DomainCredentialPolicy) error {
+	d, err := cert.LoadData(certPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("load signed Domain credential: %w", err)
+	}
+	return validateDomainCredential(d, domain, policy)
+}
+
+func validateDomainCredential(d *cert.Data, domain string, policy server.DomainCredentialPolicy) error {
+	if !cert.SSHCredentialKeyMatches(d) {
+		return fmt.Errorf("invalid signed Domain credential")
+	}
+	return cert.VerifyDomainCertificate(d.SSHCert, domain, policy.PublicKeys, policy.DeniedKeys)
 }
 
 // deleteDomainPeers cleans up after a Domain that is already gone from the API
@@ -638,8 +898,10 @@ func (r *Reconciler) deleteDomainPeers(ctx context.Context, logger logr.Logger, 
 		// carries, so a peer labelled for a live Domain is also returned under
 		// its own name. Deleting it here would destroy a peer that still has an
 		// owner, so the naming contract only applies when the label does not
-		// point somewhere else.
-		if label := peer.Labels[domainPeerLabel]; label != "" && label != domainName {
+		// point somewhere else. Both stored forms count: the canonical digest,
+		// and the verbatim name an older controller wrote.
+		if label := peer.Labels[domainPeerLabel]; label != "" &&
+			label != utils.ParentLabelValue(domainName) && label != domainName {
 			continue
 		}
 		if err := r.Delete(ctx, peer); err != nil && client.IgnoreNotFound(err) != nil {
@@ -647,7 +909,7 @@ func (r *Reconciler) deleteDomainPeers(ctx context.Context, logger logr.Logger, 
 			return err
 		}
 	}
-	logger.Info("DomainPeers deleted for domain", "domain", domainName)
+	logger.Info("DomainPeers deleted for domain")
 	return nil
 }
 

@@ -31,6 +31,8 @@ Job 编辑器可创建两种存储：主机目录和 PVC 存储挂载。通过 A
 
 使用存储类前，请确认目标集群已安装 rclone CSI 驱动，且可以访问对象存储服务。若 PVC 一直处于 `Pending`，请检查资源分发状态、驱动、凭据和网络连通性。
 
+生成的 StorageClass 包含 `allow-other` 和 `umask=000` 挂载选项。rclone FUSE 挂载由以 root 运行的 CSI Node 插件建立，若没有这些选项，内核会拒绝其他用户访问挂载点，以非 root 用户运行的容器将无法读取挂载的存储。对象存储本身没有 POSIX 权限，因此放开模拟的权限位；实际访问控制仍由存储类绑定的凭据决定。在引入这些选项之前下发的 StorageClass，会在下次通过平台更新该存储类时自动获得这些选项；正在运行的 Pod 需要重建后新挂载选项才会生效。
+
 > **截图说明：** 截图来自示例环境，资源名称和数据仅供说明，实际环境会有所不同。
 
 ![存储管理](../../images/ui/storage-file-browser.png)
@@ -65,4 +67,4 @@ Job 编辑器可创建两种存储：主机目录和 PVC 存储挂载。通过 A
 
 ## API 等效操作
 
-使用 StorageClass、provider 和对象文件接口，详见 [Storage API](../storage-api.md)。
+同样的存储类、提供商和存储桶文件操作也可以通过 HTTP 完成。请求与响应契约见 [API 参考](../api/reference.md)，可直接复制的请求示例见 [API 示例](../api/examples.md)。

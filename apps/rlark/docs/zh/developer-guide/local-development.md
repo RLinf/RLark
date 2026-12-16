@@ -32,7 +32,7 @@ make build
 ```bash
 # 控制面
 go build -o bin/rlark-server ./apps/rlark/cmd/server
-go build -o bin/rlark-gateway ./apps/rlark/cmd/gateway
+go build -o bin/rlark-gateway ./apps/rlark-gateway/cmd/gateway
 go build -o bin/rlark-controller-manager ./apps/rlark/cmd/controller-manager
 
 # 数据面
@@ -40,11 +40,76 @@ go build -o bin/rlark-agent ./apps/rlark/cmd/agent
 go build -o bin/rlark-network-sidecar ./apps/rlark/cmd/network-sidecar
 
 # 工具
-go build -o bin/rlarkadm ./apps/rlark/cmd/rlarkadm
-go build -o bin/rlarkctl ./apps/rlark/cmd/rlarkctl
+go build -o bin/rlarkadm ./apps/rlarkadm/cmd/rlarkadm
+go build -o bin/rlarkctl ./apps/rlarkadm/cmd/rlarkctl
 ```
 
+### Go 依赖同步
+
+使用 `go.work` 和模块文件声明的 Go 版本。修改 Go import 或依赖后，在仓库根目录执行：
+
+```bash
+go work sync
+make go-tidy
+```
+
+检查并提交产生的所有 `go.mod`、`go.sum`、`go.work` 和 `go.work.sum` 变化。
+`make go-tidy` 对每个 workspace 模块使用 `GOWORK=off`，任一模块失败就立即停止。
+workspace 构建可以使用其他模块提供的依赖；应用 Docker 构建不复制 `go.work`，
+因此各应用的依赖文件也必须支持独立构建。例如：
+
+```bash
+GOWORK=off CGO_ENABLED=0 go build -C apps/rlark-gateway -mod=readonly -o /tmp/rlark-gateway ./cmd/gateway
+```
+
+`make verify-go-modules` 依次执行同步和 tidy，并将依赖文件与 `HEAD` 比较，
+包括已暂存的变化和新生成的未跟踪文件。此命令会修改本地依赖文件；文件与提交不一致，
+或任一命令失败时，检查失败。`make test-go-modules` 无需下载依赖即可测试这些检查。
+
 ## 本地运行组件
+
+Gateway 和管理工具是独立 Go 模块。可以使用 `make -C apps/rlark-gateway build`
+和 `make -C apps/rlarkadm build` 单独构建，输出在各 app 的 `bin/` 中。
+根目录 `make build` 以及兼容入口 `make -C apps/rlark gateway` / `rlarkadm`
+将发布二进制输出到 `apps/rlark/bin/`。升级 worker 可通过
+`make -C apps/rlark rlark-upgrade` 构建。镜像二进制使用 `/usr/local/bin/` 路径。
+源码职责边界见[应用边界](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/README.md)。
+
+`rlarkctl` 是管理工具 app 中的运维工具，不是面向平台用户的 CLI。
+使用 `make -C apps/rlarkadm rlarkctl` 构建；兼容入口
+`make -C apps/rlark rlarkctl` 输出到 `apps/rlark/bin/`。默认发布归档和核心镜像不包含它。
+
+镜像构建以仓库根目录为 context。`make docker-build-rlark` 只构建核心镜像；
+`make docker-build-rlark-gateway`、
+`make docker-build-rlarkadm` 构建管理镜像；`make docker-build-rlark-upgrade` 是构建同一镜像的兼容目标。
+将 `build` 替换为 `push` 即为发布入口。镜像选择见[部署指南](../deployment.md)。
+
+### 镜像与发布构建
+
+所有镜像构建以仓库根目录为 Docker context：
+
+| 镜像 | Dockerfile | 内容 |
+| --- | --- | --- |
+| `rlark` | `apps/rlark/Dockerfile` | Server、Controller Manager、Agent、网络 sidecar、rlark-tools |
+| `rlark-gateway` | `apps/rlark-gateway/Dockerfile` | Gateway |
+| `rlarkadm` | `apps/rlarkadm/Dockerfile` | rlarkadm、rlarkctl、rlark-upgrade、kubectl |
+
+各 Dockerfile 构建所属应用模块，不提供多应用打包镜像。管理镜像包含目标架构的 kubectl 1.33.1。
+管理镜像默认运行 `rlarkadm`，升级 Job 显式运行 `/usr/local/bin/rlark-upgrade`。
+已有 worker 镜像引用按原值使用，只要镜像提供此可执行文件即可；新示例使用 `rlarkadm`。
+依赖镜像默认入口的旧 Agent 必须先完成[升级迁移流程](../admin-guide/upgrade.md)，才能使用统一镜像。
+可复用的 `.github/workflows/docker-image.yml` 负责镜像构建与发布步骤，
+`docker-build.yml` 和 `release.yml` 选择这些镜像以及 UI、embodied-runtime。
+PR 只构建不发布；标签发布向 `ghcr.io/<小写仓库所有者>/<镜像>:<标签>` 推送 amd64/arm64 镜像，缓存按镜像隔离。
+稳定发布同时更新 `latest`，含连字符的预发布标签不更新它。核心、Gateway、管理与升级工作进程的 Docker 构建注入
+`VERSION`、`COMMIT` 和 `BUILD_TIME`；标签发布使用标签、提交 SHA 和统一的发布时间戳。
+本地 Docker 构建传入对应 Makefile 变量，直接构建 Dockerfile 的默认值为 `dev`、`unknown` 和 `unknown`。
+GitHub Release 保留已有手写标题，优先使用 `CHANGELOG.md` 对应版本章节并提供尽力回退，仅附加二进制归档与校验和。
+二进制发布分别构建各应用模块，归档包含 Server、Controller Manager、Gateway、Agent、
+网络 sidecar、rlarkadm、rlark-tools，并保留其可执行文件名。Go 单测与 lint 矩阵包含两个独立应用模块。
+内部 CI 流水线同样构建核心、Gateway、管理、UI 和 embodied-runtime 镜像。
+默认分支手动任务使用 `DEV_VERSION`，标签任务使用 `REL_VERSION`；Go 镜像构建将标签（或开发镜像版本）、
+提交 SHA 和流水线创建时间注入二进制。私有共享模板提供镜像仓库与流水线约定，不构建独立 worker 镜像。
 
 ### Server
 
@@ -87,7 +152,7 @@ rlark-agent \
   --image=rlark:latest
 ```
 
-该示例需要两种角色的 Kubernetes/节点依赖及 socket 权限。仅开发 cluster 时省略 `--node-startup` 和 `--node-name`，external 节点部署仍独立。使用 `rlark-agent check-config` 配合同样的配置参数做无 effect 本地校验，见 [启动文件合同](../reference/configuration.md#agent-startup-file-and-validation)。
+该示例需要两种角色的 Kubernetes/节点依赖及 socket 权限。仅开发 cluster 时省略 `--node-startup` 和 `--node-name`，external 节点部署仍独立。使用 `rlark-agent check-config` 配合同样的配置参数做无 effect 本地校验，见 [启动文件合同](../reference/configuration.md)。
 
 ## Web UI 开发
 
@@ -125,10 +190,11 @@ VITE_DATA_MODE=backend npm run dev
 
 ```bash
 # 运行所有测试
-make test
+make test-go
 
 # 运行特定包的测试
 go test ./apps/rlark/pkg/... -v
+go test ./apps/rlark-gateway/... ./apps/rlarkadm/... -v
 
 # 运行单个测试
 go test ./apps/rlark/pkg/... -run TestName -v
@@ -136,6 +202,33 @@ go test ./apps/rlark/pkg/... -run TestName -v
 # 竞态检测
 go test -race ./apps/rlark/pkg/...
 ```
+
+### API Server 测试（envtest）
+
+`make -C apps/rlark setup-envtest` 安装固定的 `setup-envtest` 工具
+（`release-0.24`），并将 Kubernetes **1.34.1** 二进制下载到
+`apps/rlark/bin`。`make -C apps/rlark test-envtest` 随后使用已安装资产运行
+不带 `-short` 的测试，不会再次查询网络，也不会向现有集群安装资源。
+
+默认直连。普通网络代理可通过 `HTTPS_PROXY` 配置；也可以显式启用可信的
+GitHub URL 前缀代理（须同时支持 GitHub raw 与 release 地址）：
+
+```bash
+make -C apps/rlark setup-envtest ENVTEST_GH_PROXY=https://your-proxy.example
+make -C apps/rlark test-envtest ENVTEST_GH_PROXY=https://your-proxy.example
+```
+
+`ENVTEST_GH_PROXY` 默认留空，不内置公共代理，失败时不静默回退到其他来源。
+包装工具为索引和其中的 release 下载地址添加前缀，保留 TLS 与原工具的校验。
+前缀须为 HTTPS，且不能包含凭据、查询参数或片段。临时改写索引仅通过回环地址
+提供，包装工具退出后关闭；已有资产无需联系代理。该选项不代理 `go install`
+（工具下载失败时需单独配置 Go/网络代理）。
+代理资产准备整体限时五分钟（索引请求 60 秒）；失败返回错误，可再次执行，
+不会改变默认下载路径。
+
+仅使用可信代理：代理可见请求地址，并同时提供索引中的校验值与压缩包。
+校验能检测损坏，但不能阻止代理同时恶意替换两者。不要关闭 TLS 或校验来绕过
+下载错误。也可独立下载二进制，通过 `KUBEBUILDER_ASSETS` 运行指定的 `go test`。
 
 ### 代码检查
 
@@ -154,12 +247,11 @@ make lint
 
 ### 结构化日志
 
-所有组件使用结构化日志。增加日志详细程度：
+所有组件通过 `apps/rlark/pkg/log` 中的共享日志器（zap/zapr）输出结构化 JSON。每个进程在启动时记录一次 `component`。使用 `LOG_LEVEL` 提高日志详细程度（例如 `LOG_LEVEL=debug`）；`rlarkadm` 还支持 `--log-level`。
 
-```bash
-# 大多数组件使用标准 Go log 包
-# 检查组件特定的日志级别配置参数
-```
+共享日志器在编码前会对凭据类字段脱敏。字段名对应密码、token、secret、API key、credential、authorization 头或 cookie 时，其值会写成 `[REDACTED]`，反射的 map 和 struct 中的同名键同样处理。脱敏基于字段名：不要把密钥拼接到 `msg` 中，也不要放进普通字段的值里。
+
+资源、错误、请求和耗时字段的规范名称定义在[设计原则](design-principles.md)第 17.1 节。请使用这些名称，不要引入组件本地的同义字段。
 
 ### Kubernetes Events
 
@@ -226,6 +318,11 @@ wire 类型分开。生成器忠实遵循 `controller-gen` 产生的 CRD OpenAPI
 
 生成器及其运行时包在 `apps/rlark-ui/package.json` 中固定版本，并要求 Node.js 22。仓库
 wrapper 直接调用生成器 API，并按文件名排序读取 CRD：
+
+注册新资源类型时，还须更新 `apps/rlark-ui/scripts/generate-crd-models.mjs` 中的
+`expectedKinds`。生成器会检查该清单与产物是否一致；UniversalPod 也包含在内，
+但这不代表运行时执行已实现。前端生成模型和 Helm chart 的 CRD 副本须与 API
+产物一同提交。
 
 ```bash
 npm ci --prefix apps/rlark-ui

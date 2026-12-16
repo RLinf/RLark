@@ -3,13 +3,17 @@ package server
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -197,6 +201,10 @@ func (s *Server) handleProxyConnect(ctx *gin.Context) {
 	if agentID := certMeta[apis.MetaAgentID]; agentID != "" {
 		// 如果是 Agent 接入，需要检查是否完成该 Agent 的注册流程
 		if err := s.registerAgent(ctx.Request.Context(), agentID); err != nil {
+			if errors.Is(err, errClusterManagementModeMismatch) {
+				ctx.JSON(http.StatusForbidden, gin.H{"error": "ClusterManagementModeMismatch"})
+				return
+			}
 			logger.Error(err, "Agent registration failed", "agentID", agentID)
 			ctx.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("agent registration failed: %v", err)})
 			return
@@ -229,8 +237,16 @@ func (s *Server) handlePeerConnectProxy(ctx *gin.Context) {
 			req.Host = url.Host
 		},
 		Transport: s.defaultPeerTransport,
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			status := classifyProxyError(err)
+			metrics.IncProxyError(target, status)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("peer proxy error"))
+		},
 	}
+	start := time.Now()
 	proxy.ServeHTTP(ctx.Writer, ctx.Request)
+	metrics.ObserveProxyRequest(target, "peer", time.Since(start))
 	metrics.IncProxyRequest(target, "peer")
 }
 
@@ -258,7 +274,14 @@ func (s *Server) handleProxy(ctx *gin.Context) {
 	}
 	proxy := httputil.NewSingleHostReverseProxy(url)
 	proxy.Transport = s.defaultProxyTransport
+	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
+		metrics.IncProxyError(target, classifyProxyError(err))
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("proxy error"))
+	}
+	start := time.Now()
 	proxy.ServeHTTP(ctx.Writer, ctx.Request)
+	metrics.ObserveProxyRequest(target, "ok", time.Since(start))
 	metrics.IncProxyRequest(target, "ok")
 }
 
@@ -284,7 +307,14 @@ func (s *Server) handlePodProxyForPod(ctx *gin.Context, pod *v1alpha1.Pod, port 
 	}
 	proxy := httputil.NewSingleHostReverseProxy(url)
 	proxy.Transport = s.defaultProxyTransport
+	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
+		metrics.IncProxyError(targetAgent, classifyProxyError(err))
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("pod proxy error"))
+	}
+	start := time.Now()
 	proxy.ServeHTTP(ctx.Writer, ctx.Request)
+	metrics.ObserveProxyRequest(targetAgent, "ok", time.Since(start))
 	metrics.IncProxyRequest(targetAgent, "ok")
 }
 
@@ -366,4 +396,28 @@ func (s *Server) handleKubernetesProxy(ctx *gin.Context) {
 	ctx.Request.URL.Path = ctx.Param("path")
 	maps.Copy(ctx.Request.Header, header)
 	s.kubeHandler.ServeHTTP(ctx.Writer, ctx.Request)
+}
+
+// classifyProxyError maps a reverse-proxy transport error to a closed-set reason label.
+func classifyProxyError(err error) string {
+	if err == nil {
+		return ReasonUnknown
+	}
+	msg := err.Error()
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), strings.Contains(msg, "deadline exceeded"), strings.Contains(msg, "timeout"):
+		return ReasonUpstreamTimeout
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
+		strings.Contains(msg, "connection reset"),
+		errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return ReasonConnectionReset
+	case strings.Contains(msg, "no active session"), strings.Contains(msg, "no session"), strings.Contains(msg, "no route"):
+		return ReasonNoSession
+	case strings.Contains(msg, "dial"), errors.Is(err, syscall.ECONNREFUSED):
+		return ReasonDial
+	case strings.Contains(msg, "tls"), strings.Contains(msg, "certificate"):
+		return ReasonTLS
+	default:
+		return ReasonHTTPError
+	}
 }

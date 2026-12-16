@@ -53,6 +53,10 @@ spec:
           spec:
             description: PodSpec 包含 Pod 的标识和引用信息，由数据面上报时设置。
             properties:
+              aliases:
+                items:
+                  type: string
+                type: array
               domain:
                 type: string
               podName:

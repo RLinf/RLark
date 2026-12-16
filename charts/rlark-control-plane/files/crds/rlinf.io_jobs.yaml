@@ -9005,6 +9005,13 @@ spec:
               endTime:
                 format: date-time
                 type: string
+              lastStatusChangeTime:
+                description: |-
+                  LastStatusChangeTime 记录 Job status phase 最近一次变更的时间。
+                  与 Node status.LastStatusChangeTime 语义一致，用于 phase_duration_seconds
+                  指标计算阶段耗时；同时也是消费者判断 status 是否有过更新的时间锚点。
+                format: date-time
+                type: string
               observedGeneration:
                 description: |-
                   ObservedGeneration 是 Job 控制器最近一次完成调谐时所观测到的

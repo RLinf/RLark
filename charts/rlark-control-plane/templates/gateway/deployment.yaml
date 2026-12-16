@@ -6,6 +6,8 @@ metadata:
   labels:
     app: rlark-gateway
 spec:
+  strategy:
+    type: Recreate
   replicas: {{ .Values.replicas | default 1 }}
   selector:
     matchLabels:
@@ -23,15 +25,33 @@ spec:
         - name: rlark-gateway
           image: {{ .Values.images.gateway | quote }}
           imagePullPolicy: {{ include "rlark-control-plane.imagePullPolicy" . }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8090
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
           ports:
             - containerPort: 8090
           command:
             - /usr/local/bin/gateway
           args:
             - --addr=:8090
-            {{- if .Values.db }}
-            - --db-config=/etc/rlark/db.yaml
-            {{- end }}
+            - --server-address={{ include "rlark-control-plane.serverAddress" . }}
+            - --application-db-config=/etc/rlark/gateway-db.yaml
+            - --application-db-migration-config=/etc/rlark/gateway-db-owner.yaml
+            - --core-security
+            - --core-archive
+            - --storage-managed
             {{- include "rlark-control-plane.managementArgs" . | nindent 12 }}
           env:
             {{- include "rlark-control-plane.commonEnvs" . | nindent 12 }}
@@ -39,7 +59,11 @@ spec:
             {{- include "rlark-control-plane.managementVolumeMounts" . | nindent 12 }}
             {{- if .Values.db }}
             - name: db-config
-              mountPath: /etc/rlark/db.yaml
+              mountPath: /etc/rlark/gateway-db.yaml
+              subPath: db.yaml
+              readOnly: true
+            - name: db-owner
+              mountPath: /etc/rlark/gateway-db-owner.yaml
               subPath: db.yaml
               readOnly: true
             {{- end }}
@@ -47,6 +71,11 @@ spec:
         {{- include "rlark-control-plane.managementVolumes" . | nindent 8 }}
         {{- if .Values.db }}
         - name: db-config
-          configMap:
-            name: rlark-db-config
+          secret:
+            secretName: rlark-gateway-db
+            defaultMode: 0400
+        - name: db-owner
+          secret:
+            secretName: rlark-gateway-db-migration
+            defaultMode: 0400
         {{- end }}

@@ -809,13 +809,13 @@ function UpgradeJobCreatePage({
               </label>
               <span className="muted" style={{ fontSize: 12 }}>
                 {zh
-                  ? "rlark-upgrade 镜像；镜像 tag 即目标升级版本"
-                  : "rlark-upgrade image; its tag is the upgrade target"}
+                  ? "rlarkadm 镜像（含 rlark-upgrade），仅用于已显式指定 worker 命令的 Agent；旧 Agent 先使用独立 worker 镜像升级。Agent 镜像由部署配置指定。"
+                  : "rlarkadm image (includes rlark-upgrade), only for Agents that explicitly select the worker command. Upgrade older Agents with a dedicated worker image first. Deploy Config selects the Agent image."}
               </span>
               <input
                 value={form.image}
                 onChange={(e) => setForm({ ...form, image: e.target.value })}
-                placeholder="registry/rlark-upgrade:v0.0.2"
+                placeholder="registry/rlarkadm:v0.0.2"
                 required
                 style={{
                   padding: "10px 12px",

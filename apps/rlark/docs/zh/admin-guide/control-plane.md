@@ -40,12 +40,12 @@ kind: DeployConfig
 plane: control
 kubernetes:
   kubeconfig: ~/.kube/config
-  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
-  server-image: ghcr.io/rlinf/rlark:v0.1.0
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
+  server-image: ghcr.io/rlinf/rlark:v0.1.1
   kcp-image: kcp:v0.30.0
   postgresql-image: postgres:15
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
   storage:
     type: pvc
     storage-class: ""
@@ -112,4 +112,13 @@ curl --fail http://localhost:8080/
 
 Gateway 没有专用健康路由，请通过 Deployment 就绪状态和日志检查。
 
-Controller Manager 的 `/healthz` 只报告进程存活，不探测任何外部依赖；`/readyz` 在 informer 缓存同步完成前会失败。因此「存活但未就绪」的 Controller Manager 是正在预热缓存，而不是出现故障。
+Controller Manager 的 `/readyz` 在 informer 缓存同步完成前会失败，因此「存活但未就绪」表示正在预热缓存，而不是出现故障。`/healthz` 同时反映进程存活和管理面连通性：后台探测每 15 秒访问一次管理面的 `/version`，当管理面持续不可达的时间超过 `--management-unreachable-grace-period`（默认 `5m`，`0` 表示关闭该检查）时该端点失败。宽限期用于容忍管理面重启和选主抖动；持续故障会让存活探针失败，由 kubelet 重启容器。`rlarkadm` 和 Helm Chart 都会在 Controller Manager Deployment 上声明 `/healthz` 存活探针与 `/readyz` 就绪探针。
+
+该检查只把静默停摆变成可观测信号，并不负责自动恢复。Controller Manager 只在启动时从 kubeconfig 解析一次管理面地址，进程运行期间不会重新读取该文件；而 kubeconfig 以 ConfigMap 的 `subPath` 形式挂载，即使 ConfigMap 被更新，容器内文件内容也不会变化。因此重启后的容器仍会读到同一个陈旧地址并再次探测失败，表现为 `Unhealthy` 事件、反复重启，最终进入 `CrashLoopBackOff`，而不是进程始终存活却什么都不调和。恢复仍需人工介入：重新分发 kubeconfig，然后重建 Pod 以加载新内容。
+
+```bash
+kubectl rollout restart deployment/rlark-controller-manager -n rlark-system
+```
+
+!!! warning "kcp 每次重启都会重新签发服务端证书"
+    在 `management-api: kcp` 部署中，分发给控制面组件的 kubeconfig 指向 kcp Pod IP：kcp 自签服务端证书的 SAN 只包含 `localhost` 和当前 Pod IP，而 kubeconfig 中的 CA 数据就是该服务端证书本身。使用外部 etcd 时，kcp Pod 的 `/.kcp` 没有持久卷，因此新 Pod 会同时更换地址和 CA。kcp Pod 被替换后，需要重新分发 kubeconfig，并重启 rlark-server、rlark-gateway 和 rlark-controller-manager。仍持有旧 kubeconfig 的组件会反复输出 `dial tcp <旧 Pod IP>:6443: i/o timeout` 并停止调和，此时控制台和 Agent 仍可正常工作，但 Job 会停留在最后记录的阶段。

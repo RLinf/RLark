@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"net/http"
 	"time"
 
@@ -10,10 +11,12 @@ import (
 	gocache "github.com/patrickmn/go-cache"
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
+	"github.com/rlinf/rlark/apps/rlark/pkg/archiveapi"
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth"
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
 	"github.com/rlinf/rlark/apps/rlark/pkg/db"
-	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 // Constants used by the package.
@@ -31,87 +34,50 @@ func GetCertMetaFromContext(ctx *gin.Context) map[string]string {
 	return map[string]string{}
 }
 
-// SignRequest represents a request.
-type SignRequest struct {
-	Role     string `json:"role"`                // 证书角色，例如 "agent" 等
-	ClientID string `json:"client_id,omitempty"` // 可选的客户端 ID
-	DomainID string `json:"domain_id,omitempty"` // 可选的域 ID
-	KeyID    string `json:"key_id,omitempty"`    // 可选的密钥 ID
-}
-
-// SignResponse represents a response.
-type SignResponse struct {
-	CertType     string `json:"cert_type"` // 证书类型，例如 "x509" 或 "ssh"
-	SerialNumber string `json:"serial_number,omitempty"`
-	SubjectKeyID string `json:"subject_key_id,omitempty"`
-	CertPEM      string `json:"cert_pem"` // PEM 编码的证书
-	KeyPEM       string `json:"key_pem"`  // PEM 编码的私钥
-}
-
-// RevokeCertRequest represents a request.
-type RevokeCertRequest struct {
-	CertType     string `json:"cert_type"`                // 证书类型，例如 "x509" 或 "ssh"
-	SerialNumber string `json:"serial_number,omitempty"`  // 可选的证书序列号
-	SubjectKeyID string `json:"subject_key_id,omitempty"` // 可选的证书主题密钥 ID
-	Reason       string `json:"reason,omitempty"`         // 可选的吊销原因
-}
-
-func (s *Server) parseSignRequest(req *SignRequest) (string, map[string]string, error) {
-	switch req.Role {
-	case "admin":
-		return "x509", map[string]string{
-			apis.MetaCertRole:                "admin",
-			apis.MetaPermissionAdmin:         "true", // TODO
-			apis.MetaKubernetesImpersonation: "-",
-		}, nil
-
-	case "peer":
-		return "x509", map[string]string{
-			apis.MetaCertRole:              "peer",
-			apis.MetaRemoteDialerPeerID:    s.dialerFactory.GetPeerID(),
-			apis.MetaRemoteDialerPeerToken: s.dialerFactory.GetPeerToken(),
-		}, nil
-
-	case "agent":
-		if req.ClientID == "" {
-			return "", nil, fmt.Errorf("client_id is required for agent role")
-		}
-		namespace := apis.RLarkAgentNamespacePrefix + req.ClientID
-		impersonation := "system:serviceaccount:" + namespace + ":" + apis.RLarkAgentServiceAccountName
-		return "x509", map[string]string{
-			apis.MetaCertRole:                "agent",
-			apis.MetaAgentID:                 req.ClientID,
-			apis.MetaNamespace:               namespace,
-			apis.MetaRemoteDialerClientID:    req.ClientID,
-			apis.MetaKubernetesImpersonation: impersonation,
-		}, nil
-
-	case "domain":
-		if req.ClientID == "" || req.DomainID == "" {
-			return "", nil, fmt.Errorf("client_id and domain_id are required for domain role")
-		}
-		return "ssh", map[string]string{
-			apis.MetaCertRole: "domain",
-			apis.MetaAgentID:  req.ClientID,
-			apis.MetaDomainID: req.DomainID,
-		}, nil
-
-	case "ssh-guest":
-		if req.ClientID == "" || req.KeyID == "" {
-			return "", nil, fmt.Errorf("client_id and key_id are required for ssh-guest role")
-		}
-		return "ssh", map[string]string{
-			apis.MetaCertRole:  "ssh-guest",
-			apis.MetaUserID:    req.ClientID,
-			apis.MetaUserKeyID: req.KeyID,
-		}, nil
-
-	default:
-		return "", nil, fmt.Errorf("unsupported role: %s", req.Role)
+// certificateIdentity projects the validated, profile-specific contract into
+// signed metadata. HTTP and local bootstrap use the same input and validation.
+func (s *Server) certificateIdentity(req security.CertificateIssue) (string, map[string]string, error) {
+	identity, err := s.issuanceIdentity(req)
+	if err != nil {
+		return "", nil, err
 	}
+	meta, err := identity.Metadata()
+	format := "x509"
+	if req.Profile == "domain" || req.Profile == "ssh-guest" {
+		format = "ssh"
+	}
+	return format, meta, err
 }
 
-func (s *Server) handleSignCertificate(ctx *gin.Context) {
+func (s *Server) issuanceIdentity(req security.CertificateIssue) (cert.Identity, error) {
+	identity := cert.Identity{Version: "v1", Profile: req.Profile, Agent: req.Agent, Domain: req.Domain, SSHGuest: req.SSHGuest}
+	if err := req.Validate(); err != nil {
+		return identity, err
+	}
+	switch req.Profile {
+	case security.ProfileAdmin:
+		identity.Admin = &cert.AdminIdentity{}
+		identity.Grants = cert.Grants{Administrator: true, KubernetesImpersonation: "-"}
+	case security.ProfilePeer:
+		identity.Peer = &cert.PeerIdentity{PeerID: s.dialerFactory.GetPeerID()}
+		identity.Grants = cert.Grants{RemoteDialerPeerToken: s.dialerFactory.GetPeerToken()}
+	case security.ProfileAgent:
+		if err := apis.ValidateAgentID(req.Agent.ClusterID); err != nil {
+			return identity, err
+		}
+		ns := apis.RLarkAgentNamespacePrefix + req.Agent.ClusterID
+		identity.Grants = cert.Grants{Namespace: ns, RemoteDialerClientID: req.Agent.ClusterID, KubernetesImpersonation: "system:serviceaccount:" + ns + ":" + apis.RLarkAgentServiceAccountName}
+	case apis.NodeServiceRole:
+		node := *req.Node
+		if node.TenantID == "" {
+			node.TenantID = tenant.DefaultID
+		}
+		identity.Node = &node
+	}
+	return identity, identity.Validate()
+}
+
+func (s *Server) handleIssueCertificate(ctx *gin.Context) {
 	if !auth.PermissionChecker.IsAdmin(GetCertMetaFromContext(ctx)) {
 		ctx.JSON(http.StatusForbidden, gin.H{"error": "admin permission required"})
 		return
@@ -122,30 +88,44 @@ func (s *Server) handleSignCertificate(ctx *gin.Context) {
 		return
 	}
 
-	var req SignRequest
-	if err := ctx.BindJSON(&req); err != nil {
+	var input security.CertificateIssue
+	if err := archiveapi.DecodeRequest(ctx.Writer, ctx.Request, &input); err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
-	signType, meta, err := s.parseSignRequest(&req)
+	identity, err := s.issuanceIdentity(input)
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	cert, err := cert.Sign(&s.ca[0], signType, meta)
+	ca := &s.ca[0]
+	if input.Profile == "domain" {
+		selected, policy, err := s.domainCredentialPolicy(ctx.Request.Context(), input.Domain.DomainID, input.Domain.ClusterID)
+		if err != nil {
+			ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "Domain credential policy unavailable"})
+			return
+		}
+		if policy.Disabled {
+			ctx.JSON(http.StatusForbidden, gin.H{"error": "cluster is disabled for Domain"})
+			return
+		}
+		ca = selected
+	}
+	cert, err := cert.SignIdentity(ca, identity)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "sign certificate failed"})
 		return
 	}
-	resp := SignResponse{
-		CertType: signType,
-		CertPEM:  string(cert.CertPEM),
-		KeyPEM:   string(cert.KeyPEM),
+	resp := security.CertificateResult{
+		Type:           "x509",
+		CertificatePEM: string(cert.CertPEM),
+		PrivateKeyPEM:  string(cert.KeyPEM),
 	}
 	if cert.Cert != nil {
 		resp.SerialNumber = cert.Cert.SerialNumber.String()
 		resp.SubjectKeyID = fmt.Sprintf("%x", cert.Cert.SubjectKeyId)
 	} else if cert.SSHCert != nil {
+		resp.Type = "ssh"
 		resp.SerialNumber = fmt.Sprint(cert.SSHCert.Serial)
 		resp.SubjectKeyID = cert.SSHCert.KeyId
 	}
@@ -156,13 +136,20 @@ func (s *Server) checkCertRevoked(ctx context.Context, certType, serialNumber, s
 	cacheKey := fmt.Sprintf("%s:%s:%s", certType, serialNumber, subjectKeyID)
 	if cached, found := s.rcCache.Get(cacheKey); found {
 		ret, _ := cached.(bool)
-		return ret
+		if ret || s.rcStore == nil {
+			return ret
+		}
 	}
 	if s.rcStore == nil {
 		return false
 	}
-	revoked, _ := s.rcStore.IsCertificateRevoked(ctx, certType, serialNumber, subjectKeyID)
-	s.rcCache.Set(cacheKey, revoked, gocache.DefaultExpiration)
+	revoked, err := s.rcStore.IsCertificateRevoked(ctx, certType, serialNumber, subjectKeyID)
+	if err != nil {
+		return true
+	} // Store failures deny authentication and are never cached.
+	if revoked {
+		s.rcCache.Set(cacheKey, true, gocache.DefaultExpiration)
+	}
 	return revoked
 }
 
@@ -170,13 +157,33 @@ func (s *Server) handleCertCheck(ctx *gin.Context) {
 	var meta map[string]string
 	if len(ctx.Request.TLS.PeerCertificates) > 0 {
 		clientCert := ctx.Request.TLS.PeerCertificates[0]
+		meta, _ = cert.GetX509CertMeta(clientCert)
 		subjectKeyID := fmt.Sprintf("%x", clientCert.SubjectKeyId)
-		if s.checkCertRevoked(ctx, "x509", clientCert.SerialNumber.String(), subjectKeyID) {
+		if s.rcStore != nil {
+			revoked, err := s.rcStore.IsCertificateRevoked(ctx.Request.Context(), "x509", clientCert.SerialNumber.String(), subjectKeyID)
+			if err != nil {
+				ctx.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "CredentialCheckUnavailable"})
+				return
+			}
+			if revoked {
+				ctx.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "client certificate revoked"})
+				return
+			}
+		}
+		if meta[apis.MetaCertRole] == apis.NodeServiceRole {
+			now := time.Now()
+			if now.Before(clientCert.NotBefore) || !now.Before(clientCert.NotAfter) {
+				ctx.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "NodeCredentialExpired"})
+				return
+			}
+			// A negative cache entry must not extend node authorization after a
+			// durable revocation on another Server. Fail closed on store failures.
+		}
+		if s.rcStore == nil && s.checkCertRevoked(ctx, "x509", clientCert.SerialNumber.String(), subjectKeyID) {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "client certificate revoked"})
 			ctx.Abort()
 			return
 		}
-		meta, _ = cert.GetX509CertMeta(clientCert)
 	} else {
 		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "client certificate required"})
 		ctx.Abort()
@@ -189,33 +196,39 @@ func (s *Server) handleCertCheck(ctx *gin.Context) {
 	ctx.Next()
 }
 
-func (s *Server) handleRevokeCertificate(ctx *gin.Context) {
+func (s *Server) handleCertificateRevocation(ctx *gin.Context) {
 	if !auth.PermissionChecker.IsAdmin(GetCertMetaFromContext(ctx)) {
 		ctx.JSON(http.StatusForbidden, gin.H{"error": "admin permission required"})
 		return
 	}
 
-	var req RevokeCertRequest
-	if err := ctx.BindJSON(&req); err != nil {
+	var input security.CertificateRevocation
+	if err := archiveapi.DecodeRequest(ctx.Writer, ctx.Request, &input); err != nil || input.Validate() != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
-	if s.rcStore != nil {
-		model := &db.RevokedCertificateModel{
-			CertType:         req.CertType,
-			SerialNumber:     req.SerialNumber,
-			SubjectKeyID:     req.SubjectKeyID,
-			RevocationReason: req.Reason,
-			RevokedAt:        time.Now(),
-		}
-		if err := s.rcStore.AddRevokedCertificate(ctx, model); err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to revoke certificate"})
-			return
-		}
-	} else {
-		logger := log.GetLogger()
-		logger.Error(nil, "RevokedCertificateStore is not configured, only in-memory cache will be used for revocation check")
+	serial, valid := new(big.Int).SetString(input.Certificate.SerialNumber, 10)
+	if !valid || serial.Sign() < 0 || (input.Certificate.Type == "ssh" && !serial.IsUint64()) {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid certificate serial number"})
+		return
 	}
-	key := fmt.Sprintf("%s:%s:%s", req.CertType, req.SerialNumber, req.SubjectKeyID)
+	input.Certificate.SerialNumber = serial.String()
+	if s.rcStore == nil {
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "core revocation storage unavailable"})
+		return
+	}
+	model := &db.RevokedCertificateModel{
+		CertType:         input.Certificate.Type,
+		SerialNumber:     input.Certificate.SerialNumber,
+		SubjectKeyID:     input.SubjectMatch.SubjectKeyID,
+		RevocationReason: input.Reason,
+		RevokedAt:        time.Now(),
+	}
+	if err := s.rcStore.AddRevokedCertificate(ctx.Request.Context(), model); err != nil {
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "failed to revoke certificate"})
+		return
+	}
+	key := fmt.Sprintf("%s:%s:%s", input.Certificate.Type, input.Certificate.SerialNumber, input.SubjectMatch.SubjectKeyID)
 	s.rcCache.Set(key, true, gocache.DefaultExpiration)
+	ctx.JSON(http.StatusOK, gin.H{"ok": true})
 }

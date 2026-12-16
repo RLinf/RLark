@@ -45,7 +45,12 @@ rlarkadm uninstall -f deploy-control-plane.yaml --purge -y
 
 ## rlarkctl (rlark-server-cli)
 
-Server CLI tool for certificate management and proxy access.
+Operator-only Server CLI for certificate management and proxy diagnostics,
+maintained under `apps/rlarkadm/cmd/rlarkctl` and `apps/rlarkadm/pkg/servercli`.
+It is not a platform-user CLI. Build with `make -C apps/rlarkadm rlarkctl`;
+the existing command help name `rlark-server-cli`, flags, and behavior remain
+unchanged. Moving the CLI does not grant additional privileges or change
+Server authorization requirements.
 
 ### Global Flags
 
@@ -78,8 +83,8 @@ rlarkctl sign \
 
 ### rlarkctl revoke
 
-!!! warning "Not implemented"
-    This command calls the Gateway certificate-revocation endpoint, whose handler is not implemented. Do not use it as an operational revocation mechanism.
+This command calls Gateway, which forwards to the admin-only core revocation API. Core PostgreSQL is required;
+missing storage returns `503`. Revocation affects subsequent authentication checks, not established sessions.
 
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|

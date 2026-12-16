@@ -10,8 +10,21 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	rlarkmetrics "github.com/rlinf/rlark/apps/rlark/pkg/metrics"
+)
+
+// nodeAgentMetricsHandler is the shared /metrics handler for node-scoped agent
+// processes (both the health router and the node service health router). It
+// merges prometheus.DefaultGatherer (Go + Process collectors) with RLark's
+// business registry so every scrape sees both the standard runtime series and
+// RLark-specific series from this process.
+var nodeAgentMetricsHandler = promhttp.HandlerFor(
+	prometheus.Gatherers{prometheus.DefaultGatherer, rlarkmetrics.Registry},
+	promhttp.HandlerOpts{},
 )
 
 func (a *Agent) runLocalHTTPServer(ctx context.Context) error {
@@ -78,7 +91,7 @@ func (a *Agent) healthRouter() http.Handler {
 		a.startDrain()
 		ctx.Status(http.StatusOK)
 	})
-	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	r.GET("/metrics", gin.WrapH(nodeAgentMetricsHandler))
 	r.GET("/debug/pprof/", gin.WrapF(pprof.Index))
 	r.GET("/debug/pprof/cmdline", gin.WrapF(pprof.Cmdline))
 	r.GET("/debug/pprof/profile", gin.WrapF(pprof.Profile))
@@ -91,12 +104,30 @@ func (a *Agent) healthRouter() http.Handler {
 	return r
 }
 
+// Node-only service health does not expose Kubernetes drain or pprof controls.
+func (a *Agent) nodeServiceHealthRouter() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !a.ready.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.Handle("GET /metrics", nodeAgentMetricsHandler)
+	return mux
+}
+
 func (a *Agent) handleKubernetesProxy(ctx *gin.Context) {
 	if a.localKubeHandler == nil {
 		ctx.AbortWithStatus(http.StatusServiceUnavailable)
 		return
 	}
 	ctx.Request.URL.Path = ctx.Param("path")
+	if !a.guardNativeNodeWrite(ctx) {
+		return
+	}
 	a.localKubeHandler.ServeHTTP(ctx.Writer, ctx.Request)
 }
 

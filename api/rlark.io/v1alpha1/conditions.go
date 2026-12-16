@@ -31,6 +31,14 @@ const (
 	// 当前写入方：控制面 Job / Workflow / Domain 控制器。
 	ConditionTypeValidated = "Validated"
 
+	// ConditionTypeCredentialPolicyReady reports the Domain controller's latest
+	// peer-maintenance result, including whether Pod identity ambiguity blocked
+	// the pass. Policy updates may succeed while this condition is False; True
+	// does not imply usable credentials or network connectivity.
+	// This is Spec-driven: the writer must set ObservedGeneration, and consumers
+	// must compare it with metadata.generation to detect stale conclusions.
+	ConditionTypeCredentialPolicyReady = "CredentialPolicyReady"
+
 	// ConditionTypeProgressing 表示资源正在向期望状态推进的中间过程。
 	// Status=True 表示仍在推进中，Reason 给出当前推进的具体动作；
 	// 推进结束（成功或失败）后写入方必须撤回该 Condition，而不是把它置为 False，
@@ -87,6 +95,11 @@ const (
 	// makes Schedulable False so RLark does not place Tasks the Kubernetes
 	// scheduler would refuse.
 	ConditionTypeKubernetesCordoned = "KubernetesCordoned"
+)
+
+// Stable reasons for Domain credential-policy conditions.
+const (
+	ConditionReasonPodIdentityConflict = "PodIdentityConflict"
 )
 
 // Stable reasons for Node conditions. These identifiers are part of the machine-readable API.

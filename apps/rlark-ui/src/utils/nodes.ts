@@ -19,6 +19,7 @@ export {
   isBusinessWorkerNode,
 };
 export {
+  DISK_USAGE_WARNING_PERCENT,
   formatResourceQuantity,
   getGPUResourceKey,
   getNodeDiskUsage,

@@ -23,6 +23,21 @@ spec:
         - name: rlark-server
           image: {{ .Values.images.server | quote }}
           imagePullPolicy: {{ include "rlark-control-plane.imagePullPolicy" . }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8888
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8888
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
           ports:
             - containerPort: 8443
             - containerPort: 8888
@@ -36,6 +51,8 @@ spec:
             - --tls-domains=localhost,rlark-server,rlark-server.{{ .Release.Namespace }},rlark-server.{{ .Release.Namespace }}.svc
             {{- if .Values.db }}
             - --db-config=/etc/rlark/db.yaml
+            - --db-migration-config=/etc/rlark/core-db-owner.yaml
+            - --storage-managed
             {{- end }}
             {{- include "rlark-control-plane.managementArgs" . | nindent 12 }}
           env:
@@ -47,11 +64,20 @@ spec:
               mountPath: /etc/rlark/db.yaml
               subPath: db.yaml
               readOnly: true
+            - name: db-owner
+              mountPath: /etc/rlark/core-db-owner.yaml
+              subPath: db.yaml
+              readOnly: true
             {{- end }}
       volumes:
         {{- include "rlark-control-plane.managementVolumes" . | nindent 8 }}
         {{- if .Values.db }}
         - name: db-config
-          configMap:
-            name: rlark-db-config
+          secret:
+            secretName: rlark-core-db
+            defaultMode: 0400
+        - name: db-owner
+          secret:
+            secretName: rlark-core-db-migration
+            defaultMode: 0400
         {{- end }}

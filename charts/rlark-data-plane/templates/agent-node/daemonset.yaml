@@ -98,6 +98,14 @@ spec:
               mountPath: /var/run/rlark
             - name: containerd-socket
               mountPath: {{ $socketDir }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /readyz

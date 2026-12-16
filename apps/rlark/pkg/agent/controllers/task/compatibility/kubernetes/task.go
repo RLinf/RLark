@@ -12,9 +12,10 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodeplacement"
 )
 
 // RuntimeKindKubernetes is the Runtime kind selected by Kubernetes Task specs.
@@ -45,13 +46,8 @@ func DecodeTask(task *rlarkv1alpha1.Task) (coordination.TaskSnapshot, error) {
 		return coordination.TaskSnapshot{}, fmt.Errorf("ray workload requires a Pod template")
 	}
 	template := *task.Spec.Workload.Template.DeepCopy()
-	if len(task.Spec.Placement.NodeSelector) != 0 {
-		if template.Spec.NodeSelector == nil {
-			template.Spec.NodeSelector = make(map[string]string, len(task.Spec.Placement.NodeSelector))
-		}
-		for key, value := range task.Spec.Placement.NodeSelector {
-			template.Spec.NodeSelector[key] = value
-		}
+	if err := nodeplacement.ApplyNativeSelector(&template.Spec, task.Spec.Placement.NodeSelector); err != nil {
+		return coordination.TaskSnapshot{}, err
 	}
 	requirements := executionplan.Requirements{}
 	localEnvironments := make([]coordination.LocalEnvironmentDeclaration, 0, len(task.Spec.Environments))

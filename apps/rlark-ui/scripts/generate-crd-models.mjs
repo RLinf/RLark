@@ -19,6 +19,7 @@ const expectedKinds = [
   "Node",
   "Pod",
   "Task",
+  "UniversalPod",
   "UpgradeJob",
   "Workflow",
 ];

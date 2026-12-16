@@ -16,10 +16,16 @@ import {
   type DeploymentConfig,
 } from "../backend";
 import { copyText } from "../utils/clipboard";
+import { isValidAgentID } from "../utils/clusterManagement";
 import { buildDeployYaml } from "../utils/deployYaml";
+import { stringify } from "yaml";
 
 export function CreateClusterPage({ lang }: { lang: Lang }) {
   const [clusterId, setClusterId] = useState("");
+  const [managementMode, setManagementMode] = useState<
+    "ClusterAgent" | "NodeOnly"
+  >("ClusterAgent");
+  const [nodeOnlyYaml, setNodeOnlyYaml] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<SignAgentCertResponse | null>(null);
@@ -57,12 +63,36 @@ export function CreateClusterPage({ lang }: { lang: Lang }) {
   }, []);
 
   const handleSign = async () => {
-    if (!clusterId.trim()) return;
+    const id = clusterId.trim();
+    if (!id) return;
+    if (!isValidAgentID(id)) {
+      setError(
+        zh
+          ? "使用小写字母、数字和连字符，首尾为字母或数字，最长 57 个字符"
+          : "Use lowercase letters, digits and hyphens, starting and ending with a letter or digit, at most 57 characters",
+      );
+      return;
+    }
+    setError("");
+    if (managementMode === "NodeOnly") {
+      setNodeOnlyYaml(
+        stringify({
+          apiVersion: "rlinf.io/v1alpha1",
+          kind: "Cluster",
+          metadata: {
+            name: `rlark-${id}`,
+            labels: { "rlark.io/tenant-id": "default" },
+          },
+          spec: { agentNamespace: `rlark-${id}`, managementMode: "NodeOnly" },
+        }),
+      );
+      return;
+    }
     setLoading(true);
     setError("");
     setResult(null);
     try {
-      setResult(await certificatesApi.sign(clusterId.trim()));
+      setResult(await certificatesApi.sign(id));
       fetchCertList();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -111,8 +141,8 @@ export function CreateClusterPage({ lang }: { lang: Lang }) {
           <h2>{zh ? "创建集群" : "Create Cluster"}</h2>
           <p>
             {zh
-              ? "部署数据面集群前，请自定义集群名称并签发证书。签发成功后，将下方 YAML 内容填入 deploy-conf.yaml 的 cert 字段即可。"
-              : "Before deploying a data-plane cluster, customize the cluster name and sign certificates. After signing, paste the YAML content below into the cert field of your deploy-conf.yaml."}
+              ? "先选择管理形态。统一管理使用 Kubernetes Cluster Agent；分散节点可混合接入 Docker 和裸机，仅提供节点管理服务。"
+              : "Choose a management mode. Unified management uses a Kubernetes Cluster Agent; independent nodes may mix Docker and Raw management services."}
           </p>
         </div>
       </div>
@@ -133,6 +163,31 @@ export function CreateClusterPage({ lang }: { lang: Lang }) {
             </div>
           </div>
           <div className="cert-form">
+            <label>
+              <span>{zh ? "管理形态" : "Management mode"}</span>
+              <select
+                value={managementMode}
+                onChange={(e) => {
+                  setManagementMode(
+                    e.target.value as "ClusterAgent" | "NodeOnly",
+                  );
+                  setResult(null);
+                  setNodeOnlyYaml("");
+                  setError("");
+                }}
+              >
+                <option value="ClusterAgent">
+                  {zh
+                    ? "统一管理（Kubernetes Cluster Agent）"
+                    : "Unified management (Kubernetes Cluster Agent)"}
+                </option>
+                <option value="NodeOnly">
+                  {zh
+                    ? "分散节点（Docker / 裸机）"
+                    : "Independent nodes (Docker / Raw)"}
+                </option>
+              </select>
+            </label>
             <label>
               <span>{zh ? "集群名称" : "Cluster Name"}</span>
               <input
@@ -155,9 +210,13 @@ export function CreateClusterPage({ lang }: { lang: Lang }) {
                 ? zh
                   ? "签发中..."
                   : "Signing..."
-                : zh
-                  ? "签发证书"
-                  : "Sign Certificate"}
+                : managementMode === "NodeOnly"
+                  ? zh
+                    ? "生成集群 YAML"
+                    : "Generate Cluster YAML"
+                  : zh
+                    ? "签发证书"
+                    : "Sign Certificate"}
             </button>
           </div>
 
@@ -166,17 +225,46 @@ export function CreateClusterPage({ lang }: { lang: Lang }) {
             <span>
               <KeyRound size={16} />
               {zh
-                ? "每个集群使用独立证书"
-                : "Dedicated certificate per cluster"}
+                ? managementMode === "NodeOnly"
+                  ? "每个节点独立签发 node-service 证书"
+                  : "每个集群使用独立证书"
+                : managementMode === "NodeOnly"
+                  ? "Dedicated node-service certificate per node"
+                  : "Dedicated certificate per cluster"}
             </span>
             <span>
               <Server size={16} />
               {zh
-                ? "生成 Kubernetes Agent 部署配置"
-                : "Generates Kubernetes Agent deployment"}
+                ? managementMode === "NodeOnly"
+                  ? "生成管理 API 的 Cluster 配置，不安装 Agent"
+                  : "生成 Kubernetes Agent 部署配置"
+                : managementMode === "NodeOnly"
+                  ? "Generates management API Cluster configuration; does not install Agents"
+                  : "Generates Kubernetes Agent deployment"}
             </span>
           </div>
         </section>
+
+        {nodeOnlyYaml && (
+          <section className="cert-result cluster-enrollment-result">
+            <h3>
+              {zh
+                ? "分散节点集群配置（尚未创建）"
+                : "Independent-node configuration (not created yet)"}
+            </h3>
+            <p>
+              {zh
+                ? "在管理 API 上应用此 YAML。示例租户为 default；其他租户需修改标签并签发匹配租户的证书。每个节点使用同一集群 ID，独立节点 ID 与证书。首次认证接入也可自动创建 NodeOnly 集群；不会修改已有集群形态。"
+                : "Apply this YAML to the management API. The example tenant is default; for other tenants change the label and issue matching credentials. Each node uses the same Cluster ID with its own Node ID and credential. First authenticated contact can also create a NodeOnly cluster; existing modes are never changed automatically."}
+            </p>
+            <pre>{nodeOnlyYaml}</pre>
+            <p>
+              {zh
+                ? "请参阅管理指南：Docker / Raw 节点服务接入。此模式不提供任务执行或统一部署 YAML。"
+                : "See the Docker / Raw node service access admin guide. This mode does not provide workload execution or unified deployment YAML."}
+            </p>
+          </section>
+        )}
 
         {result && (
           <section className="cert-result cluster-enrollment-result">

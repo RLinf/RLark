@@ -83,7 +83,17 @@ spec:
 - **Routing Table**: NodeServer uses DomainPeer to locate target Pod's cluster and actual IP
 - **Certificate Distribution**: DomainPeer carries the Domain's certificate and private key; Agent uses it to establish cross-cluster SSH tunnels
 - **Auto-Update**: Domain Controller automatically updates DomainPeer's pods list on Pod create/delete
-- **Ownership**: The Domain Controller stamps every DomainPeer it manages with the `rlinf.io/domain` label, the `rlark.io/parent-uid` annotation, and a controller `OwnerReference` to the Domain. Because Domain is cluster-scoped it may own a namespaced DomainPeer, so deleting the Domain lets Kubernetes garbage-collect its DomainPeers. A DomainPeer whose metadata proves it belongs to a different Domain is never modified or deleted; a DomainPeer created before this metadata existed is adopted once and then left untouched.
+- **Ownership**: The Domain Controller stamps every DomainPeer it manages with the `rlinf.io/domain` label, the `rlinf.io/domain-name` annotation, the `rlark.io/parent-uid` annotation, and a controller `OwnerReference` to the Domain. The label holds a digest and the annotation the readable Domain name; see [API Conventions](developer-guide/api-conventions.md) for the rule. Because Domain is cluster-scoped it may own a namespaced DomainPeer, so deleting the Domain lets Kubernetes garbage-collect its DomainPeers. A DomainPeer whose metadata proves it belongs to a different Domain is never modified or deleted; a DomainPeer created before this metadata existed is adopted once and then left untouched.
+
+## Cluster
+
+A Cluster is a cluster-scoped management grouping; `spec.agentNamespace` identifies
+its Node membership scope. Management mode is distinct from runtime:
+**ClusterAgent** describes unified Kubernetes management, while **NodeOnly** groups
+independent node services and may contain both Docker and Raw Nodes. Missing mode
+on legacy objects means ClusterAgent. NodeOnly management health does not grant
+workload readiness. Field/status contracts are in the [CRD reference](reference/crd.md),
+and enrollment is in [node service access](admin-guide/node-service-access.md).
 
 ## 4. Node
 
@@ -91,7 +101,14 @@ Node represents a **physical/virtual compute node** in a data plane cluster.
 
 ### Concept
 
-Node is automatically reported by the Agent's Push controller, reflecting the node's actual state (addresses, resource capacity, GPU count, etc.).
+Kubernetes Nodes are reported by the Agent's Push controller with discovered
+addresses and resources. Development-stage Docker/Raw service Nodes are enrolled
+through authenticated node-service access and do not imply discovered workload
+capacity or execution support. Desired custom labels (`spec.nodeLabels`) and
+backend annotations (`spec.nodeAnnotations`), actual observations and application
+feedback are distinct. Control-plane administrator annotations remain independent
+of backend annotations; see
+[Node and Resource Management](admin-guide/nodes.md).
 
 ### Key Properties
 
@@ -151,18 +168,7 @@ status:
 
 ### Administrator Metadata
 
-Administrators edit metadata used by both the admin and workspace resource views from each Node's management panel in the Admin UI:
-
-- `rlark.io/city` annotation: administrator-managed physical location
-- `rlark.io/node-category-{cloud,edge,robot}=true` annotations: one or more Node categories
-- `rlark.io/gpu-model` annotation: GPU model for cloud compute Nodes
-- `rlark.io/device-model` annotation: embodied device model for edge compute and robot Nodes
-
-The Admin UI also provides a batch editor: select Nodes in the list, enable only the fields to change, and apply. Disabled fields keep their current values, and clearing an enabled field removes its annotation. These business fields are stored on the KCP Node CR as annotations and are preserved when the Agent refreshes Kubernetes-discovered state. A Node may belong to multiple categories and carry both GPU and embodied-device models.
-
-Workspace node totals and cluster-detail node lists include usable Workers carrying RLark category metadata. Legacy `rlark.io/node-category` values, legacy category labels, and unlabeled Nodes that explicitly advertise GPU or embodied-device resources remain supported. Nodes carrying a Kubernetes `master` or `control-plane` role label remain visible only in the administration workspace and are not counted or shown as workload Workers in the business workspace.
-
-CPU, memory, and GPU usage in Node details is aggregated from the Kubernetes `resources.requests` of non-terminal Pods bound to the Node. It represents scheduler-reserved resources, not real-time hardware utilization from metrics-server. The Node capability snapshot contains only Node-local observations: the selected runtime and version, native `hostNetwork` support, and Kubernetes extended resources. For each extended resource, `count` comes from Node capacity and `available` is allocatable capacity minus the requests reserved by non-terminal Pods; it is not a physical-device health signal. Cluster-level storage classes, cross-cluster routing, service exposure, and remote operation paths are not declared by a Node snapshot. Disk is reported separately from kubelet Stats Summary: the Agent combines nodefs with a dedicated imagefs, while avoiding double-counting when both refer to the same filesystem. The UI shows real used, total, and available storage and warns at 90% usage or when kubelet reports `DiskPressure=True`. The detail page also lists every Worker on the Node with its Job, role, IP, resource requests, and runtime phase.
+Administrators attach business metadata to a Node — physical location, one or more Node categories, GPU model, and embodied-device model — as annotations on the Node CR. Annotations are administrator-owned: the Agent preserves them when it refreshes Kubernetes-discovered state, which is what keeps operator intent separate from discovered facts. For the key reference, the editing workflow, and how this metadata affects Node visibility and reported resources, see [Node and Resource Management](admin-guide/nodes.md).
 
 ## 5. Node Pause/Resume Scheduling
 
@@ -174,14 +180,7 @@ Setting `spec.unschedulable: true` pauses placement of new **RLark** workloads o
 
 ### Usage
 
-```bash
-# PATCH to toggle unschedulable
-curl -X PATCH "http://localhost:8080/api/v1/rlinf.io/v1alpha1/nodes/gpu-node-01?namespace=default" \
-  -H "Content-Type: application/merge-patch+json" \
-  -d '{ "spec": { "unschedulable": true } }'
-```
-
-The Web UI provides a Pause Schedule/Resume Schedule button for each node in the node list.
+Pausing and resuming is a PATCH of `spec.unschedulable` on the Node CR; the executable commands and operational caveats are in [Node and Resource Management](admin-guide/nodes.md). The Web UI provides a Pause Schedule/Resume Schedule button for each node in the node list.
 
 ## 6. Job
 
@@ -283,7 +282,7 @@ status:
 
 After Job Controller reconciliation:
 - Each Task template generates a Task CR named `<job-name>-<task-name>`
-- Tasks have the label `rlinf.io/job=<job-name>` for querying
+- Tasks carry the `rlinf.io/job` label, which holds a digest of the Job name, the `rlinf.io/job-name` annotation with the readable name, and the `rlinf.io/job-uid` label. Query by the digest or by the Job UID; the Job UID identifies one Job instance, so it does not match Tasks of an earlier Job of the same name. A Task written before these keys existed is matched only after the Job controller has reconciled it once and converged its metadata. See [API Conventions](developer-guide/api-conventions.md) for the rule
 - Tasks set OwnerReference to Job; deleting a Job cascades to delete Tasks
 
 ## 7. Job Stop/Start
@@ -294,20 +293,15 @@ Jobs can be suspended and restarted via the `suspended` field in the Job spec, p
 
 Setting `spec.suspended: true` starts an orderly stop without deleting the Job resource. The Job is shown as `Stopping` while RLark waits for the Job and all child Tasks and Workers to stop, and then becomes `Stopped`. After `ArchiveTTL` (default 5 minutes), the Archive Controller deletes the Job CR from kcp (archive), while the persistence backend (PostgreSQL or Kubernetes Secret, test mode) retains the complete Job configuration and final status. Starting the Job later restores it from the persistence backend with the same name and spec.
 
-### How it works
+Stop is a durable desired-state switch rather than an edge-triggered command: it declares that the Job should not be running, and reconciliation converges the child Tasks and their workloads toward that state. Restart is the opposite kind of action — it is not repeatable — so it is carried as a Job-level operation identifier that is performed once instead of being replayed on every reconciliation. Restored or restarted objects receive new Kubernetes UIDs while keeping the same business identity, the Job name.
 
-1. **Stop**: RLark deletes the child Task CRs, waits for their underlying workloads to be cleaned up, and retains the Job CR and configuration. Referenced external PVCs remain outside RLark management. Pod-scoped ephemeral PVCs are deleted with their Pods.
-2. **Archive**: After `ArchiveTTL`, the Archive Controller deletes the Job CR from kcp. The persistence backend retains the complete Job record (spec + status). Deleting the Job CR frees etcd and controller memory; business records remain queryable and restorable.
-3. **Start**: `POST /jobs/:name/start` is the unified start endpoint. If the Job is active (KCP has the CR), it patches `spec.suspended=false` directly. If archived (KCP CR was removed after stop), it restores the Job from the persistence backend with the same name and spec, and sets `spec.suspended=false`. The new CR has a new Kubernetes UID but the same business identity (name). Starting is rejected with `409 Conflict` when every Node selected by a task template belongs to an Offline, Cordoned, Draining, or Delisted Cluster, or belongs to no Cluster at all. The same guard applies to updates and patches that change `spec.suspended` from `true` to `false`, including Restart, so the caller learns immediately instead of leaving the Job Pending. Creating a Job that starts immediately (`spec.suspended: false`) is checked the same way; a Job created with `spec.suspended: true` is only a template and is accepted.
-4. **Restart**: The Job controller treats the restart annotation as a Job-level operation identifier. It deletes the current Task objects, waits for each Agent-owned cleanup finalizer to complete Runtime cleanup, and then creates new Task objects with new Kubernetes UIDs from the templates. The Agent does not interpret the restart annotation itself. Restart leaves referenced external PVCs untouched but replaces Pod-scoped ephemeral PVCs. `Succeeded` and `Failed` Jobs both start a new run from their templates.
-5. **Delete**: Deleting a Job first performs the stop-and-wait sequence, then removes the Job and child Tasks. Referenced external PVCs and hostPath data are not deleted by RLark; Pod-scoped ephemeral PVCs are deleted with their Pods. The persistence backend record is also deleted (PostgreSQL row or Secret).
+Archiving separates a Job's business record from its management-API object. Removing the Job CR after `ArchiveTTL` frees etcd and controller memory, while the persistence backend keeps the complete record so the Job stays queryable and restorable.
 
-### Key Features
+Storage ownership follows the same split. RLark never manages a PVC referenced through `persistentVolumeClaim.claimName`, nor hostPath data; administrators own their lifecycle, and a later Task can reference the same claim and see the same data. Pod-scoped `ephemeral.volumeClaimTemplate` claims are created and deleted by Kubernetes with each Pod, so they do not survive a stop, restart, or delete.
 
-- **External persistent storage**: Stop, restart, and delete do not manage PVCs referenced through `persistentVolumeClaim.claimName`; administrators own their lifecycle.
-- **Existing claim references**: A new Task can explicitly reference the same existing PVC and data. Pod-scoped `ephemeral.volumeClaimTemplate` claims are different: Kubernetes creates and deletes them with each Pod.
-- **Unified start endpoint**: `POST /jobs/:name/start` works for both active and archived Jobs. The frontend calls this endpoint without knowing whether the Job is in kcp or archived.
-- **Web UI integration**: The Web UI provides Stop, Start, Restart, and Delete actions with lifecycle-aware availability
+Starting a Job is rejected when no Node selected by a task template can currently accept work, so the caller learns immediately instead of being left with a Job stuck in `Pending`. A Job created with `spec.suspended: true` is only a template and is accepted without that check.
+
+For the user-visible actions, states, storage caveats, and API equivalents, see [Jobs](user-guide/jobs.md).
 
 When a Workflow is stopped, RLark keeps the Jobs of the current run instead of deleting them. Every Job that is still active is given `spec.suspended: true` and stops in place; Jobs that already reached `Succeeded` or `Failed` keep their own outcome and are not rewritten. The Workflow reports `Stopping` until every Job it owns has come to rest, and only then becomes `Stopped`. Resuming the Workflow dispatches the DAG again and reconciles the surviving Jobs back to their templates, which clears the suspension; a Job that already completed is not run again. Stopped Jobs are still archived like any other Job, so once `ArchiveTTL` (default 5 minutes) has elapsed their CRs are removed from kcp and a later resume recreates them from the templates.
 
@@ -328,7 +322,13 @@ metadata:
   name: ppo-cartpole-v1-actor-head
   namespace: agent-beijing
   labels:
-    rlinf.io/job: ppo-cartpole-v1
+    # The label holds the digest of the Job name; the readable name is in the
+    # annotation. This value is the digest of "ppo-cartpole-v1", so it can be
+    # recomputed and compared.
+    rlinf.io/job: sha256.5a188f5d26a67bedd7b6a6cfb0225f20
+    rlinf.io/job-uid: 3f0a7c1e-9b42-4d8a-9f3b-2c6d5e1a7b04
+  annotations:
+    rlinf.io/job-name: ppo-cartpole-v1
 spec:
   role: Actor
   placement:
@@ -422,7 +422,7 @@ Pod CR is the **control plane mirror** of data plane Pods, reported by the Agent
 
 When a Pod is created in the data plane cluster, the Agent's Pod Push controller reports the Pod info to the control plane, creating a corresponding Pod CR. Pod CR contains Pod identification info (name, owning Task) and runtime status (IP, node, phase).
 
-The management Pod CR is removed when its local data plane Pod no longer exists. This includes legacy Pod CRs created before the local Pod UID label existed: the Agent marks such a Pod as stale (`Unknown`) and deletes the CR after the configured stale TTL.
+The management Pod CR is removed when its local data plane Pod no longer exists.
 
 ### Usage
 
@@ -430,7 +430,7 @@ The management Pod CR is removed when its local data plane Pod no longer exists.
 - **SSH Lookup**: Server's PodCache quickly locates Pod's Agent based on Pod CR
 - **Log Queries**: Gateway finds Pod's Agent via Pod CR and forwards log requests
 
-## 9. Resource Relationship Summary
+## 10. Resource Relationship Summary
 
 ```mermaid
 graph TD
@@ -441,42 +441,28 @@ graph TD
     node["Node<br/>(Namespaced)<br/>Compute Node"]
 ```
 
-## 9. Naming Conventions
+## 11. Naming Conventions
 
 | Namespace Prefix | Meaning | Example |
 |-----------------|---------|---------|
 | `agent-` | Agent workspace | `agent-beijing-01` |
 | `rlark-system` | Default namespace created by Agent | `rlark-system` |
-| Label `rlinf.io/job` | Pod/Task's owning Job | `rlinf.io/job=ppo-cartpole-v1` |
+| Label `rlinf.io/job` | Digest of the owning Job's name (see [API Conventions](developer-guide/api-conventions.md)) | `rlinf.io/job=sha256.<32 hex digits>` |
+| Annotation `rlinf.io/job-name` | Readable name of the owning Job | `rlinf.io/job-name=ppo-cartpole-v1` |
+| Label `rlinf.io/job-uid` | UID of the owning Job | `rlinf.io/job-uid=3f0a7c1e-9b42-4d8a-9f3b-2c6d5e1a7b04` |
 | Annotation `rlinf.io/ray-role` | Ray cluster role | `head` / `worker` |
 
-## 9. Ray Cluster Integration
+## 12. Ray Cluster Integration
 
-Ray configuration is carried by `spec.workload.parameters` for the `rlinf.io/ray` workload at version `v1`. A worker uses `parameters.headTaskName` to reference the concrete head Task in the same namespace. The Job controller also writes the derived `parameters.totalNodes` and `parameters.nodeRankStart` values used by the launcher. The implementation must verify the trusted Job relationship rather than trusting a matching name alone. Existing Ray annotations remain implementation compatibility metadata and must not be used as the canonical new Task declaration:
+Ray is one Workload implementation, selected by the `rlinf.io/ray` workload type at version `v1`, and its configuration is a typed Task declaration carried in `spec.workload.parameters`: the role, the head Task reference, and the inline prepare and run scripts. The Job controller derives total node count and rank ranges from replica counts and writes them into the same parameters, so the launcher never has to infer topology. Historical Ray annotations remain compatibility metadata only and are not a valid declaration for a new Task.
 
-```yaml
-annotations:
-  rlinf.io/ray-role: "head"          # head | worker
-  rlinf.io/ray-total-nodes: "5"     # head only
-  rlinf.io/ray-head-task-name: "actor-head"  # worker only
-```
+The Workload Adapter owns everything Ray-specific — launcher environment, head discovery, and the head Service — while process supervision, tool installation, and shutdown ordering are Runtime facilities that no Task declares. Head discovery is resolved from the declared head Task rather than from a matching name, and a trusted Job relationship must be proven before the reference is honored. Ray's platform ports are fixed compatibility contracts: cluster 6379, dashboard 8265, metrics 8080, head SSH 22, and worker SSH 2222. Task and Job configuration controls roles, replicas, the head Task, domain, and the prepare and run scripts; retry counts and ports are not Task-level settings.
 
-**Process assembly and startup**:
+Shutdown is primary-first: the Ray launcher is stopped and waited for before auxiliary processes such as `sshd` are terminated, so a Ray cluster is never torn down from the side while the primary is still running.
 
-1. Agent's Pull controller resolves `rlinf.io/ray/v1` and strictly decodes `role`, `headTaskName`, `prepare.inline`, and `run.inline`
-2. The Workload Adapter declares only `ray-launcher` as the required primary process, while the SSH Environment Handler declares `sshd` as an optional auxiliary process. Tools installation and supervision are mandatory Runtime facilities and require no Task or Adapter declaration. If a workload unit has no declared primary, the assembler supplies `/rlark-tools/rlark-tools idle`. An SSH failure does not stop the Task: an initial start failure leaves SSH unavailable, while a non-zero exit receives bounded restart attempts; a failed restart or exhausted attempts also leave SSH unavailable. Network and TensorBoard remain independently managed Environment features.
-3. The Binder's Runtime workload assembler installs `rlark-tools`, writes a Task-incarnation-owned supervisor ConfigMap, and changes the main container entrypoint to `rlark-tools supervisor`. The supervisor runs `ray-launcher` and `sshd` as separate OS child processes; RLark-owned Ray orchestration no longer uses mounted shell scripts.
-4. The Adapter consumes the canonical workload parameters and injects the launcher environment, including total-node and rank metadata plus the Head Pod IP. In particular, a worker's `parameters.headTaskName` becomes the same-namespace Head Service DNS name without networking, or `<headTaskName>-0.rlark-domain` when a Network Environment is declared. In the latter case the Adapter also enables the launcher's built-in network barrier: before the prepare script, Head waits for its own `.rlark-domain` name and Worker waits for the Head virtual-domain name to resolve. Cancellation stops the wait. This Go implementation replaces the inactive external `WAIT_NETWORK_SCRIPT` compatibility hook. Compatibility annotations are not the source of these values.
-5. Head node creates a Task-incarnation-owned Service (exposing 6379/8265/8080). Drift in RLark-owned Service fields uses delete-and-recreate replacement, which can briefly interrupt access and change API-server-assigned addresses or ports; Kubernetes defaults and allocations alone do not trigger replacement.
-6. `ray-launcher` verifies that the configured Ray CLI is executable before issuing Ray commands. Worker nodes then resolve and wait for Head before joining the cluster. The head waits for the declared node count and runs `ray status`; the cluster readiness check remains non-fatal for compatibility, while a failed `ray status` is fatal.
+For the Ray parameter contract, launcher environment, and head Service handling, see the [Ray Kubernetes Workload Adapter documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes/README.md). For process supervision, auxiliary-process policy, and shutdown ordering, see the [Runtime supervision documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes/supervision/README.md).
 
-Supervisor configuration changes update a Pod-template revision annotation and therefore roll out the workload. SSH public-key rotation updates only the separately projected Secret after the initial migration rollout; raw key bytes are not stored in the supervisor ConfigMap.
-
-Shutdown is primary-first. On Pod termination, the supervisor asks `ray-launcher` to stop and waits for its actual exit without starting its own timeout; Kubernetes' Pod termination grace remains the final bound if the primary hangs. Only after the primary exits does the supervisor terminate `sshd` and other declared auxiliaries, allowing them up to 15 seconds before force-killing any remainder.
-
-Ray's platform ports remain fixed compatibility contracts: cluster 6379, dashboard 8265, metrics 8080, head SSH 22, and worker SSH 2222. Task/Job configuration controls roles, replicas (from which total nodes and rank ranges are derived), the head Task, domain, `prepare.inline`, and `run.inline`. A workload image may continue to set `RAY_TEMP_DIR` and the existing `RAY_health_check_*` / `RAY_num_heartbeats_timeout` environment variables. Retry counts and ports are not currently Task-level settings. The standalone `ray-launcher` command also accepts Ray, Bash, and Python binary flags, but the built-in Adapter uses their defaults.
-
-## 14. Object Storage & PVCs
+## 13. Object Storage & PVCs
 
 RLark mounts remote storage to training tasks with Kubernetes generic ephemeral volumes.
 
@@ -513,7 +499,7 @@ A declaration in the list represents configured distribution intent. PVC provisi
 
 `pvcStorageMap` and `pvcSizeGbMap` are not part of the canonical Task schema. Use `ephemeral.volumeClaimTemplate`; upgrading deployments may require old Tasks or Jobs to be deleted and recreated.
 
-## 15. User Authentication
+## 14. User Authentication
 
 RLark authenticates Web UI and API requests with short-lived JWT access tokens. The verified `admin` and `user` roles enforce coarse-grained API authorization: platform operations are available to both roles, while control-plane configuration and credential management require `admin`.
 
@@ -526,7 +512,7 @@ RLark authenticates Web UI and API requests with short-lived JWT access tokens. 
 
 `user` can manage Jobs, Workflows, Tasks, Pods, terminal sessions, SSH keys, and storage objects, and read cluster, node, Domain, image, StorageClass, and system configuration data. Node and Domain mutations, certificates, image registries, system configuration updates, StorageClass management, and Addon management require `admin`. This is role-level authorization; per-user resource ownership, including SSH key ownership, is not yet enforced.
 
-## 16. Addon (Component Management)
+## 15. Addon (Component Management)
 
 Addon is RLark's component management system, allowing users to install, configure, and manage third-party components (device plugins, monitoring agents, etc.) across multiple data plane clusters.
 
@@ -536,7 +522,7 @@ Addons are managed through three layers:
 
 1. **Addon Catalog** (`/api/v1/addons`) — A curated list of available addons (e.g., `embodied-runtime-device-plugin`). Each addon includes Kubernetes manifests (DaemonSet, ConfigMap, RBAC) and configurable values.
 2. **Addon CRD** (`rlinf.io/v1alpha1/Addon`) — A Kubernetes-style CR representing an installed addon instance in a specific data plane cluster. The Spec specifies the addon name, version, and configuration values.
-3. **Addon Controller** (`../pkg/agent/controllers/addon/pull.go`) — The Agent's Pull controller watches Addon CRs, renders the addon manifests with the configured values, and applies them to the local Kubernetes cluster.
+3. **Addon Controller** — The Agent's Pull controller watches Addon CRs, renders the addon manifests with the configured values, and applies them to the local Kubernetes cluster.
 
 ### Addon Lifecycle
 
@@ -584,7 +570,7 @@ status:
 - **Auto-apply**: Agent's Pull controller automatically applies manifests when Addon CR is created or updated
 - **Mutating Webhook**: The Device Plugin includes a mutating admission webhook that auto-injects a `devinit` init container into Pods requesting `rlinf.io/device`, creating macvlans in the Pod's network namespace without manual configuration
 
-## 17. Web Terminal
+## 16. Web Terminal
 
 Web Terminal provides interactive Pod terminal access directly from the Web UI.
 
@@ -600,16 +586,9 @@ Browser ──WebSocket──▶ Gateway ──proxy via Server──▶ Agent �
 
 ### How it works
 
-1. User clicks "Terminal" on a Pod in the Web UI, opening the session in a new browser tab. Multiple Pods can therefore have active terminal tabs at the same time.
-2. The new tab establishes a WebSocket connection to Gateway at `GET /api/v1/rlinf.io/v1alpha1/pods/{name}/terminal`
-3. Gateway proxies the WebSocket connection through Server to the Pod's Agent
-4. Agent opens an exec session into the Pod's container and streams I/O
-5. The terminal session persists until the WebSocket is closed
+Every terminal session runs over a single WebSocket that Gateway proxies through Server to the Pod's Agent, which opens an exec session into the container and streams I/O. Sessions open in their own browser tab, so several Pods can have live terminals at once, and a session lasts exactly as long as its WebSocket. Because the transport is a plain byte stream, interactive full-screen programs such as Vim work; printable and terminal control keys are forwarded while browser shortcuts and IME composition stay with the browser. A shell exit is reported as a normal close with its exit code, which keeps process exit distinguishable from a transport failure. For the endpoint contract see the [API Reference](api/reference.md); for the console workflow see [Jobs](user-guide/jobs.md).
 
-The Web Terminal supports interactive full-screen programs such as Vim on macOS Safari. Printable keys and terminal control keys are forwarded directly while browser shortcuts and IME composition remain handled by the browser.
-When the shell exits (for example, after `exit`), the proxy chain forwards a normal WebSocket close frame. The UI reports the process exit code when it is non-zero, while transport failures remain distinguishable from process exit.
-
-## 18. Pod HTTP Proxy
+## 17. Pod HTTP Proxy
 
 Pod HTTP Proxy allows direct HTTP access to Pods managed by RLark through the Server → Agent proxy chain.
 
@@ -625,21 +604,16 @@ Client ──HTTP──▶ Gateway ──proxy via Server──▶ Agent ──r
 
 ### How it works
 
-1. Client sends `ANY /api/podproxy/{podName}:{port}/*path` or `ANY /api/taskproxy/{taskName}:{port}/*path` to Gateway
-2. Gateway forwards the request to Server
-3. Server looks up the Pod in the pod cache (by Pod name or Task name) to get the Pod's real IP and Agent ID
-4. Server constructs a reverse proxy to the target Agent, targeting `0.0.0.0:1` (Agent's local server)
-5. Agent receives the request at `/api/proxy/http://<podIP>:<port>/<path>` and reverse-proxies to the Pod
-6. The response flows back through the same chain
+A request names a Pod or a Task plus a port. Server resolves that name to the Pod's real address and owning Agent from its Pod cache, then reverse-proxies the request through that Agent's tunnel into the Pod. Callers therefore never need the Pod IP, and no inbound route into the data plane cluster is required. The proxy is transparent to HTTP method and payload, and access is gated by the client certificate's permissions rather than by the proxy itself. For the endpoint contract see the [API Reference](api/reference.md).
 
 ### Key Features
 
 - **No direct Pod IP needed**: Users only need the Pod name or Task name and port
-- **Dual resolution**: Proxy by Pod name (`/api/podproxy/`) or Task name (`/api/taskproxy/`)
+- **Dual resolution**: Proxy by Pod name or by Task name
 - **Certificate-based access control**: Access is gated by the client certificate's permissions
 - **Transparent proxy**: All HTTP methods (GET, POST, PUT, DELETE, etc.) are supported
 
-## 19. TensorBoard Proxy
+## 18. TensorBoard Proxy
 
 TensorBoard Proxy provides a web-based visualization dashboard for training metrics (loss curves, scalar summaries, histograms, etc.) directly from the RLark Web UI, without needing to expose TensorBoard ports externally.
 
@@ -655,13 +629,7 @@ Browser ──HTTP──▶ Gateway ──proxy to Server──▶ Server ──
 
 ### How it works
 
-1. The `rlinf.io/tensorboard/v1` Environment Handler declares TensorBoard as a restartable Kubernetes sidecar when `parameters.logDir` is non-empty; it is independent of the Ray supervisor processes
-2. Gateway injects a `tensorBoardProxy` field into Task status responses, pointing to the proxy URL
-3. User clicks the TensorBoard link in the Web UI
-4. Browser sends a request to `GET /api/v1/rlinf.io/v1alpha1/tasks/{name}/tensorboard/`
-5. Gateway resolves the Task's Pod via the KCP API and proxies the request to the Server's Pod Proxy
-6. Gateway rewrites HTML/CSS responses to ensure all asset paths (fonts, JS, API calls) work through the proxy prefix
-7. TensorBoard UI renders in the browser as if it were accessed directly
+TensorBoard is an explicitly requested Environment, not an implicit feature: the `rlinf.io/tensorboard/v1` Environment Handler declares it as a restartable Kubernetes sidecar when `parameters.logDir` is set, independently of any Ray supervisor process. Gateway advertises the resulting proxy URL in Task status responses and serves the dashboard over the Pod HTTP Proxy chain, rewriting page and asset paths so the UI works behind the proxy prefix. Port 6006 therefore stays internal to the Pod. For the endpoint contract see the [API Reference](api/reference.md).
 
 ### Key Features
 
@@ -678,19 +646,19 @@ environments:
       logDir: /data/tensorboard
 ```
 
-## 20. SSH Key Management
+## 19. SSH Key Management
 
 SSH Key Management allows users to upload SSH public keys through the API or Web UI. A registered key authenticates its named user to the RLark SSH bastion. Workload SSH is declared by `rlinf.io/ssh/v1`; its `parameters.authorizedKeys` array is Task-scoped desired-state material.
 
 ### Concept
 
-Keys are stored by username in a Kubernetes Secret (`rlark-ssh-user-keys`) in the control plane namespace. The SSH server verifies that the presented key is registered for the SSH username. The current implementation does **not** authorize that user for particular Pods; after bastion authentication, there is no per-user or per-Pod policy check. Selecting a key while creating a Job is separate from bastion authorization and places that public key in the generated workload configuration.
+Registered keys belong to core security storage. Database-configured Server imports the legacy Secret; Gateway uses that service when `--core-security` is enabled. Secret-backed access remains a compatibility mode. The SSH server verifies the named username and key. Per-user or per-Pod authorization is not implemented. Selecting a key for a Job separately places public-key material in workload configuration. See the [security API contract](api/reference.md) and [rollout procedure](admin-guide/upgrade.md).
 
 ### API
 
 - `GET /api/v1/ssh-user-keys` — list all SSH keys (optionally filtered by user)
 - `POST /api/v1/ssh-user-keys` — add a new SSH public key for a user
-- `DELETE /api/v1/ssh-user-keys/:id` — delete a key by index
+- `DELETE /api/v1/ssh-user-keys/:id` — delete a key using the backend-specific identifier; see the [API reference](api/reference.md)
 
 ### Key Features
 
@@ -699,3 +667,12 @@ Keys are stored by username in a Kubernetes Secret (`rlark-ssh-user-keys`) in th
 - **Conflict detection**: Duplicate keys are detected and rejected with a 409 response
 - **Retry on conflict**: The API automatically retries on write conflicts (up to 5 attempts)
 - **Key validation**: Public keys are validated using `golang.org/x/crypto/ssh` before storage
+## UniversalPod
+
+UniversalPod is a desired, node-bound container group produced from a Task by
+the control plane. One group is one execution instance even when it contains
+multiple containers. Task UID identifies its owner incarnation; node business
+identity and UID identify its binding; execution ID and version fence its run
+and desired definition. Pod remains the observed-instance resource, not the
+desired definition. This is a control-plane persistence preview, not Docker
+execution support. See the [API boundary](api/reference.md#universalpod-control-plane-preview).

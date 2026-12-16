@@ -157,9 +157,7 @@ func TestNodeDrainMarkerKeepsTaskSuspendedAndUnmarkingResumesIt(t *testing.T) {
 		rlarkv1alpha1.NodeDrainSuspendedAnnotation: "node-a",
 	}
 	task.Spec.Suspended = true
-	scheme := jobTestScheme(t)
-	c := jobTestClientBuilder(scheme).WithObjects(task).Build()
-	r := &Reconciler{Client: c, Scheme: scheme}
+	r, c := reconcilerWithDefaultPlacement(t, task)
 
 	if _, err := r.reconcileTaskInNamespace(context.Background(), job, job.Spec.Tasks[0], task.Namespace, logr.Discard()); err != nil {
 		t.Fatal(err)
@@ -237,9 +235,7 @@ func TestNodeDrainAfterClusterDrainResumesOnceMarkersCleared(t *testing.T) {
 		t.Fatalf("test setup: drain changed the digest %q -> %q", runningDigest, digest)
 	}
 
-	scheme := jobTestScheme(t)
-	c := jobTestClientBuilder(scheme).WithObjects(task).Build()
-	r := &Reconciler{Client: c, Scheme: scheme}
+	r, c := reconcilerWithDefaultPlacement(t, task)
 	ctx := context.Background()
 	var got rlarkv1alpha1.Task
 	if err := c.Get(ctx, client.ObjectKeyFromObject(task), &got); err != nil {
@@ -272,9 +268,7 @@ func TestClusterUndrainAllowsJobResume(t *testing.T) {
 	}
 	task := buildTask(job, job.Spec.Tasks[0], "job-worker", "default")
 	task.Annotations = map[string]string{rlarkv1alpha1.ClusterStoppedAnnotation: "true"}
-	scheme := jobTestScheme(t)
-	c := jobTestClientBuilder(scheme).WithObjects(task).Build()
-	r := &Reconciler{Client: c, Scheme: scheme}
+	r, c := reconcilerWithDefaultPlacement(t, task)
 
 	if _, err := r.reconcileTaskInNamespace(context.Background(), job, job.Spec.Tasks[0], task.Namespace, logr.Discard()); err != nil {
 		t.Fatalf("apply drain stop request: %v", err)

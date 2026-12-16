@@ -1,0 +1,24 @@
+db:
+  host: postgresql
+  port: 5432
+  database: rlark_core
+  user: rlark_core
+  password: core-runtime-test-only
+gatewayDB:
+  host: postgresql
+  port: 5432
+  database: rlark_gateway
+  user: rlark_gateway
+  password: gateway-runtime-test-only
+dbMigration:
+  host: postgresql
+  port: 5432
+  database: rlark_core
+  user: core_migration
+  password: core-migration-test-only
+gatewayDBMigration:
+  host: postgresql
+  port: 5432
+  database: rlark_gateway
+  user: gateway_migration
+  password: gateway-migration-test-only

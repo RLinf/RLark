@@ -12,8 +12,14 @@ Onboarding a Kubernetes data plane requires an Agent certificate and a `DeployCo
 
 1. Sign in to the administrator console at `http://<host>:5173/admin`.
 2. Open **Cluster Management** → **Create Cluster**.
-3. Enter only the cluster name, for example `my-cluster-01`.
+3. Enter the cluster ID, for example `my-cluster-01`: 1–57 lowercase letters, digits or hyphens, starting and ending with a letter or digit.
 4. Choose **Sign Certificate**.
+
+This value is the Agent's certificate identity, not a free-form display name. Both unified Agent and
+NodeOnly creation validate it; the backend also rejects invalid IDs before signing. See the
+[certificate API contract](../api/reference.md). If an existing credential contains an invalid ID,
+choose a valid ID, issue new credentials and update the affected Agent configuration. Do not edit the
+certificate or rely on automatic case conversion.
 
 > **Screenshot note:** Screenshots are from an example environment. Resource names and data are illustrative; your environment will differ.
 
@@ -52,8 +58,8 @@ cert:
 
 kubernetes:
   kubeconfig: ~/.kube/config
-  agent-image: ghcr.io/rlinf/rlark:v0.1.0
-  image: ghcr.io/rlinf/rlark:v0.1.0
+  agent-image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.1
 ```
 
 Replace `kubernetes.kubeconfig` with a kubeconfig that can deploy to the target cluster and set available Agent and RLark tools images. `kubernetes.image` supplies mandatory Task tools and optional network/SSH facilities; the Kubernetes cluster Agent rejects an empty/blank value at startup. Setting `kubernetes.agent-image` alone does not supply the tools image. See [Configuration Reference](../reference/configuration.md) for all accepted keys.

@@ -54,6 +54,14 @@ func New(auth Authorizer, errorWriter ErrorWriter) *Server {
 	}
 }
 
+// HealthProbe returns whether the Server currently has at least one active
+// client session. Used by higher layers (e.g. SSH relay Provider metrics)
+// to publish a health gauge; this method never blocks and never allocates
+// beyond the O(len(clients)) slice copy.
+func (s *Server) HealthProbe() bool {
+	return len(s.ListClients()) > 0
+}
+
 // ServeHTTP authenticates and upgrades an incoming request, then serves its
 // remote-dialer session until the request is canceled or the connection closes.
 func (s *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {

@@ -55,7 +55,7 @@ func (h *hostsSyncer) Run(ctx context.Context) error {
 	logger := log.FromContext(ctx)
 
 	if err := h.syncOnce(ctx); err != nil {
-		logger.Info("Initial hosts sync failed", "err", err)
+		logger.Info("Initial hosts sync failed", "error", err)
 	}
 
 	repairTicker := time.NewTicker(time.Second)
@@ -78,7 +78,7 @@ func (h *hostsSyncer) Run(ctx context.Context) error {
 			watching = false
 			watchEnabled = result.supported
 			if result.err != nil {
-				logger.Info("Hosts watch failed", "err", result.err)
+				logger.Info("Hosts watch failed", "error", result.err)
 				select {
 				case <-time.After(time.Second):
 				case <-ctx.Done():
@@ -87,17 +87,17 @@ func (h *hostsSyncer) Run(ctx context.Context) error {
 			}
 			if result.hosts != nil {
 				if err := h.applyHosts(result.hosts, result.version); err != nil {
-					logger.Info("Hosts sync failed", "err", err)
+					logger.Info("Hosts sync failed", "error", err)
 				}
 			}
 		case <-repairTicker.C:
 			if err := h.repairHostsFile(); err != nil {
-				logger.Info("Hosts file repair failed", "err", err)
+				logger.Info("Hosts file repair failed", "error", err)
 			}
 		case <-pollTicker.C:
 			if !watchEnabled {
 				if err := h.syncOnce(ctx); err != nil {
-					logger.Info("Hosts sync failed", "err", err)
+					logger.Info("Hosts sync failed", "error", err)
 				}
 			}
 		case <-ctx.Done():

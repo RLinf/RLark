@@ -20,12 +20,12 @@ import (
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/kubernetes/podunit"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/environment"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
-	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/process"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/environment"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
+	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/execution/process"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 

@@ -32,20 +32,22 @@ const (
 // module, which the walked tree cannot see, so the classification is keyed by
 // identifier rather than resolved through the type checker.
 var conditionContractsByConstName = map[string]conditionContract{
-	"ConditionTypeValidated":   conditionContractSpecDriven,
-	"ConditionTypeProgressing": conditionContractSpecDriven,
-	"ConditionTypeReady":       conditionContractObservationDriven,
-	"ConditionTypeDegraded":    conditionContractObservationDriven,
+	"ConditionTypeCredentialPolicyReady": conditionContractSpecDriven,
+	"ConditionTypeValidated":             conditionContractSpecDriven,
+	"ConditionTypeProgressing":           conditionContractSpecDriven,
+	"ConditionTypeReady":                 conditionContractObservationDriven,
+	"ConditionTypeDegraded":              conditionContractObservationDriven,
 }
 
 // conditionContractsByValue classifies the same condition types by the string
 // they carry, so that a hand-written literal cannot escape the rule by
 // bypassing the constant.
 var conditionContractsByValue = map[string]conditionContract{
-	"Validated":   conditionContractSpecDriven,
-	"Progressing": conditionContractSpecDriven,
-	"Ready":       conditionContractObservationDriven,
-	"Degraded":    conditionContractObservationDriven,
+	"CredentialPolicyReady": conditionContractSpecDriven,
+	"Validated":             conditionContractSpecDriven,
+	"Progressing":           conditionContractSpecDriven,
+	"Ready":                 conditionContractObservationDriven,
+	"Degraded":              conditionContractObservationDriven,
 }
 
 // TestConditionLiteralsHonourTheirGenerationContract enforces the half of the
@@ -147,6 +149,9 @@ func build() []any {
 		metav1.Condition{Type: somethingElse},
 		sharedreconcile.ConditionMutation{Condition: metav1.Condition{Type: rlarkv1alpha1.ConditionTypeProgressing}, Remove: true},
 		sharedreconcile.ConditionMutation{Condition: metav1.Condition{Type: rlarkv1alpha1.ConditionTypeProgressing}, Remove: false},
+		metav1.Condition{Type: rlarkv1alpha1.ConditionTypeCredentialPolicyReady},
+		metav1.Condition{Type: "CredentialPolicyReady"},
+		metav1.Condition{Type: rlarkv1alpha1.ConditionTypeCredentialPolicyReady, ObservedGeneration: domain.Generation},
 	}
 }
 `
@@ -172,6 +177,8 @@ func build() []any {
 		"14: observation-driven condition Degraded must not set ObservedGeneration",
 		"15: observation-driven condition Degraded must not set ObservedGeneration",
 		"18: spec-driven condition Progressing must set ObservedGeneration",
+		"19: spec-driven condition CredentialPolicyReady must set ObservedGeneration",
+		"20: spec-driven condition CredentialPolicyReady must set ObservedGeneration",
 	}
 	if strings.Join(reported, "\n") != strings.Join(expected, "\n") {
 		t.Fatalf("lint findings differ\nwant:\n%s\ngot:\n%s", strings.Join(expected, "\n"), strings.Join(reported, "\n"))

@@ -4,10 +4,11 @@ import (
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 // DeploymentStatusPhase projects a Deployment's current generation and conditions.
@@ -56,6 +57,41 @@ func StatefulSetStatusPhase(statefulSet *appsv1.StatefulSet) (rlarkv1alpha1.Task
 	return rlarkv1alpha1.TaskPhasePending, ""
 }
 
+// JobStatusPhase uses native terminal conditions; Pod counts only describe progress.
+func JobStatusPhase(job *batchv1.Job) (rlarkv1alpha1.TaskPhase, string) {
+	for _, condition := range job.Status.Conditions {
+		if condition.Status != corev1.ConditionTrue {
+			continue
+		}
+		var phase rlarkv1alpha1.TaskPhase
+		var message string
+		switch condition.Type {
+		case batchv1.JobComplete:
+			phase, message = rlarkv1alpha1.TaskPhaseSucceeded, "all pods completed successfully"
+		case batchv1.JobFailed:
+			phase, message = rlarkv1alpha1.TaskPhaseFailed, "job failed"
+		default:
+			continue
+		}
+		if condition.Reason != "" {
+			message = condition.Reason
+		}
+		if condition.Message != "" {
+			message = condition.Message
+			if condition.Reason != "" {
+				message = condition.Reason + ": " + condition.Message
+			}
+		}
+		return phase, message
+	}
+
+	if job.Status.Active > 0 {
+		return rlarkv1alpha1.TaskPhaseRunning, fmt.Sprintf("%d pods running", job.Status.Active)
+	}
+
+	return rlarkv1alpha1.TaskPhasePending, "job pending"
+}
+
 var abnormalReasons = map[string]struct{}{"ImagePullBackOff": {}, "ErrImagePull": {}, "InvalidImageName": {}, "CreateContainerConfigError": {}, "CreateContainerError": {}, "CrashLoopBackOff": {}, "OOMKilled": {}, "ContainerCannotRun": {}, "DeadlineExceeded": {}}
 
 // abnormalObjectReasons lists the workload-root failures that keep a workload
@@ -83,7 +119,7 @@ func ObjectFailureMessage(conditions []agentruntime.ObjectCondition) (string, bo
 	return "", false
 }
 
-// InstanceFailureMessage returns the first recognized terminal container failure.
+// InstanceFailureMessage returns the first recognized container failure diagnostic.
 func InstanceFailureMessage(snapshot agentruntime.InstanceSnapshot) (string, bool) {
 	for _, instance := range snapshot.Instances {
 		// TODO(execution): Improve failure selection for Pods with multiple

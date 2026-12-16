@@ -18,7 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/process"
+	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/execution/process"
 )
 
 const APIVersion = "rlark.io/supervisor/v1alpha1"

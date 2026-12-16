@@ -27,7 +27,7 @@ import (
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/binding"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/binding"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
@@ -72,7 +72,7 @@ func TestTaskAssemblyBuildReturnsOnlyCompleteWiring(t *testing.T) {
 	if c.host.Bundle.Implementations != c.execution.Implementations.(workloadImplementationRegistry) || a.resync.host != c.host || a.resync.namespace != input.ManagementNamespace {
 		t.Fatal("Host, Coordinator, observations and resync were not assembled together")
 	}
-	if c.observationScope.Namespace != tenant.DefaultNamespace || len(a.observers.controllers) != 2 || requests.Load() != 10 {
+	if c.observationScope.Namespace != tenant.DefaultNamespace || len(a.observers.controllers) != 3 || requests.Load() != 13 {
 		t.Fatalf("scope=%v observers=%d preflight=%d", c.observationScope, len(a.observers.controllers), requests.Load())
 	}
 	if c.PullMaxConcurrentReconciles != 2 || c.PushMaxConcurrentReconciles != 3 || a.setupTried {
@@ -285,7 +285,7 @@ func TestTaskAssemblySetupIsSingleAttemptEvenAfterFailure(t *testing.T) {
 			if err := a.Setup(management, local); err == nil || len(management.added)+len(local.added) != count {
 				t.Fatal("Setup retried on a partially installed manager")
 			}
-			if requests.Load() != 10 {
+			if requests.Load() != 13 {
 				t.Fatal("Setup performed API activity or started watches")
 			}
 		})
@@ -435,7 +435,7 @@ func TestKubernetesExecutionSettingsPreserveEnvironmentDefaults(t *testing.T) {
 		t.Setenv("KUBERNETES_SUPPORT_SIDECAR_FEATURE", value)
 		t.Setenv(tensorBoardImageEnv, " ")
 		config := KubernetesExecutionConfigFromEnvironment("rlark:test")
-		if config.Image != "rlark:test" || config.TensorBoardImage != defaultTensorBoardImage || config.RestartableInitContainers != (value != "false") {
+		if config.Image != "rlark:test" || config.TensorBoardImage != defaultTensorBoardImage || config.RestartableInitContainers {
 			t.Fatalf("environment %q changed configuration semantics: %#v", value, config)
 		}
 	}

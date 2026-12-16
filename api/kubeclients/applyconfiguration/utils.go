@@ -79,6 +79,12 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &rlarkiov1alpha1.MaintenanceWindowApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("Node"):
 		return &rlarkiov1alpha1.NodeApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("NodeAgentService"):
+		return &rlarkiov1alpha1.NodeAgentServiceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("NodeAnnotationsStatus"):
+		return &rlarkiov1alpha1.NodeAnnotationsStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("NodeBackendObservation"):
+		return &rlarkiov1alpha1.NodeBackendObservationApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("NodeCapabilitySnapshot"):
 		return &rlarkiov1alpha1.NodeCapabilitySnapshotApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("NodeDeviceCapability"):
@@ -91,6 +97,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &rlarkiov1alpha1.NodeIdentityApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("NodeInfo"):
 		return &rlarkiov1alpha1.NodeInfoApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("NodeLabelsStatus"):
+		return &rlarkiov1alpha1.NodeLabelsStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("NodeNetworkCapability"):
 		return &rlarkiov1alpha1.NodeNetworkCapabilityApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("NodeOperationRequest"):
@@ -139,6 +147,26 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &rlarkiov1alpha1.TaskWorkloadCarrierApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("TaskWorkloadSpec"):
 		return &rlarkiov1alpha1.TaskWorkloadSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPod"):
+		return &rlarkiov1alpha1.UniversalPodApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodExecution"):
+		return &rlarkiov1alpha1.UniversalPodExecutionApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodMember"):
+		return &rlarkiov1alpha1.UniversalPodMemberApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodNodeReference"):
+		return &rlarkiov1alpha1.UniversalPodNodeReferenceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodObservation"):
+		return &rlarkiov1alpha1.UniversalPodObservationApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodRunOperation"):
+		return &rlarkiov1alpha1.UniversalPodRunOperationApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodRuntimeReference"):
+		return &rlarkiov1alpha1.UniversalPodRuntimeReferenceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodSpec"):
+		return &rlarkiov1alpha1.UniversalPodSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodStatus"):
+		return &rlarkiov1alpha1.UniversalPodStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UniversalPodTaskReference"):
+		return &rlarkiov1alpha1.UniversalPodTaskReferenceApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("UpgradeJob"):
 		return &rlarkiov1alpha1.UpgradeJobApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("UpgradeJobCondition"):

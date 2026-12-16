@@ -1,4 +1,5 @@
 import type { CRDPod } from "../types";
+import { parentNameFromLabel } from "./crd.js";
 
 export type NodeWorkload = {
   /** Distinct Job names owning the active Pods, sorted for stable rendering. */
@@ -17,7 +18,11 @@ export function isActiveWorkerPhase(phase?: string): boolean {
 }
 
 type TaskLike = {
-  metadata?: { name?: string; labels?: Record<string, string> };
+  metadata?: {
+    name?: string;
+    labels?: Record<string, string>;
+    annotations?: Record<string, string>;
+  };
 };
 
 type NodeRef = { metadata?: { name?: string; namespace?: string } };
@@ -43,7 +48,7 @@ export function buildNodeWorkloads(
   for (const task of tasks) {
     const name = task.metadata?.name;
     if (!name) continue;
-    taskJobs.set(name, task.metadata?.labels?.["rlinf.io/job"] ?? "");
+    taskJobs.set(name, parentNameFromLabel(task.metadata, "rlinf.io/job"));
   }
 
   const workloads = new Map<string, { jobs: Set<string>; workers: number }>();

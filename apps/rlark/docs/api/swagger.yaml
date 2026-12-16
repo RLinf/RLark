@@ -8,8 +8,8 @@ info:
     network or behind an authenticated access-control layer. Domain resources
     group virtual addresses and scope cross-cluster forwarding; they do not
     isolate underlying infrastructure or ordinary Kubernetes networking. The
-    registered Gateway certificate-revocation route is not implemented and is
-    intentionally omitted from this specification.
+    certificate-revocation route requires core PostgreSQL. Core-backed snapshot
+    and restore services use authenticated tenant delegation.
   version: v1alpha1
 
 servers:
@@ -35,6 +35,64 @@ tags:
     description: Gateway Prometheus metrics
 
 paths:
+  /api/v1/snapshots/query:
+    post:
+      tags: [Job]
+      summary: Query saved resource snapshots
+      description: Opt-in preview contract; saved resource observations are not a stable business-object API.
+      operationId: querySnapshots
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, view, filters]
+              properties:
+                kind: {type: string, enum: [jobs, tasks, workflows, nodes]}
+                view: {type: string, enum: [latest, instances]}
+                filters:
+                  type: object
+                  required: [limit]
+                  additionalProperties: false
+                  properties:
+                    limit: {type: integer, minimum: 1, maximum: 500}
+                    offset: {type: integer, minimum: 0}
+                    namespace: {type: string}
+                    fields:
+                      type: array
+                      items:
+                        type: object
+                        required: [path, op, value]
+                        properties:
+                          path: {type: string, enum: [status.phase, metadata.name, metadata.uid, spec.domain]}
+                          op: {type: string, enum: ['=', '!=']}
+                          value: {type: string}
+                    labels:
+                      type: array
+                      items:
+                        type: object
+                        required: [key, op, value]
+                        properties:
+                          key: {type: string}
+                          op: {type: string, enum: ['=', '!=', in]}
+                          value: {type: string}
+                    tags:
+                      type: array
+                      items:
+                        type: object
+                        required: [key, value]
+                        properties:
+                          key: {type: string}
+                          value: {type: string}
+                    order:
+                      type: array
+                      items: {type: string, description: 'name, namespace, created_at, uid or status.phase; optional asc/desc.'}
+      responses:
+        '200':
+          description: Authorized snapshot page with instance references and content revisions
+        '400': {description: Unsupported query}
+        '503': {description: Core archive unavailable}
   /api/v1/images:
     get:
       tags: [Image]
@@ -378,21 +436,29 @@ paths:
         the cluster-drain and node-drain stop markers on its Tasks (the explicit
         resume action for drained Tasks) and patches spec.suspended=false
         directly. If archived (KCP CR was removed after stop), restores the Job
-        from the persistence backend and creates a new CR.
+        synchronously through core from its latest saved state under the same name.
+        Restoration returns the created Job directly and does not maintain an operation record.
+        Tasks with nonempty management placement selectors must pass current-state
+        tenant, Cluster ownership/availability, Node scheduling/capability and native
+        Pod placement checks before creation. This preflight is not a scheduling reservation.
       operationId: startJob
       parameters:
         - $ref: '#/components/parameters/name'
       responses:
         '200':
-          description: Started Job (patched or restored)
+          description: Resumed active Job or synchronously restored Job
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Job'
         '404':
           description: Job not found or not archived
+        '400':
+          description: Unsupported saved intent
+        '409':
+          description: Existing restore target, incompatible saved intent, or no eligible placement candidate
         '503':
-          description: Persistence backend not configured
+          description: Core archive or management API unavailable
 
   # ─── Job Logs ────────────────────────────────────────────────────
   /api/v1/rlinf.io/v1alpha1/jobs/{name}/logs:
@@ -496,7 +562,11 @@ paths:
     post:
       tags: [Node]
       summary: Create a Node
-      description: Create a Node resource.
+      description: |
+        Administrator-only creation of a management Node, not enrollment of a
+        native Kubernetes Node. Authenticated creation stamps tenant-id and
+        created-by; other protected system metadata and controller status cannot
+        be supplied. Management description semantics are in api/reference.md.
       operationId: createNode
       parameters:
         - $ref: '#/components/parameters/namespace'
@@ -548,7 +618,12 @@ paths:
     put:
       tags: [Node]
       summary: Replace a Node
-      description: Replace a Node resource.
+      description: |
+        Administrator-only replacement of a management Node. Protected system
+        metadata and controller status must remain unchanged, including when a
+        map is replaced. Nonempty supplied UID/resourceVersion must match the
+        current object; stale preconditions return 409. This does not relay an
+        edit to native metadata; backend durable intent uses Spec.
       operationId: replaceNode
       parameters:
         - $ref: '#/components/parameters/namespace'
@@ -575,7 +650,15 @@ paths:
     patch:
       tags: [Node]
       summary: Patch a Node
-      description: Patch a Node resource.
+      description: |
+        Administrator-only JSON merge patch of a management Node. The Gateway
+        interprets the body as a merge patch regardless of Content-Type; JSON
+        Patch, strategic merge patch and apply semantics are not supported.
+        Protected system metadata and controller
+        status cannot change. Nonempty supplied UID/resourceVersion must match;
+        Gateway binds the write to the instance/version it validates. Omitting
+        preconditions does not protect against changes before the Gateway read.
+        Description empty/delete and classification semantics are in api/reference.md.
       operationId: patchNode
       parameters:
         - $ref: '#/components/parameters/namespace'
@@ -590,15 +673,9 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Node'
-          application/strategic-merge-patch+json:
-            schema:
-              $ref: '#/components/schemas/Node'
           application/merge-patch+json:
             schema:
               $ref: '#/components/schemas/Node'
-          application/json-patch+json:
-            schema:
-              $ref: '#/components/schemas/JSONPatch'
       responses:
         '200':
           description: OK
@@ -616,10 +693,11 @@ paths:
         Delete a Node resource (unmanage). The Gateway rejects the delete with
         409 while any Task's `status.observedNodes` still contains this node;
         drain the node and wait until all tasks leave it before unmanaging.
-        It also rejects the delete with 409 when the node is still connected and
-        not cordoned (`spec.unschedulable=false`); a node whose Agent is not
-        connected is exempt because the controller reports it `Offline` with
-        `Schedulable=False`, so no new tasks can be placed on it.
+        It also rejects the delete with 409 when the management Node is not
+        cordoned (`spec.unschedulable=false`), including disconnected Nodes.
+        Deletion does not release native labels, annotations or their private
+        ownership records. A replacement management UID cannot inherit them;
+        operator recovery is described in admin-guide/nodes.md.
         Before deleting the object, the Gateway removes every
         `spec.drainRequests` entry targeting this node from affected Tasks, so
         deleting a Node while its data-plane Agent is offline cannot leave
@@ -647,7 +725,80 @@ paths:
         '404':
           description: Not Found
         '409':
-          description: Conflict - the node still hosts observed tasks and must be drained first
+          description: Conflict - the node is not cordoned or still hosts observed tasks
+
+  /api/v1/rlinf.io/v1alpha1/nodes/{name}/patch-annotations:
+    patch:
+      tags: [Node, Admin]
+      summary: Edit native Kubernetes Node annotations once
+      operationId: patchNodeAnnotations
+      description: |
+        Administrator-only one-shot relay through Server and Agent. Does not write
+        management metadata or spec.nodeAnnotations and does not maintain the values.
+        The body contains only a nonempty annotations map. Strings set values;
+        empty strings are preserved; null deletes keys. Values allow free text.
+        The JSON-encoded map, counting deletion values as empty strings, is limited
+        to 32 KiB and the request body to 256 KiB. Kubernetes also validates the
+        resulting total annotation size, including unrelated existing annotations.
+        Reserved domains (rlark.io, kubernetes.io, k8s.io and their subdomains),
+        skip-sync, invalid keys and non-string/non-null values reject the request.
+        Keys owned by Spec or a persisted owner record, including pending release,
+        conflict. Corrupt or foreign ownership records block editing.
+        Unique Cluster scope, tenant, management mode, lifecycle and observed native
+        UID must permit editing. Native UID/resourceVersion preconditions fence the
+        relay; Gateway and Agent recheck management state but the two APIs are not
+        an atomic transaction. On conflict reread before retrying. After an uncertain
+        transport result, inspect native state before retrying. Successful edits
+        appear asynchronously in status.observedNodeAnnotations; success is not
+        durable reconciliation feedback. Docker, Raw and NodeOnly are unsupported.
+      parameters:
+        - $ref: '#/components/parameters/namespace'
+        - $ref: '#/components/parameters/name'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [annotations]
+              properties:
+                annotations:
+                  type: object
+                  additionalProperties:
+                    type: string
+                    nullable: true
+            example:
+              annotations:
+                example.com/note: "Maintenance window"
+                example.com/empty: ""
+                example.com/obsolete: null
+      responses:
+        '200':
+          description: Native patch succeeded; management observation may lag.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  agentId:
+                    type: string
+                  nodeName:
+                    type: string
+        '400':
+          description: Missing namespace, malformed or invalid patch, reserved key or budget exceeded.
+        '403':
+          description: Administrator role required.
+        '404':
+          description: Management Node not found or outside caller tenant scope.
+        '409':
+          description: Ownership, scope, lifecycle or object instance/version conflict.
+        '422':
+          description: Native Kubernetes validation failure, including total annotation size.
+        '502':
+          description: Relay unavailable or response uncertain; inspect native state before retrying.
 
   # ─── Node Lifecycle ──────────────────────────────────────────────
   /api/v1/rlinf.io/v1alpha1/nodes/{name}/drain:
@@ -977,7 +1128,7 @@ paths:
     post:
       tags: [Admin, DataPlane]
       summary: Manage a data-plane node
-      description: Add label rlark.io/enabled=true to the named Kubernetes Node on the data-plane cluster. The cluster agent will then create an RLark Node CR and report its status. Admin only.
+      description: Add label rlark.io/enabled=true after unique Cluster scope, tenant, backend identity and private ownership checks. Gateway and Agent check current state and use native UID/resourceVersion preconditions. The cluster agent creates an RLark Node CR and reports its status. Admin only.
       operationId: manageDataPlaneNode
       parameters:
         - name: agent_id
@@ -1006,6 +1157,8 @@ paths:
                     type: boolean
         '403':
           description: Forbidden
+        '409':
+          description: Scope, ownership, lifecycle or instance conflict
         '502':
           description: Upstream unavailable
 
@@ -1016,7 +1169,7 @@ paths:
       description: |
         Remove label rlark.io/enabled from the named Kubernetes Node. The cluster agent stops reporting this node's status to the management plane. Admin only.
         The Gateway rejects the request with 409 while any Task's `status.observedNodes` in the agent namespace still contains this node; drain the node and wait until all tasks leave it before unmanaging.
-        The Gateway also rejects the request with 409 when the node is still connected and not cordoned (`spec.unschedulable=false`); a node whose Agent is not connected is exempt because the controller reports it `Offline` with `Schedulable=False`, so no new tasks can be placed on it.
+        A management Node must be cordoned (`spec.unschedulable=true`), including disconnected Nodes. Unique Cluster scope, tenant, observed native UID and both private backend ownership records are checked again at Agent execution. Native UID/resourceVersion preconditions fence the patch. Independent management and native API checks are not an atomic transaction.
       operationId: unmanageDataPlaneNode
       parameters:
         - name: agent_id
@@ -1289,7 +1442,7 @@ components:
           properties:
             image:
               type: string
-              description: rlark-upgrade image to use for the upgrade.
+              description: Administration image containing /usr/local/bin/rlark-upgrade to use for the upgrade. The supplied image reference is used unchanged. Unified administration images require a running Agent that explicitly selects the worker command; older Agents require a dedicated image whose entrypoint runs the worker until the Agent is upgraded. Component images are selected by deployConfig, not by this image tag.
             configPatch:
               type: string
               description: Deployment configuration YAML patch.
@@ -1524,11 +1677,42 @@ components:
       required: [id, name, type, region, location, phase, totalNodes, onlineNodes, offlineNodes, cloudNodes, embodiedNodes, robots, gpuModels, robotModels, cpuUsage, gpuUsage, robotUsage, runningJobs, description]
       properties:
         id: {type: string}
+        agentNamespace: {type: string, description: Authoritative namespace containing this Cluster's management Nodes.}
+        managementMode:
+          type: string
+          enum: [ClusterAgent, NodeOnly]
+          description: Explicit management topology; legacy omitted Cluster fields resolve to ClusterAgent, never from Node runtime.
+        accessStatus:
+          type: string
+          enum: ['True', 'False', Unknown]
+          description: Management access health, Unknown until the current Cluster generation is observed; independent of workload readiness.
+        accessReason: {type: string}
+        healthyServiceNodes:
+          type: integer
+          description: NodeOnly services with a valid owned session and fresh healthy management report.
+        nodeRuntimeCounts:
+          type: object
+          additionalProperties: {type: integer}
+          description: Observed Node runtime counts, independent of management mode and resource category.
+        nodeServiceOnly:
+          type: boolean
+          description: Compatibility view of explicit NodeOnly management mode, including empty scopes; not runtime inference.
+        readyNodes:
+          type: integer
+          description: Execution-ready Nodes; NodeOnly always reports zero even when its management services are healthy.
+        connectedNodes: {type: integer}
+        degradedNodes: {type: integer}
+        disconnectedNodes: {type: integer}
+        unschedulableNodes: {type: integer}
+        dominantFailureReason: {type: string}
+        agentNamespaceConflict: {type: boolean}
         name: {type: string}
         type: {type: string}
         region: {type: string}
         location: {type: string}
-        phase: {type: string}
+        phase:
+          type: string
+          description: Execution availability for ClusterAgent, management-service health for NodeOnly, subject to lifecycle intent. NodeOnly Online does not permit workload placement or drain/recovery.
         totalNodes: {type: integer}
         onlineNodes: {type: integer}
         offlineNodes: {type: integer}
@@ -1953,12 +2137,51 @@ components:
       properties:
         agentType:
           type: string
+          description: Legacy compatibility selector; canonical node runtime is spec.runtime.type.
+        runtime:
+          type: object
+          properties:
+            type: {type: string, enum: [Kubernetes, Docker, Raw]}
+        nodeLabels:
+          type: object
+          additionalProperties: {type: string}
+          description: Durable desired custom labels. Gateway and backend reconcilers validate names, values and reserved keys. Only proven-owned keys may be changed or removed; saving intent does not establish application success or execution capability.
+        nodeAnnotations:
+          type: object
+          additionalProperties: {type: string}
+          description: Durable desired backend annotations, independent of management metadata.annotations. Gateway and reconcilers validate qualified keys, reject rlark.io/kubernetes.io/k8s.io domains and their subdomains, and enforce a 32768-byte JSON-map budget. Values may contain structured text or newlines. Only proven-owned keys may be changed or removed. Kubernetes applies them to the native Node; Docker/Raw persist private Agent state without granting execution.
         unschedulable:
           type: boolean
 
     NodeStatus:
       type: object
       properties:
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Condition'
+        observedNodeLabels:
+          type: object
+          additionalProperties: {type: string}
+          description: Last observed labels, not desired intent or freshness proof.
+        observedNodeAnnotations:
+          type: object
+          additionalProperties: {type: string}
+          description: Last backend annotation dictionary, never management metadata. Kubernetes reports native annotations except RLark private label/annotation ownership records; Docker/Raw report private Agent state. Absent means unobserved, empty means observed empty; neither proves freshness. Do not store secrets in Node annotations.
+        nodeAnnotationsStatus:
+          $ref: '#/components/schemas/NodeAnnotationsStatus'
+        nodeLabelsStatus:
+          type: object
+          description: Label application feedback; complete fields are defined in the generated CRD reference.
+        agentService:
+          type: object
+          description: Session-bound service observation, not execution readiness; complete fields are defined in the generated CRD reference.
+        backendObservation:
+          type: object
+          description: Optional backend probe facts, not execution capability; complete fields are defined in the generated CRD reference.
+        nodeServiceSessionID:
+          type: string
+          description: Server-owned session digest used to fence observation publication; not a credential or execution grant.
         addresses:
           type: array
           items:
@@ -1978,6 +2201,21 @@ components:
           type: string
         used:
           $ref: '#/components/schemas/ResourceList'
+
+    NodeAnnotationsStatus:
+      type: object
+      required: [state, observedAt]
+      description: Backend annotation application feedback. Applied is current only when observedGeneration and desiredRevision match current intent. Independent of label feedback and execution capability.
+      properties:
+        observedGeneration: {type: integer, format: int64}
+        desiredRevision: {type: string}
+        appliedRevision: {type: string}
+        state: {type: string, enum: [Pending, Applied, Conflict, Failed]}
+        reason:
+          type: string
+          description: InvalidNodeAnnotations with state Conflict identifies invalid desired keys, reserved domains or an oversized desired JSON map on Kubernetes, Docker and Raw; no backend annotations are changed. Kubernetes ownership/identity conflicts, including corrupt or invalid persisted ownership, use AnnotationOwnershipConflict with state Conflict. Native write or confirmation failures use BackendWriteFailed with state Failed; native total-annotation capacity rejection is a write failure, distinct from desired-map validation. Docker/Raw retain backend-specific local-state failure reasons.
+        message: {type: string}
+        observedAt: {type: string, format: date-time}
 
     NodeAddress:
       type: object
@@ -2124,6 +2362,9 @@ components:
     DataPlaneNodeSummary:
       type: object
       properties:
+        uid:
+          type: string
+          description: Native Kubernetes Node instance UID; missing UID cannot prove identity for cleanup.
         name:
           type: string
         labels:

@@ -7,6 +7,7 @@ const (
 	WorkloadVersionRayV1             = "v1"
 	CarrierTypeKubernetesDeployment  = "rlinf.io/kubernetes-deployment"
 	CarrierTypeKubernetesStatefulSet = "rlinf.io/kubernetes-statefulset"
+	CarrierTypeKubernetesBatchJob    = "rlinf.io/kubernetes-batchjob"
 	CarrierVersionKubernetesV1       = "v1"
 	EnvironmentTypeSSH               = "rlinf.io/ssh"
 	EnvironmentVersionSSHV1          = "v1"
@@ -45,6 +46,16 @@ type RayExecutionParametersV1 struct {
 // carriers such as Deployment and StatefulSet.
 type KubernetesReplicatedCarrierParametersV1 struct {
 	Replicas *int32 `json:"replicas,omitempty"`
+}
+
+// KubernetesBatchJobCarrierParametersV1 configures Kubernetes batch jobs.
+type KubernetesBatchJobCarrierParametersV1 struct {
+	Completions             *int32 `json:"completions,omitempty"`
+	Parallelism             *int32 `json:"parallelism,omitempty"`
+	ActiveDeadlineSeconds   *int64 `json:"activeDeadlineSeconds,omitempty"`
+	BackoffLimit            *int32 `json:"backoffLimit,omitempty"` // Defaults to 0 (no retries).
+	CompletionMode          string `json:"completionMode,omitempty"`
+	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"` // Defaults to 3600 seconds; zero permits immediate cleanup.
 }
 
 // SSHEnvironmentParametersV1 是 rlinf.io/ssh/v1 的参数合同。

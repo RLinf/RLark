@@ -3,17 +3,19 @@ package imagepull
 import (
 	"context"
 	"encoding/json"
-	"strings"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodeplacement"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
@@ -37,6 +39,30 @@ const (
 	progressReportAttempts = 3
 	// progressReportRetryDelay is the delay between progress patch attempts.
 	progressReportRetryDelay = 200 * time.Millisecond
+	// taskReevaluateInterval is how often Tasks already in the informer cache are
+	// re-evaluated. A monitor that gave up at the end of its window must not wait
+	// for the next Task write to be re-armed: informer resyncs may be disabled
+	// entirely, and when enabled they deliver an update whose ResourceVersion is
+	// unchanged, which carries no new desired state on its own.
+	taskReevaluateInterval = 5 * time.Minute
+	// maxMonitorRearms bounds how many times monitoring is re-armed for the same
+	// image under one Task spec generation. Without a bound, an image that nothing
+	// pulls on this node would be monitored again forever, flapping its Node
+	// status pullProgress entry. A new spec generation resets the counter.
+	maxMonitorRearms = 3
+
+	// imagepull Provider metrics closed-set constants. These mirror the values
+	// declared in agent/metrics.go; the duplication is intentional because
+	// imagepull cannot import the agent parent package without creating a
+	// cycle. If you change a value here, change it there too.
+	providerImagePull      = "imagepull"
+	opImageExists          = "image_exists"
+	opImagePull            = "image_pull"
+	resultSuccessImgPull   = "success"
+	resultErrorImgPull     = "error"
+	reasonPullAlreadyLocal = "already_present"
+	reasonPullMonitorIdle  = "monitor_idle"
+	reasonPullRuntimeFail  = "runtime_failed"
 )
 
 // ProgressPatcher patches the node status with pull progress entries.
@@ -60,14 +86,24 @@ type PullerConfig struct {
 	ProgressPatcher ProgressPatcher
 	// ManagementNamespace is the namespace for management Node CRs.
 	ManagementNamespace string
+
+	// Metrics is optional; when set, every ImageExists / Pull call records a
+	// Provider observation. Leaving it nil keeps the existing behaviour (no
+	// extra metrics), which is exactly what isolated tests should do.
+	Metrics interface {
+		ObserveProviderCall(provider, operation, result, reason string, elapsed time.Duration)
+	}
 }
 
-// taskState tracks, per Task, the last-processed ResourceVersion and the set of
+// taskState tracks, per Task, the last-processed spec generation and the set of
 // images already pulled. It guards against redundant pulls across informer
 // resyncs and Task updates.
 type taskState struct {
-	rv     string
-	pulled map[string]struct{}
+	generation int64
+	pulled     map[string]struct{}
+	// rearms counts, per image, how often monitoring was abandoned at the end of
+	// its window under the current spec generation. It bounds re-evaluation.
+	rearms map[string]int
 	mu     sync.Mutex
 }
 
@@ -99,14 +135,30 @@ type Puller struct {
 
 	mu     sync.Mutex
 	states map[types.UID]*taskState
+	// inflight guards against monitoring the same image several times at once.
+	// Task updates (including informer resyncs) keep re-evaluating images that
+	// are not pulled yet, and every monitor occupies a worker until the pull is
+	// observed, so without this the worker pool fills up with duplicates.
+	inflight map[string]struct{}
 
 	jobs chan pullJob
+
+	// taskInformer backs periodic re-evaluation of already-cached Tasks.
+	taskInformer cache.SharedIndexInformer
+	// reevalInterval overrides taskReevaluateInterval; zero uses the default.
+	reevalInterval time.Duration
 
 	patcher ProgressPatcher
 	mgmtNS  string
 
 	progressMu  sync.Mutex
 	progressMap map[string]*imageProgressState
+
+	// metrics is optional; nil means no Provider observations. Set from
+	// PullerConfig.Metrics.
+	metrics interface {
+		ObserveProviderCall(provider, operation, result, reason string, elapsed time.Duration)
+	}
 }
 
 // NewPuller constructs a Puller and registers informer event handlers. It MUST
@@ -120,12 +172,15 @@ func NewPuller(cfg PullerConfig, taskInformer cache.SharedIndexInformer, log log
 		nodeName:    cfg.NodeName,
 		localKube:   cfg.LocalKube,
 		states:      make(map[types.UID]*taskState),
+		inflight:    make(map[string]struct{}),
 		jobs:        make(chan pullJob, jobsBuffer),
 		patcher:     cfg.ProgressPatcher,
 		mgmtNS:      cfg.ManagementNamespace,
 		progressMap: make(map[string]*imageProgressState),
+		metrics:     cfg.Metrics,
 	}
 	if taskInformer != nil {
+		p.taskInformer = taskInformer
 		_, _ = taskInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc:    p.onAdd,
 			UpdateFunc: p.onUpdate,
@@ -153,6 +208,11 @@ func (p *Puller) Run(ctx context.Context) error {
 			p.worker(ctx)
 		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.reevaluateLoop(ctx)
+	}()
 	<-ctx.Done()
 	wg.Wait()
 	p.log.Info("image puller stopped")
@@ -171,12 +231,26 @@ func (p *Puller) worker(ctx context.Context) {
 }
 
 func (p *Puller) processJob(ctx context.Context, job pullJob) {
+	defer p.releaseInflight(job.image)
+
 	log := p.log.WithValues("image", job.image, "taskUID", job.taskUID)
 
 	// Best-effort existence check: skip the pull if already present (e.g. after
 	// an agent restart where in-memory state was lost).
-	if exists, err := p.runtime.ImageExists(ctx, job.image); err != nil {
-		log.V(1).Info("image exists check failed, will attempt pull", "err", err.Error())
+	existsStart := time.Now()
+	exists, err := p.runtime.ImageExists(ctx, job.image)
+	existsElapsed := time.Since(existsStart)
+	if p.metrics != nil {
+		if err != nil {
+			p.metrics.ObserveProviderCall(providerImagePull, opImageExists, resultErrorImgPull, reasonPullRuntimeFail, existsElapsed)
+		} else if exists {
+			p.metrics.ObserveProviderCall(providerImagePull, opImageExists, resultSuccessImgPull, reasonPullAlreadyLocal, existsElapsed)
+		} else {
+			p.metrics.ObserveProviderCall(providerImagePull, opImageExists, resultSuccessImgPull, "success", existsElapsed)
+		}
+	}
+	if err != nil {
+		log.V(1).Info("image exists check failed, will attempt pull", "error", err)
 	} else if exists {
 		log.V(1).Info("image already present locally, skipping pull")
 		// Drop any progress entry left for this image by an earlier pull that did
@@ -188,8 +262,39 @@ func (p *Puller) processJob(ctx context.Context, job pullJob) {
 	}
 
 	reporter := p.makeProgressReporter(ctx, job.image)
-	if err := p.runtime.Pull(ctx, job.image, reporter); err != nil {
-		log.Error(err, "failed to pull image")
+	pullStart := time.Now()
+	pullErr := p.runtime.Pull(ctx, job.image, reporter)
+	pullElapsed := time.Since(pullStart)
+	if p.metrics != nil {
+		var reason string
+		switch {
+		case pullErr == nil:
+			reason = "success"
+		case errors.Is(pullErr, ErrPullMonitorIdle):
+			reason = reasonPullMonitorIdle
+		default:
+			reason = reasonPullRuntimeFail
+		}
+		p.metrics.ObserveProviderCall(providerImagePull, opImagePull, func() string {
+			if pullErr != nil {
+				return resultErrorImgPull
+			}
+			return resultSuccessImgPull
+		}(), reason, pullElapsed)
+	}
+	if pullErr != nil {
+		if errors.Is(pullErr, ErrPullMonitorIdle) {
+			// Not a failure: nothing pulled this image on this node within the
+			// monitor window (Pod scheduled elsewhere, unschedulable, deleted,
+			// or the pull is slower than the window). Drop the stale progress
+			// entry so consumers stop showing a pull that is not being
+			// observed. Monitoring is re-armed by a later Task event or by the
+			// periodic re-evaluation, bounded by maxMonitorRearms.
+			rearms := p.recordMonitorRearm(job.taskUID, job.image)
+			log.V(1).Info("stopped monitoring image pull", "reason", pullErr.Error(), "rearms", rearms, "maxRearms", maxMonitorRearms)
+		} else {
+			log.Error(pullErr, "failed to pull image")
+		}
 		p.cleanupProgress(ctx, job.image)
 		return
 	}
@@ -316,7 +421,7 @@ func (p *Puller) reportProgress(ctx context.Context, snapshots []imageProgressSt
 			return
 		}
 		if attempt >= progressReportAttempts {
-			p.log.V(1).Info("failed to patch node pull progress", "err", err.Error(), "attempts", attempt)
+			p.log.V(1).Info("failed to patch node pull progress", "error", err, "attempts", attempt)
 			return
 		}
 		select {
@@ -338,17 +443,16 @@ func (p *Puller) onAdd(obj interface{}) {
 }
 
 func (p *Puller) onUpdate(oldObj, newObj interface{}) {
-	oldTask, ok := oldObj.(*rlarkv1alpha1.Task)
-	if !ok {
+	if _, ok := oldObj.(*rlarkv1alpha1.Task); !ok {
 		return
 	}
 	newTask, ok := newObj.(*rlarkv1alpha1.Task)
 	if !ok {
 		return
 	}
-	if oldTask.ResourceVersion == newTask.ResourceVersion {
-		return
-	}
+	// An unchanged ResourceVersion (informer resync) is not skipped: monitoring
+	// may have been abandoned at the end of its window while the desired state
+	// still asks for the image. handle() deduplicates on in-memory state.
 	p.handle(newTask)
 }
 
@@ -366,7 +470,12 @@ func (p *Puller) onDelete(obj interface{}) {
 // not block on pulls: it only evaluates fast in-memory state and dispatches
 // pull jobs to the worker pool.
 func (p *Puller) handle(task *rlarkv1alpha1.Task) {
-	log := p.log.WithValues("task", task.Name, "namespace", task.Namespace, "rv", task.ResourceVersion)
+	log := p.log.WithValues(
+		"resource", "Task",
+		"namespace", task.Namespace,
+		"name", task.Name,
+		"rv", task.ResourceVersion,
+	)
 
 	if !runtimeKindMatchesAgent(task.Spec.Runtime.Kind, p.agentType) {
 		return
@@ -379,13 +488,15 @@ func (p *Puller) handle(task *rlarkv1alpha1.Task) {
 
 	if p.agentType == rlarkv1alpha1.AgentTypeKubernetes {
 		if p.nodeName == "" || p.localKube == nil {
-			log.Info("node name unknown, pulling without node-selector filtering")
+			log.Info("native node identity or API unavailable, skipping until reevaluation")
+			return
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), nodeLookupTimeout)
-			matches, err := p.nodeMatches(ctx, task.Spec.Placement.NodeSelector)
+			matches, err := p.taskNodeMatches(ctx, task)
 			cancel()
 			if err != nil {
-				log.Error(err, "failed to evaluate node selector, pulling anyway")
+				log.Error(err, "failed to evaluate native node placement, skipping until reevaluation")
+				return
 			} else if !matches {
 				log.V(1).Info("task node selector does not match this node, skipping")
 				return
@@ -395,22 +506,82 @@ func (p *Puller) handle(task *rlarkv1alpha1.Task) {
 
 	st := p.stateFor(task.UID)
 	st.mu.Lock()
+	if st.generation != task.Generation {
+		// A new spec generation is new desired state, so every image gets a fresh
+		// monitoring budget. ResourceVersion must not be used here: Task status is
+		// rewritten throughout the workload's life, and resetting the budget on
+		// those writes would re-arm monitoring forever for an image nothing pulls
+		// on this node.
+		st.generation = task.Generation
+		st.rearms = nil
+	}
 	var toPull []string
+	var exhausted []string
 	for _, img := range images {
 		if _, ok := st.pulled[img]; ok {
 			continue
 		}
+		if st.rearms[img] >= maxMonitorRearms {
+			exhausted = append(exhausted, img)
+			continue
+		}
 		toPull = append(toPull, img)
 	}
-	if st.rv == task.ResourceVersion && len(toPull) == 0 {
-		st.mu.Unlock()
-		return
-	}
-	st.rv = task.ResourceVersion
 	st.mu.Unlock()
+
+	if len(exhausted) > 0 {
+		log.V(1).Info("image pull monitoring budget exhausted for this task generation, not re-arming", "images", exhausted, "maxRearms", maxMonitorRearms)
+	}
 
 	for _, img := range toPull {
 		p.dispatch(pullJob{taskUID: task.UID, image: img})
+	}
+}
+
+// recordMonitorRearm accounts for monitoring that was abandoned at the end of
+// its window. It returns how often that happened for the image under the Task's
+// current spec generation, which is what bounds re-arming.
+func (p *Puller) recordMonitorRearm(uid types.UID, image string) int {
+	st := p.stateFor(uid)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.rearms == nil {
+		st.rearms = make(map[string]int)
+	}
+	st.rearms[image]++
+	return st.rearms[image]
+}
+
+// reevaluateLoop periodically re-evaluates Tasks that are already in the
+// informer cache. Monitoring gives up at the end of a bounded window, and the
+// Task that asked for the image is not necessarily written again afterwards, so
+// without this the node would never report a pull that starts later. Informer
+// resyncs cannot be relied on for this: they may be disabled, and they are a
+// separate mechanism from this interval. Re-arming is bounded per image and
+// Task spec generation by maxMonitorRearms.
+func (p *Puller) reevaluateLoop(ctx context.Context) {
+	if p.taskInformer == nil {
+		return
+	}
+	interval := p.reevalInterval
+	if interval <= 0 {
+		interval = taskReevaluateInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, obj := range p.taskInformer.GetStore().List() {
+				task, ok := obj.(*rlarkv1alpha1.Task)
+				if !ok {
+					continue
+				}
+				p.handle(task)
+			}
+		}
 	}
 }
 
@@ -422,11 +593,34 @@ func runtimeKindMatchesAgent(kind rlarkv1alpha1.RuntimeKind, agentType rlarkv1al
 // (pulls cannot keep up), the job is dropped with a warning; correctness is
 // preserved because the kubelet/runtime pulls at Pod scheduling time.
 func (p *Puller) dispatch(job pullJob) {
+	if !p.claimInflight(job.image) {
+		p.log.V(1).Info("image pull already being monitored, skipping duplicate job", "image", job.image)
+		return
+	}
 	select {
 	case p.jobs <- job:
 	default:
+		p.releaseInflight(job.image)
 		p.log.V(1).Info("image pull queue full, dropping pull job (kubelet will pull at schedule time)", "image", job.image)
 	}
+}
+
+// claimInflight marks an image as being monitored. It returns false when another
+// worker already monitors it.
+func (p *Puller) claimInflight(image string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.inflight[image]; ok {
+		return false
+	}
+	p.inflight[image] = struct{}{}
+	return true
+}
+
+func (p *Puller) releaseInflight(image string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.inflight, image)
 }
 
 func (p *Puller) stateFor(uid types.UID) *taskState {
@@ -449,42 +643,31 @@ func (p *Puller) markPulled(uid types.UID, image string) {
 
 // nodeMatches reports whether the local node's labels satisfy the task's node
 // selector. An empty selector matches all nodes.
-func (p *Puller) nodeMatches(ctx context.Context, selector map[string]string) (bool, error) {
-	node, err := p.localKube.CoreV1().Nodes().Get(ctx, p.nodeName, metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	return matchNodeSelector(node.Labels, selector), nil
-}
-
 // matchNodeSelector mirrors the semantics of applyNodeSelector in
 // controllers/task/pull.go: values containing commas are treated as an "In" set
 // (OR within a key), multiple keys are ANDed, and an empty selector matches.
 func matchNodeSelector(nodeLabels, selector map[string]string) bool {
-	if len(selector) == 0 {
-		return true
+	spec := corev1.PodSpec{}
+	if err := nodeplacement.ApplyNativeSelector(&spec, selector); err != nil {
+		return false
 	}
-	for k, v := range selector {
-		if strings.Contains(v, ",") {
-			values := strings.Split(v, ",")
-			matched := false
-			for i := range values {
-				values[i] = strings.TrimSpace(values[i])
-				if nodeLabels[k] == values[i] {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-			continue
-		}
-		if nodeLabels[k] != strings.TrimSpace(v) {
-			return false
-		}
+	matched, err := nodeplacement.MatchesPod(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Labels: nodeLabels}}, &spec)
+	return err == nil && matched
+}
+
+func (p *Puller) taskNodeMatches(ctx context.Context, task *rlarkv1alpha1.Task) (bool, error) {
+	node, err := p.localKube.CoreV1().Nodes().Get(ctx, p.nodeName, metav1.GetOptions{})
+	if err != nil {
+		return false, err
 	}
-	return true
+	spec := corev1.PodSpec{}
+	if task.Spec.Workload.Template != nil {
+		spec = *task.Spec.Workload.Template.Spec.DeepCopy()
+	}
+	if err := nodeplacement.ApplyNativeSelector(&spec, task.Spec.Placement.NodeSelector); err != nil {
+		return false, err
+	}
+	return nodeplacement.MatchesPod(node, &spec)
 }
 
 // --- merge patch helper ---

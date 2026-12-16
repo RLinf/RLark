@@ -46,6 +46,12 @@ exact images. Restricted environments can set `RLARK_SMOKE_GO_BASE_IMAGE`,
 `RLARK_SMOKE_RUNTIME_BASE_IMAGE`, and `RLARK_SMOKE_UI_BASE_IMAGE`; repository
 defaults do not embed a private registry.
 
+Both control-plane scenarios require a local PostgreSQL image, default `postgres:15`, and load it into Kind
+alongside the app images. Pull it before running, or set `RLARK_E2E_POSTGRES_IMAGE` to an available equivalent
+image with a fixed tag/digest. Their disposable storage config uses separate core/Gateway databases and migration/
+runtime accounts, initializes storage during service startup, and explicitly uses ephemeral storage. Its fixed test-only
+credentials and storage policy must not be copied to a persistent deployment.
+
 The node pressure entry point deploys only the control plane. It creates a
 synthetic Node in a dedicated namespace, injects `status.diskPressure=true`
 through the status subresource, and maintains the `node-heartbeat-<node-name>`

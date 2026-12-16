@@ -6,6 +6,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -21,8 +22,8 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/observation"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	raykubernetes "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 func TestKubernetesObservationsDrivePushReconcilers(t *testing.T) {
@@ -57,13 +58,13 @@ func TestKubernetesObservationsDrivePushReconcilers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runner.controllers) != 2 {
-		t.Fatalf("push controllers=%d, want 2", len(runner.controllers))
+	if len(runner.controllers) != 3 {
+		t.Fatalf("push controllers=%d, want 3", len(runner.controllers))
 	}
 	if len(controller.AsKubePushReconcilers()) != 0 {
 		t.Fatal("unscoped base path exposed Task push reconcilers")
 	}
-	want := map[string]bool{"Deployment": false, "StatefulSet": false}
+	want := map[string]bool{"Deployment": false, "StatefulSet": false, "Job": false}
 	for _, plan := range plans {
 		push, err := newPushRuntimeReconciler(controller, plan.root, scope, controller.LocalKubeClient)
 		if err != nil {
@@ -206,8 +207,9 @@ func clusterScopedObservationTestRESTMapper() meta.RESTMapper {
 }
 
 func observationTestRESTMapper() meta.RESTMapper {
-	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{appsv1.SchemeGroupVersion})
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{appsv1.SchemeGroupVersion, batchv1.SchemeGroupVersion})
 	mapper.Add(appsv1.SchemeGroupVersion.WithKind("Deployment"), meta.RESTScopeNamespace)
 	mapper.Add(appsv1.SchemeGroupVersion.WithKind("StatefulSet"), meta.RESTScopeNamespace)
+	mapper.Add(batchv1.SchemeGroupVersion.WithKind("Job"), meta.RESTScopeNamespace)
 	return mapper
 }

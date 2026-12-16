@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/environment"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/environment"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
 )
 
 // ResolverRegistration binds one open Environment type string to its resolver.

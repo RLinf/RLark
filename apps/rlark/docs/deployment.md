@@ -28,14 +28,18 @@ Helm charts provide an alternative to `rlarkadm` for Kubernetes deployments. Two
 
 ### 2.1 Control Plane
 
+All control-plane commands below require `/secure/control-plane-values.yaml` containing the four PostgreSQL
+connections from the [configuration reference](reference/configuration.md#managed-control-plane-storage).
+Copy and edit [the Helm values example](examples/control-plane-values.yaml); protect it with `chmod 600`.
+Use matching core/Gateway images that implement startup database initialization and `--storage-managed`; old release images
+without this behavior cannot initialize or serve this deployment. Automated Docker/Raw control-plane installers
+are not supported; their manual development examples are not the formal storage deployment path.
+
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
-  --create-namespace \
-  --set images.gateway=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.controllerManager=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.server=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.ui=ghcr.io/rlinf/rlark-ui:v0.1.0
+  --create-namespace
 ```
 
 With KCP mode (default), a post-install hook Job extracts `admin.kubeconfig` from KCP, installs CRDs, and creates the `rlark-ui-auth` secret. Admin credentials are printed in the hook Job logs:
@@ -48,24 +52,33 @@ To use the target Kubernetes cluster as the management API instead of KCP:
 
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --create-namespace \
   --set managementApi=kubernetes \
   --set kcp.enabled=false \
-  --set etcd.enabled=false \
-  --set images.gateway=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.controllerManager=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.server=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.ui=ghcr.io/rlinf/rlark-ui:v0.1.0
+  --set etcd.enabled=false
 ```
 
 With `managementApi=kubernetes`, CRDs are installed directly into the target cluster by the chart. In the default kcp mode, a post-install hook installs CRDs into KCP instead.
+
+#### Server Address
+
+Gateway and Controller Manager call the Server API to sign certificates and proxy agent requests. The chart renders `--server-address` from the release namespace as `https://rlark-server.<namespace>.svc:8443`, so an installation in any namespace reaches the Server of the same release. Set `serverAddress` to point them at a different address, for example when the Server is exposed outside the cluster:
+
+```bash
+helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
+  --namespace rlark-system \
+  --set serverAddress=https://rlark-server.example.com:8443
+```
 
 #### Storage Configuration
 
 ```bash
 # PVC storage (recommended for production)
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --set global.storage.type=pvc \
   --set global.storage.storageClass=standard \
@@ -73,6 +86,7 @@ helm install rlark-control-plane ./charts/rlark-control-plane \
 
 # hostPath storage (single-node)
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --set global.storage.type=hostPath \
   --set global.storage.hostPath=/data/rlark
@@ -80,33 +94,19 @@ helm install rlark-control-plane ./charts/rlark-control-plane \
 
 #### External Database
 
-```bash
-helm install rlark-control-plane ./charts/rlark-control-plane \
-  --namespace rlark-system \
-  --set db.host=pg-managed.example.com \
-  --set db.port=5432 \
-  --set db.database=rlark \
-  --set db.user=rlark \
-  --set db.password=CHANGE_ME
-```
-
-To deploy embedded PostgreSQL instead:
-
-```bash
-helm install rlark-control-plane ./charts/rlark-control-plane \
-  --namespace rlark-system \
-  --set postgresql.enabled=true \
-  --set db.host=postgresql \
-  --set db.port=5432 \
-  --set db.database=rlark \
-  --set db.user=rlark \
-  --set db.password=CHANGE_ME
-```
+PostgreSQL is required. Supply `db`, `gatewayDB`, `dbMigration`, and `gatewayDBMigration` through a mode-0600 values
+file, not password-bearing `--set` arguments. External databases require administrator-provisioned owners/grants;
+`postgresql.enabled=false` does not deploy a local instance. For a fresh installer-owned instance, set
+`postgresql.enabled=true` and separate bootstrap credentials. See the authoritative
+[storage configuration](reference/configuration.md#managed-control-plane-storage) and
+[initialization/recovery procedure](admin-guide/upgrade.md#control-plane-storage-deployment-and-recovery), including
+the fresh-install `--wait`/`--atomic` limitation. Automated `rlarkadm` control-plane storage deployment is Kubernetes-only.
 
 #### External etcd
 
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --set etcd.address=https://my-etcd.example.com:2379
 ```
@@ -127,6 +127,7 @@ etcd:
 
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --create-namespace \
   -f values.yaml
@@ -139,11 +140,17 @@ helm install rlark-control-plane ./charts/rlark-control-plane \
 
 #### Image Configuration
 
-All component images are configurable via `values.yaml`. By default, RLark's own images use the local `make docker-build-*` tags (`rlark:latest`, `rlark-ui:latest`); override them when installing from a registry:
+All component images are configurable via `values.yaml`. Chart defaults use unprefixed tags
+(`rlark:latest`, `rlark-gateway:latest`, `rlark-ui:latest`), while `make docker-build-*` defaults to
+`rlinf/<image>:latest`. Override the chart image values with the exact tags you build and load,
+or build with `REGISTRY=rlinf` and set `images.server=rlinf/rlark:latest`,
+`images.controllerManager=rlinf/rlark:latest`, `images.gateway=rlinf/rlark-gateway:latest`,
+and `images.ui=rlinf/rlark-ui:latest`. Loading a differently named tag does not satisfy a chart reference.
+For registry deployment, override the values:
 
 ```yaml
 images:
-  gateway: your-registry/rlark:v0.0.50
+  gateway: your-registry/rlark-gateway:v0.0.50
   controllerManager: your-registry/rlark:v0.0.50
   server: your-registry/rlark:v0.0.50
   kcp: your-registry/kcp:v0.30.0
@@ -153,6 +160,16 @@ images:
 # Image for KCP post-install hook (requires kubectl + shell)
 hookImage: your-registry/bitnami/kubectl:1.33.1
 ```
+
+Gateway requires the `rlark-gateway` image; Server, Controller Manager, Agent, network sidecar,
+and injected tools use `rlark`. With DeployConfig, set `gateway-image` separately from
+`server-image`, `controller-manager-image`, `agent-image`, and the data-plane `image` field.
+These images are app-specific; `rlark` contains no Gateway or administration tools.
+Supply both core and Gateway image references when upgrading a control plane; replacing a shared
+core image alone does not update Gateway. Compose accepts `CORE_IMAGE` and `GATEWAY_IMAGE`.
+Load locally built tags into every cluster that consumes them, or use published images from
+`ghcr.io/rlinf/<image>:<version>`. See [Local Development](developer-guide/local-development.md)
+for image build and release procedures.
 
 ### 2.2 Data Plane
 
@@ -216,15 +233,21 @@ kind: DeployConfig
 plane: control
 kubernetes:
   kubeconfig: /path/to/control-kubeconfig
-  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
-  server-image: ghcr.io/rlinf/rlark:v0.1.0
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
+  server-image: ghcr.io/rlinf/rlark:v0.1.1
   kcp-image: kcp:v0.30.0
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
   storage:
     type: pvc
     storage-class: ""
     size: 10Gi
+```
+
+`rlarkadm` passes `--server-address` to Gateway and Controller Manager so they call the Server deployed with them. It defaults to `https://rlark-server.<namespace>.svc:8443` for the namespace `rlarkadm` installs into. Set `server-address` at the top level of a control-plane configuration to point them at a different address, for example when the Server is exposed outside the cluster:
+
+```yaml
+server-address: https://rlark-server.example.com:8443
 ```
 
 ```yaml
@@ -248,8 +271,8 @@ cert:
     -----END PRIVATE KEY-----
 kubernetes:
   kubeconfig: /path/to/data-kubeconfig
-  agent-image: ghcr.io/rlinf/rlark:v0.1.0
-  image: ghcr.io/rlinf/rlark:v0.1.0       # Optional; enables Pod networking and SSH support
+  agent-image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.1       # Optional; enables Pod networking and SSH support
 ```
 
 ## 3. Kubernetes Deployment
@@ -374,12 +397,17 @@ volumes:
 
 ### 5.3 Gateway
 
+Gateway application storage configuration is documented in the
+[configuration reference](reference/configuration.md#gateway-application-database). Enabling it on an existing
+deployment requires the [application data migration procedure](admin-guide/upgrade.md#gateway-application-data-migration).
+
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `--kubeconfig` | `$KUBECONFIG` | Control plane kubeconfig |
 | `--addr` | `:8080` | Standalone default; `rlarkadm` overrides it to `:8090` |
-| `--db-config` | `""` | Database config file path |
-| `--enable-secret-backend` | `false` | Use Kubernetes Secret as persistence backend (test mode, only when PostgreSQL is not configured) |
+| `--db-config` | `""` | Legacy core archive selection marker; nonempty enables core APIs, file is not read |
+| `--core-archive` | `false` | Enable core snapshot and restore services |
+| `--enable-secret-backend` | `false` | Unsupported; enabling blocks Gateway startup |
 | `--server-address` | `https://rlark-server.rlark-system.svc:8443` | Server address for certificate signing |
 
 ### 5.4 Agent
@@ -656,14 +684,9 @@ kubernetes:
 
 ### 10.3 External PostgreSQL
 
-```yaml
-db:
-  host: pg-managed.example.com
-  port: 5432
-  database: rlark
-  user: rlark
-  password: CHANGE_ME
-```
+Configure all four connections and provision owner/runtime grants using the
+[storage configuration](reference/configuration.md#managed-control-plane-storage) and
+[migration procedure](admin-guide/upgrade.md#control-plane-storage-deployment-and-recovery).
 
 ## 11. Monitoring & Operations
 
@@ -685,6 +708,24 @@ Controller Manager publishes one series set per reconcile pass on `--metrics-bin
 
 Label values come from closed sets declared in Go source (resource kind, outcome enum, reason constants). Object names, namespaces, UIDs, and raw error strings are never used as labels, so series count does not grow with the number of objects.
 
+The full set of RLark metrics and their labels is documented in the [Prometheus Metrics reference](reference/metrics.md).
+
+#### Prometheus Operator integration
+
+Both Helm charts can create Prometheus Operator monitor objects so an Operator-managed Prometheus scrapes the component metrics. The integration is disabled by default because it requires the `monitoring.coreos.com` CRDs:
+
+```bash
+helm upgrade rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml --namespace rlark-system \
+  --set monitoring.enabled=true
+```
+
+The control-plane chart creates a ServiceMonitor for `rlark-server` (Service port `metrics`, `:8888/metrics`) and a PodMonitor for `rlark-gateway` (`:8090/metrics`) and `rlark-controller-manager` (`:8080/metrics`). The data-plane chart creates a PodMonitor for `rlark-agent` and `rlark-agent-node` (`:8081/metrics`). Every object is created in the release namespace.
+
+`monitoring.interval`, `monitoring.scrapeTimeout`, and `monitoring.labels` customize every generated object; `monitoring.labels` lets a Prometheus that uses a non-empty selector select them. The PodMonitor endpoints reference the metrics port by number, so an endpoint resolves only when the container declares that port as a `containerPort`; the charts declare these ports.
+
+kcp is not covered by the charts: it serves `/metrics` only on its authenticated secure API port, so scraping it requires an authenticated ServiceMonitor rather than the plain-HTTP monitors above.
+
 ### 11.2 Logging
 
 Structured logging (zap), controlled via `LOG_LEVEL` environment variable:
@@ -692,6 +733,8 @@ Structured logging (zap), controlled via `LOG_LEVEL` environment variable:
 ```bash
 LOG_LEVEL=debug ./bin/server --kubeconfig ...
 ```
+
+Credential-bearing fields are masked before they are written: passwords, tokens, secrets, API keys, credentials, authorization headers, and cookies appear as `[REDACTED]`, including the same keys nested in logged maps and structs. Masking is based on field names, so a secret interpolated into the message text is not detected.
 
 ### 11.3 Health Checks
 

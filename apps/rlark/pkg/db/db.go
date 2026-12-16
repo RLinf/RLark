@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -56,7 +57,7 @@ func Open(cfg Config) (*DB, error) {
 	return &DB{
 		DB:       db,
 		cfg:      cfg,
-		migrator: migrate.NewMigrator(db, Migrations),
+		migrator: migrate.NewMigrator(db, Migrations, migrate.WithMarkAppliedOnSuccess(true)),
 	}, nil
 }
 
@@ -96,7 +97,24 @@ func (d *DB) Migrator() *migrate.Migrator {
 
 // Migrate runs all pending migrations. Safe to call repeatedly — only
 // unapplied migrations will execute.
-func (d *DB) Migrate(ctx context.Context) error {
+func (d *DB) Migrate(ctx context.Context) (result error) {
+	// The lock uses a dedicated pool so even a one-connection migration pool can progress.
+	lockDB := sql.OpenDB(pgdriver.NewConnector(pgdriver.WithDSN(d.cfg.DSN())))
+	defer func() { result = errors.Join(result, lockDB.Close()) }()
+	connection, err := lockDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, connection.Close()) }()
+	if _, err := connection.ExecContext(ctx, "SELECT pg_advisory_lock(72757461726776)"); err != nil {
+		return err
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := connection.ExecContext(unlockCtx, "SELECT pg_advisory_unlock(72757461726776)")
+		result = errors.Join(result, err)
+	}()
 	if err := d.migrator.Init(ctx); err != nil {
 		return fmt.Errorf("init migrations table: %w", err)
 	}
@@ -107,6 +125,20 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if group.ID == 0 {
 		// no pending migrations
 		return nil
+	}
+	return nil
+}
+
+// VerifyMigrations verifies pending migrations without initialization DDL.
+func (d *DB) VerifyMigrations(ctx context.Context) error {
+	ms, err := d.migrator.MigrationsWithStatus(ctx)
+	if err != nil {
+		return fmt.Errorf("core database migration required: %w", err)
+	}
+	for _, migration := range ms {
+		if migration.ID == 0 {
+			return fmt.Errorf("core database migration %s is pending", migration.Name)
+		}
 	}
 	return nil
 }

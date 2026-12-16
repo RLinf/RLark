@@ -14,6 +14,7 @@ import (
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/pgdialect"
 
+	"github.com/rlinf/rlark/apps/rlark/pkg/resourcequery"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
@@ -22,42 +23,16 @@ import (
 var ErrNotFound = errors.New("resource not found")
 
 // ListOptions controls list query behavior including filtering, sorting, and pagination.
-type ListOptions struct {
-	// Namespace filters by namespace (empty means all).
-	Namespace string
-	// FieldSelector filters by raw JSONB fields, e.g. "status.phase=Running".
-	FieldSelector []FieldSelector
-	// LabelSelector filters by raw JSONB labels, e.g. "tenant=acme".
-	LabelSelector []LabelSelector
-	// TagSelector filters Job spec.tags by key/value pairs.
-	TagSelector []TagSelector
-	// OrderBy specifies sorting, e.g. "created_at", "name", "created_at desc".
-	OrderBy []string
-	// Limit limits the number of results (0 means no limit).
-	Limit int
-	// Offset skips the first N results.
-	Offset int
-}
+type ListOptions = resourcequery.ListOptions
 
 // FieldSelector represents a JSONB field filter.
-type FieldSelector struct {
-	Path  string // e.g. "status.phase"
-	Op    string // "=", "!=", "in" (default: "=")
-	Value string
-}
+type FieldSelector = resourcequery.FieldSelector
 
 // LabelSelector represents a label filter.
-type LabelSelector struct {
-	Key   string
-	Op    string // "=", "!=", "in" (default: "=")
-	Value string
-}
+type LabelSelector = resourcequery.LabelSelector
 
 // TagSelector represents a Job spec.tags key/value filter.
-type TagSelector struct {
-	Key   string
-	Value string
-}
+type TagSelector = resourcequery.TagSelector
 
 // ListResult holds the result of a list query. Limit, Offset and HasMore echo
 // the applied pagination window so that the archive path reports the same

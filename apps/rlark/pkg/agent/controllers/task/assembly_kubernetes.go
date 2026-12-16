@@ -15,7 +15,7 @@ import (
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 

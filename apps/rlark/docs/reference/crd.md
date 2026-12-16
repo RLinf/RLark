@@ -384,8 +384,9 @@ Responses:
   - `delisted`: `boolean`, optional
   - `drainPreviousCordoned`: `boolean`, optional
   - `draining`: `boolean`, optional
+  - `managementMode`: `string`, optional, enum=ClusterAgent,NodeOnly - ManagementMode is independent of runtime. NodeOnly permits mixed Docker/Raw node services; ClusterAgent uses the exis...
 - `status`: `object`, optional - ClusterStatus reports the controller's current observation of a data-plane cluster.
-  - `conditions`: `array`, optional - Conditions records the structured conclusions of the Cluster controller, which is their only writer. Ready and Degrad...
+  - `conditions`: `array`, optional - Conditions includes AccessReady for management access separately from Ready for workload execution. NodeOnly AgentCon...
     - `items`: `object`, optional - Condition contains details for one aspect of the current state of this API Resource.
       - `lastTransitionTime`: `string`, required - lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the un...
       - `message`: `string`, required - message is a human readable message indicating details about the transition. This may be an empty string.
@@ -393,14 +394,16 @@ Responses:
       - `reason`: `string`, required - reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of spe...
       - `status`: `string`, required, enum=True,False,Unknown - status of the condition, one of True, False, Unknown.
       - `type`: `string`, required - type of condition in CamelCase or in foo.example.com/CamelCase.
-  - `degradedNodes`: `integer`, optional - DegradedNodes is the number of connected Nodes that are not ready or report Degraded=True.
+  - `connectedNodes`: `integer`, optional - ConnectedNodes counts authenticated connected nodes independently of execution readiness or administrator scheduling ...
+  - `degradedNodes`: `integer`, optional - DegradedNodes counts connected Nodes that are not ready or report Degraded=True in ClusterAgent mode; in NodeOnly it ...
   - `disconnectedNodes`: `integer`, optional - DisconnectedNodes is the number of Nodes whose AgentConnected condition is not True.
   - `dominantFailureReason`: `string`, optional - DominantFailureReason is the most frequent reason among unavailable candidate Nodes.
+  - `healthyServiceNodes`: `integer`, optional - HealthyServiceNodes counts connected NodeOnly services whose current, session-bound management observation is healthy...
   - `lastHeartbeatTime`: `string`, optional
   - `lastStatusChangeTime`: `string`, optional - LastStatusChangeTime is the time Phase last changed. It carries the same semantics as the identically named field on ...
   - `observedGeneration`: `integer`, optional - ObservedGeneration is the metadata.generation observed by the Cluster controller the last time it finished a reconcil...
   - `onlineNodes`: `integer`, optional
-  - `phase`: `string`, optional, enum=Online,Offline,Downgraded,Cordoned,Draining,Delisted - ClusterPhase summarizes the current lifecycle state of a data-plane cluster. The set is closed in the CRD schema: add...
+  - `phase`: `string`, optional, enum=Online,Offline,Downgraded,Cordoned,Draining,Delisted - Phase summarizes execution availability for ClusterAgent and management service health for NodeOnly, with durable lif...
   - `readyNodes`: `integer`, optional - ReadyNodes is the number of connected Nodes with Ready=True that are not cordoned by spec.unschedulable. A ready Node...
   - `totalNodes`: `integer`, optional
   - `unschedulableNodes`: `integer`, optional - UnschedulableNodes is the number of Nodes with spec.unschedulable=true.
@@ -778,6 +781,10 @@ Responses:
 - `metadata`: `object`, optional
 - `spec`: `object`, optional
   - `cidr`: `string`, optional
+  - `deniedPeerPublicKeyFingerprints`: `array`, optional - DeniedPeerPublicKeyFingerprints manually denies SSH leaf public keys in SHA256 fingerprint format (ssh.FingerprintSHA...
+  - `disabledClusterIDs`: `array`, optional - DisabledClusterIDs identifies clusters denied access to this Domain by stable Cluster business ID, not namespace or d...
+  - `sshCACert`: `string`, optional - SSHCACert is the optional dedicated signing CA's PEM X.509 certificate. It must be configured together with SSHCAKey....
+  - `sshCAKey`: `string`, optional - SSHCAKey is the dedicated signing CA's matching PEM private key. It is sensitive signing material: readers of Domain ...
 - `status`: `object`, optional
   - `conditions`: `array`, optional - Conditions 记录 Domain 的结构化状态结论，当前仅包含 ConditionTypeValidated （Spec.CIDR 是否合法）。它由 Spec 驱动，写入方必须填写 ObservedGeneration。
     - `items`: `object`, optional - Condition contains details for one aspect of the current state of this API Resource.
@@ -980,9 +987,11 @@ Responses:
 - `metadata`: `object`, optional
 - `spec`: `object`, optional
   - `cert`: `string`, optional
+  - `deniedPeerPublicKeyFingerprints`: `array`, optional - DeniedPeerPublicKeyFingerprints is the controller-owned effective union of Domain manual key denials and current leaf...
   - `key`: `string`, optional
   - `pods`: `array`, optional
     - `items`: `object`, optional
+      - `aliases`: `array`, optional
       - `globalNamespace`: `string`, optional
       - `ip`: `string`, optional
       - `localIP`: `string`, optional
@@ -991,6 +1000,7 @@ Responses:
       - `node`: `string`, optional
       - `uid`: `string`, optional
   - `prefixLen`: `integer`, optional
+  - `sshCAPublicKeys`: `array`, optional - SSHCAPublicKeys contains trusted SSH CA public keys for validating this Domain's peer certificates, in OpenSSH author...
 - `status`: `object`, optional
 
 ## Job
@@ -1200,6 +1210,7 @@ Responses:
       - `status`: `string`, required, enum=True,False,Unknown - status of the condition, one of True, False, Unknown.
       - `type`: `string`, required - type of condition in CamelCase or in foo.example.com/CamelCase.
   - `endTime`: `string`, optional
+  - `lastStatusChangeTime`: `string`, optional - LastStatusChangeTime 记录 Job status phase 最近一次变更的时间。 与 Node status.LastStatusChangeTime 语义一致，用于 phase_duration_seconds...
   - `observedGeneration`: `integer`, optional - ObservedGeneration 是 Job 控制器最近一次完成调谐时所观测到的 metadata.generation。它是控制器契约而非 API Server 保证：消费者在读取 phase / conditions 之前，应...
   - `phase`: `string`, optional, enum=Pending,Running,Succeeded,Failed,Stopped - JobPhase 是 Job 的聚合生命周期阶段，由控制面 Job 控制器根据其 Task 的 观测状态推导得出。取值集合必须与 Job 状态机保持一致。
   - `startTime`: `string`, optional
@@ -1399,6 +1410,8 @@ Responses:
     - `id`: `string`, optional - ID is the stable RLark business identity of the Node.
     - `owner`: `string`, optional - Owner is the management principal or controller that owns the Node.
     - `tenant`: `string`, optional - Tenant is the owning tenant identifier, independent of Kubernetes namespace placement.
+  - `nodeAnnotations`: `object`, optional - NodeAnnotations is durable backend annotation intent, separate from management metadata.annotations. Only proven-owne...
+  - `nodeLabels`: `object`, optional - NodeLabels is the administrator's desired RLark-managed node label set. Backends apply these labels without adopting ...
   - `operations`: `array`, optional - Operations contains uniquely identified one-shot maintenance or drain requests.
     - `items`: `object`, optional - NodeOperationRequest identifies one administrative operation. Administrators create a new ID for each new action; con...
       - `id`: `string`, required - ID is a stable operation identifier supplied by the requester. It is required and must be non-empty: an operation wit...
@@ -1418,7 +1431,23 @@ Responses:
     - `items`: `object`, optional - NodeAddress contains information for the node's address.
       - `address`: `string`, required - The node address.
       - `type`: `string`, required - Node address type, one of Hostname, ExternalIP or InternalIP.
+  - `agentService`: `object`, optional - NodeAgentService is a local management service observation. ReceivedAt and SessionID are assigned by Server; they are...
+    - `architecture`: `string`, optional
+    - `executionReason`: `string`, required
+    - `executionSupported`: `boolean`, required - ExecutionSupported is reported by the assembled execution provider, not inferred from backend reachability or the run...
+    - `healthy`: `boolean`, required
+    - `os`: `string`, optional
+    - `reason`: `string`, required
+    - `receivedAt`: `string`, required
+    - `sequence`: `integer`, required
+    - `sessionID`: `string`, required
+    - `version`: `string`, optional
   - `allocatable`: `object`, optional - Allocatable is the Kubernetes Node's scheduler-declared capacity after system reservations. Schedulers use this value...
+  - `backendObservation`: `object`, optional - NodeBackendObservation records a probe, independently of execution support.
+    - `reason`: `string`, required
+    - `state`: `string`, required, enum=NotConfigured,Available,Unavailable
+    - `type`: `string`, required, enum=Kubernetes,Docker,Raw
+    - `version`: `string`, optional
   - `capabilitySnapshot`: `object`, optional - CapabilitySnapshot is the Agent-observed structured capability declaration. Transient capability availability is repo...
     - `devices`: `array`, optional
       - `items`: `object`, optional - NodeDeviceCapability describes Kubernetes extended-resource inventory and scheduling availability.
@@ -1468,12 +1497,30 @@ Responses:
   - `kubernetesReady`: `boolean`, optional - KubernetesReady is the raw Kubernetes Node Ready observation reported by the Agent.
   - `lastHeartbeatTime`: `string`, optional - LastHeartbeatTime is the Agent heartbeat renewal the Node Controller read from the coordination Lease. It is republis...
   - `lastStatusChangeTime`: `string`, optional - LastStatusChangeTime is the latest time an Agent-observed or controller-derived state changed.
+  - `nodeAnnotationsStatus`: `object`, optional - NodeAnnotationsStatus is owned exclusively by the backend annotation reconciler.
+    - `appliedRevision`: `string`, optional
+    - `desiredRevision`: `string`, optional
+    - `message`: `string`, optional
+    - `observedAt`: `string`, required
+    - `observedGeneration`: `integer`, optional
+    - `reason`: `string`, optional
+    - `state`: `string`, required, enum=Pending,Applied,Conflict,Failed - NodeAnnotationsState describes the outcome of applying backend annotations.
   - `nodeInfo`: `object`, optional - NodeInfo is Agent-reported operating system, architecture, Agent, and runtime version information.
     - `agentVersion`: `string`, optional
     - `architecture`: `string`, optional
     - `kernelVersion`: `string`, optional
     - `operatingSystem`: `string`, optional
     - `runtimeVersion`: `string`, optional
+  - `nodeLabelsStatus`: `object`, optional - NodeLabelsStatus is owned exclusively by the backend label reconciler.
+    - `appliedRevision`: `string`, optional
+    - `desiredRevision`: `string`, optional
+    - `message`: `string`, optional
+    - `observedAt`: `string`, required
+    - `observedGeneration`: `integer`, optional
+    - `reason`: `string`, optional
+    - `state`: `string`, required, enum=Pending,Applied,Conflict,Failed - NodeLabelsState describes the outcome of applying the desired node labels.
+  - `nodeServiceSessionID`: `string`, optional - NodeServiceSessionID is the Server-owned publication fence for node-only observations. It is a digest, never the cred...
+  - `observedNodeAnnotations`: `object`, optional - ObservedNodeAnnotations is the backend annotation dictionary, never management metadata. Kubernetes reports native No...
   - `observedNodeLabels`: `object`, optional - ObservedNodeLabels is the Agent-observed label dictionary read from the local Kubernetes Node object. It is the user-...
   - `phase`: `string`, optional, enum=Registering,Online,Degraded,Offline,Cordoned,Draining - Phase is a concise lifecycle summary calculated only by the Node Controller.
   - `pullProgress`: `array`, optional - PullProgress is node-agent-reported progress for in-flight image pulls.
@@ -1674,6 +1721,7 @@ Responses:
 - `kind`: `string`, optional - Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoin...
 - `metadata`: `object`, optional
 - `spec`: `object`, optional - PodSpec 包含 Pod 的标识和引用信息，由数据面上报时设置。
+  - `aliases`: `array`, optional
   - `domain`: `string`, optional
   - `podName`: `string`, optional
   - `podNamespace`: `string`, optional
@@ -1942,6 +1990,242 @@ Responses:
   - `retryCount`: `integer`, optional
   - `startTime`: `string`, optional
   - `tensorBoardProxy`: `string`, optional
+
+## UniversalPod
+
+- Group: `rlinf.io`
+- Version: `v1alpha1`
+- Scope: `Namespaced`
+- Resource: `universalpods`
+
+### Operations
+
+#### `GET /api/v1/rlinf.io/v1alpha1/universalpods`
+
+List universalpods resources.
+
+Parameters:
+- `namespace` (query)
+- `pretty` (query, optional)
+- `continue` (query, optional)
+- `limit` (query, optional)
+- `fieldSelector` (query, optional)
+- `labelSelector` (query, optional)
+
+Responses:
+- `200` OK → `UniversalPodList`
+- `401` Unauthorized
+
+#### `POST /api/v1/rlinf.io/v1alpha1/universalpods`
+
+Create a UniversalPod resource.
+
+Parameters:
+- `namespace` (query)
+- `pretty` (query, optional)
+- `dryRun` (query, optional)
+- `fieldManager` (query, optional)
+- `fieldValidation` (query, optional)
+
+Request body: `UniversalPod`
+
+Responses:
+- `201` Created → `UniversalPod`
+- `202` Accepted → `UniversalPod`
+- `401` Unauthorized
+
+#### `DELETE /api/v1/rlinf.io/v1alpha1/universalpods`
+
+Delete a collection of universalpods resources.
+
+Parameters:
+- `namespace` (query)
+- `pretty` (query, optional)
+- `continue` (query, optional)
+- `limit` (query, optional)
+- `fieldSelector` (query, optional)
+- `labelSelector` (query, optional)
+
+Responses:
+- `200` OK → `Status`
+- `401` Unauthorized
+
+#### `GET /api/v1/rlinf.io/v1alpha1/universalpods/{name}`
+
+Get a UniversalPod resource.
+
+Parameters:
+- `namespace` (query)
+- `name` (path)
+- `pretty` (query, optional)
+
+Responses:
+- `200` OK → `UniversalPod`
+- `401` Unauthorized
+- `404` Not Found
+
+#### `PUT /api/v1/rlinf.io/v1alpha1/universalpods/{name}`
+
+Replace a UniversalPod resource.
+
+Parameters:
+- `namespace` (query)
+- `name` (path)
+- `pretty` (query, optional)
+- `fieldManager` (query, optional)
+- `fieldValidation` (query, optional)
+
+Request body: `UniversalPod`
+
+Responses:
+- `200` OK → `UniversalPod`
+- `401` Unauthorized
+- `404` Not Found
+
+#### `PATCH /api/v1/rlinf.io/v1alpha1/universalpods/{name}`
+
+Patch a UniversalPod resource.
+
+Parameters:
+- `namespace` (query)
+- `name` (path)
+- `pretty` (query, optional)
+- `fieldManager` (query, optional)
+- `fieldValidation` (query, optional)
+- `force` (query, optional)
+
+Request body: `UniversalPod`
+
+Responses:
+- `200` OK → `UniversalPod`
+- `401` Unauthorized
+- `404` Not Found
+
+#### `DELETE /api/v1/rlinf.io/v1alpha1/universalpods/{name}`
+
+Delete a UniversalPod resource.
+
+Parameters:
+- `namespace` (query)
+- `name` (path)
+- `pretty` (query, optional)
+
+Responses:
+- `200` OK → `Status`
+- `202` Accepted → `Status`
+- `401` Unauthorized
+- `404` Not Found
+
+#### `GET /api/v1/rlinf.io/v1alpha1/universalpods/{name}/status`
+
+Get the status subresource for UniversalPod.
+
+Parameters:
+- `namespace` (query)
+- `name` (path)
+- `pretty` (query, optional)
+
+Responses:
+- `200` OK → `UniversalPod`
+- `401` Unauthorized
+- `404` Not Found
+
+#### `PUT /api/v1/rlinf.io/v1alpha1/universalpods/{name}/status`
+
+Replace the status subresource for UniversalPod.
+
+Parameters:
+- `namespace` (query)
+- `name` (path)
+- `pretty` (query, optional)
+- `fieldManager` (query, optional)
+- `fieldValidation` (query, optional)
+
+Request body: `UniversalPod`
+
+Responses:
+- `200` OK → `UniversalPod`
+- `202` Accepted → `UniversalPod`
+- `401` Unauthorized
+- `404` Not Found
+
+#### `PATCH /api/v1/rlinf.io/v1alpha1/universalpods/{name}/status`
+
+Patch the status subresource for UniversalPod.
+
+Parameters:
+- `namespace` (query)
+- `name` (path)
+- `pretty` (query, optional)
+- `fieldManager` (query, optional)
+- `fieldValidation` (query, optional)
+- `force` (query, optional)
+
+Request body: `UniversalPod`
+
+Responses:
+- `200` OK → `UniversalPod`
+- `202` Accepted → `UniversalPod`
+- `401` Unauthorized
+- `404` Not Found
+
+### Request Schema
+
+- `apiVersion`: `string`, optional - APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schema...
+- `kind`: `string`, optional - Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoin...
+- `metadata`: `object`, optional
+- `spec`: `object`, required - UniversalPodSpec is one indivisible execution target that the control plane scheduled entirely onto one node. It carr...
+  - `execution`: `object`, required - UniversalPodExecution is the execution incarnation of this unit. It is independent of metadata.uid so a recreated obj...
+    - `id`: `string`, required
+    - `runOperation`: `object`, optional - UniversalPodRunOperation is the receipt of an explicit new execution request. It is committed atomically with the new...
+      - `id`: `string`, required
+      - `previousID`: `string`, required
+      - `requestDigest`: `string`, required
+    - `stopped`: `boolean`, optional
+    - `version`: `integer`, required
+  - `node`: `object`, required - UniversalPodNodeReference is an immutable explicit assignment produced by the control plane. It is not a selector and...
+    - `clusterID`: `string`, required
+    - `clusterUID`: `string`, required
+    - `nodeID`: `string`, required
+    - `nodeUID`: `string`, required
+    - `tenantID`: `string`, required
+  - `runtime`: `object`, required - UniversalPodRuntimeReference selects the execution Runtime registration that owns this unit and records the compiled ...
+    - `binding`: `string`, optional
+    - `compiled`: `string`, optional
+    - `executable`: `string`, optional
+    - `id`: `string`, required
+    - `kind`: `string`, required - RuntimeKind 表示负责执行 Task 工作负载的 Runtime 类型。 CRD 有意不限制该字符串的枚举值，使 Docker、Raw 等 Runtime 可以在不修改 Task Schema 的情况下扩展。Agent 必须...
+    - `version`: `string`, required
+    - `workload`: `string`, required
+  - `task`: `object`, required - UniversalPodTaskReference binds an execution unit to exactly one Task incarnation. The controller writes it; a node m...
+    - `generation`: `integer`, required
+    - `name`: `string`, required
+    - `namespace`: `string`, required
+    - `uid`: `string`, required
+  - `template`: `object`, required - PodTemplateSpec describes the data a pod should have when created from a template
+  - `unit`: `string`, required
+- `status`: `object`, optional - UniversalPodStatus records current evidence. It never expresses desired state.
+  - `conditions`: `array`, optional - Conditions are controller-owned summaries of this unit's lifecycle.
+    - `items`: `object`, optional - Condition contains details for one aspect of the current state of this API Resource.
+      - `lastTransitionTime`: `string`, required - lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the un...
+      - `message`: `string`, required - message is a human readable message indicating details about the transition. This may be an empty string.
+      - `observedGeneration`: `integer`, optional - observedGeneration represents the .metadata.generation that the condition was set based upon. For instance, if .metad...
+      - `reason`: `string`, required - reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of spe...
+      - `status`: `string`, required, enum=True,False,Unknown - status of the condition, one of True, False, Unknown.
+      - `type`: `string`, required - type of condition in CamelCase or in foo.example.com/CamelCase.
+  - `observation`: `object`, optional - UniversalPodObservation is the last complete backend observation accepted by the control plane for the execution iden...
+    - `absent`: `boolean`, optional
+    - `executionID`: `string`, required
+    - `members`: `array`, optional
+      - `items`: `object`, optional - UniversalPodMember is one observed container or process of this unit.
+    - `message`: `string`, optional
+    - `objectUID`: `string`, required
+    - `observedGeneration`: `integer`, required
+    - `phase`: `string`, required, enum=Pending,Running,Succeeded,Failed,Unknown
+    - `reason`: `string`, optional
+    - `receivedAt`: `string`, required
+    - `terminal`: `boolean`, optional
+    - `version`: `integer`, required
 
 ## UpgradeJob
 

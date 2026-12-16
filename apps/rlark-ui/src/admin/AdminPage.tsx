@@ -28,8 +28,14 @@ import {
 } from "../utils/nodes";
 import { buildNodeWorkloads } from "../utils/nodeWorkloads";
 import {
+  nodeConditionStatusLabel,
+  nodeOverviewCounts,
+  nodeReasonLabel,
+} from "../utils/nodeState";
+import {
   NODE_CATEGORY_KEYS,
   getRemovedLabelKeys,
+  nodeBatchError,
 } from "../utils/nodeBatchMetadata";
 import { useAutoRefresh } from "../hooks";
 import { MetricCard, RefreshOverlay, StatusBadge } from "../components/shared";
@@ -452,6 +458,17 @@ export function NodeDetailPanel({
 }) {
   const { zh, c } = ctx;
   const isEditing = ctx.editingNode === nodeKey(node);
+  const serviceOnly =
+    node.spec.runtime?.type === "Docker" || node.spec.runtime?.type === "Raw";
+  const serviceCondition = node.status?.conditions?.find(
+    (condition) => condition.type === "AgentServiceReady",
+  );
+  const backendCondition = node.status?.conditions?.find(
+    (condition) => condition.type === "BackendAvailable",
+  );
+  const executionCondition = node.status?.conditions?.find(
+    (condition) => condition.type === "RuntimeReady",
+  );
   // Display labels come from status.observedNodeLabels (Agent-observed truth on
   // the K8s Node). Editing drafts use the same source so the user sees exactly
   // what will be changed.
@@ -471,14 +488,38 @@ export function NodeDetailPanel({
         <div>
           <span className="eyebrow">{zh ? "节点运维" : "Node operations"}</span>
           <strong>{zh ? "调度与标签管理" : "Scheduling and labels"}</strong>
+          {serviceOnly && (
+            <small>
+              {zh ? "管理服务" : "Management service"}:{" "}
+              {nodeConditionStatusLabel(
+                serviceCondition?.status ?? "Unknown",
+                zh,
+              )}
+              {" · "}
+              {zh ? "后端可用性" : "Backend availability"}:{" "}
+              {nodeConditionStatusLabel(
+                backendCondition?.status ?? "Unknown",
+                zh,
+              )}
+              {" · "}
+              {nodeReasonLabel(
+                executionCondition?.reason ?? "ExecutionObservationMissing",
+                zh,
+              )}
+            </small>
+          )}
           <small>
-            {node.spec.unschedulable
+            {serviceOnly
               ? zh
-                ? "该节点当前已停止接收新任务"
-                : "This node is not accepting new workloads"
-              : zh
-                ? "该节点当前允许任务调度"
-                : "This node is accepting workloads"}
+                ? "仅保存调度意图；当前未配置任务执行能力"
+                : "Scheduling intent only; task execution is not configured"
+              : node.spec.unschedulable
+                ? zh
+                  ? "该节点当前已停止接收新任务"
+                  : "This node is not accepting new workloads"
+                : zh
+                  ? "该节点当前允许任务调度"
+                  : "This node is accepting workloads"}
           </small>
         </div>
         <div className="row-actions">
@@ -644,6 +685,7 @@ export function NodeDetailPanel({
                     </div>
                     <input
                       value={value}
+                      disabled={serviceOnly}
                       onChange={(event) =>
                         ctx.onUpdateLabel(key, event.target.value)
                       }
@@ -652,6 +694,7 @@ export function NodeDetailPanel({
                     <button
                       type="button"
                       className="icon-button danger"
+                      disabled={serviceOnly}
                       onClick={() => ctx.onRemoveLabel(key)}
                       aria-label={`${zh ? "删除标签" : "Remove label"} ${key}`}
                     >
@@ -663,6 +706,7 @@ export function NodeDetailPanel({
             <div className="label-add-row">
               <input
                 value={ctx.newLabelKey}
+                disabled={serviceOnly}
                 onChange={(event) => ctx.onNewLabelKey(event.target.value)}
                 placeholder={
                   zh ? "标签键，例如 team/zone" : "Label key, e.g. team/zone"
@@ -671,11 +715,16 @@ export function NodeDetailPanel({
               />
               <input
                 value={ctx.newLabelValue}
+                disabled={serviceOnly}
                 onChange={(event) => ctx.onNewLabelValue(event.target.value)}
                 placeholder={zh ? "标签值" : "Label value"}
                 onKeyDown={(event) => event.key === "Enter" && ctx.onAddLabel()}
               />
-              <button className="secondary-button" onClick={ctx.onAddLabel}>
+              <button
+                className="secondary-button"
+                disabled={serviceOnly}
+                onClick={ctx.onAddLabel}
+              >
                 <Plus size={14} />
                 {zh ? "添加" : "Add"}
               </button>
@@ -894,11 +943,13 @@ export function NodeDetailPanel({
                   <code>{k}</code>
                   <input
                     value={v}
+                    disabled={serviceOnly}
                     onChange={(e) => ctx.onUpdateLabel(k, e.target.value)}
                     placeholder="value"
                   />
                   <button
                     className="icon-button danger"
+                    disabled={serviceOnly}
                     onClick={() => ctx.onRemoveLabel(k)}
                   >
                     <X size={14} />
@@ -908,6 +959,7 @@ export function NodeDetailPanel({
               <div className="label-add-row">
                 <input
                   value={ctx.newLabelKey}
+                  disabled={serviceOnly}
                   onChange={(e) => ctx.onNewLabelKey(e.target.value)}
                   placeholder={
                     zh
@@ -918,11 +970,12 @@ export function NodeDetailPanel({
                 />
                 <input
                   value={ctx.newLabelValue}
+                  disabled={serviceOnly}
                   onChange={(e) => ctx.onNewLabelValue(e.target.value)}
                   placeholder={zh ? "标签值" : "label value"}
                   onKeyDown={(e) => e.key === "Enter" && ctx.onAddLabel()}
                 />
-                <button className="secondary-button" onClick={ctx.onAddLabel}>
+                <button className="secondary-button" disabled={serviceOnly} onClick={ctx.onAddLabel}>
                   <Plus size={14} />
                   {zh ? "添加" : "Add"}
                 </button>
@@ -1148,7 +1201,10 @@ export function AdminPage({
         .forEach((key) => {
           labelPatch[key] = null;
         });
-      if (Object.keys(labelPatch).length > 0) {
+      const serviceOnly =
+        originalNode?.spec.runtime?.type === "Docker" ||
+        originalNode?.spec.runtime?.type === "Raw";
+      if (!serviceOnly && Object.keys(labelPatch).length > 0) {
         await nodesApi.patchLabels(nodeName, labelPatch, namespace);
       }
 
@@ -1387,7 +1443,7 @@ export function AdminPage({
     setBatchSaving(true);
     setError("");
     try {
-      await Promise.all(
+      const results = await Promise.allSettled(
         selectedNodes.map(async (node) => {
           const original = node.metadata.annotations ?? {};
           const annotations: Record<string, string | null> = {};
@@ -1435,6 +1491,11 @@ export function AdminPage({
         }),
       );
       await fetchNodes(false);
+      const partialError = nodeBatchError(results, zh);
+      if (partialError) {
+        setError(partialError);
+        return;
+      }
       setSelectedNodeKeys(new Set());
       setBatchOpen(false);
       setBatchLocation("");
@@ -1518,7 +1579,7 @@ export function AdminPage({
     setBatchScheduling(true);
     setError("");
     try {
-      await Promise.all(
+      const results = await Promise.allSettled(
         selectedNodes.map(async (node) => {
           try {
             await nodesApi.patch(
@@ -1531,15 +1592,21 @@ export function AdminPage({
           }
         }),
       );
+      const successfulKeys = new Set(
+        selectedNodes
+          .filter((_, index) => results[index].status === "fulfilled")
+          .map(nodeKey),
+      );
       setNodes((current) =>
         current.map((node) =>
-          selectedNodeKeys.has(
+          successfulKeys.has(
             `${node.metadata.namespace ?? ""}/${node.metadata.name}`,
           )
             ? { ...node, spec: { ...node.spec, unschedulable } }
             : node,
         ),
       );
+      setError(nodeBatchError(results, zh) ?? "");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1586,8 +1653,7 @@ export function AdminPage({
   }, [selectedNode]);
 
   const nodeOverview = {
-    online: nodes.filter((node) => node.status?.phase === "Online").length,
-    schedulable: nodes.filter((node) => !node.spec.unschedulable).length,
+    ...nodeOverviewCounts(nodes),
     clusters: new Set(nodes.map((node) => node.metadata.namespace ?? "default"))
       .size,
   };

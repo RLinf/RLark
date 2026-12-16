@@ -175,10 +175,13 @@ An advertised enum, route, runtime, or driver is a contract. Do not publish a st
 
 Reuse Kubernetes conventions and types where they already express the requirement: owner references, finalizers, conditions, status subresources, leases, `PodTemplateSpec`, resource quantities, merge patches, and server-side apply.
 
+This preference extends to the control plane itself: RLark uses kcp as its Kubernetes-compatible API server because it reuses Kubernetes API semantics without requiring a full Kubernetes cluster, which lowers control-plane resource and operational cost, and its logical-cluster model leaves room for future multi-tenant scenarios.
+
 - Prefer typed APIs and explicit discriminators over `any` or loosely structured maps.
 - Put mechanically enforceable constraints in CRD, protobuf, or request schemas, not only in comments or UI validation.
 - Keep quantity and size quotas out of the CRD schema. Enums, list semantics, required fields, types, and formats are structural and belong there; "at most N items" or "at most N characters" is product policy and is enforced on the write path by the Gateway or the writing controller. See [API Conventions](api-conventions.md#7-schema-validation-boundary).
 - Distinguish a valid zero value from an absent value.
+- Design numeric wire fields for the full JSON consumer path, not only the Go or database type. JavaScript numbers and generic JSON decoding through `float64` cannot preserve every integer outside `[-(2^53-1), 2^53-1]`. If a new field requires exact values and may exceed that safe range (for example, nanosecond epoch timestamps or large numeric identifiers), represent it as a string with a defined format and validation, or use an existing native string representation such as Kubernetes quantities. Test boundary values through serialization, archive reads, Gateway responses, and clients. A Go `int64` or PostgreSQL `bigint` alone does not guarantee end-to-end precision. Do not change existing numeric fields to strings without an explicit compatibility plan.
 - Keep generated code generated; change source definitions and regeneration tooling instead.
 - Keep unsupported runtime variants out of stable schemas until an implementation and conformance tests exist.
 
@@ -260,7 +263,7 @@ In Go, wrap errors with operation context and `%w`. Preserve typed error semanti
 - **Audit events** record security-relevant actions and outcomes.
 - **Traces** connect selected cross-component operations.
 
-Propagate useful request, correlation, tenant, resource, run, task-run, and operation context across components. Do not use unbounded resource IDs, usernames, or error text as routine metric labels. Rate-limit repeated logs and events. Observability failures must not block core reconciliation.
+Propagate useful request, correlation, tenant, resource, run, task-run, and operation context across components. Do not use unbounded resource IDs, usernames, or error text as routine metric labels. Rate-limit repeated logs and events. Observability failures must not block core reconciliation. See §17 for the canonical log field vocabulary and the metric label contract.
 
 Never put tokens, private keys, secret values, or sensitive environment variables in logs, events, metrics, traces, or errors returned to users.
 
@@ -308,19 +311,81 @@ Changes to stable contracts should include the applicable checks:
 - provider conformance;
 - REST and UI behavior alignment.
 
+## 17. Standardize observability fields and labels
+
+Observability is only useful across components when the same concept is recorded under the same name. A log line from the agent and a metric from the controller that describe the same Task must agree on what the resource is called, so that a query or dashboard can join them. Define the vocabulary once in this section; every component writes it. Existing call sites that predate this rule use inconsistent keys (for example `WithValues("task", req.NamespacedName)` in one place and `WithValues("task", name, "namespace", ns)` in another); new code must follow the canonical names below, and touched call sites should be normalized as part of the same change. Sections §17.3 and §17.4 state the target contract for metrics; existing collectors are migrated incrementally, so a metric definition that predates this rule is not evidence that the rule is optional.
+
+### 17.1 Canonical log field vocabulary
+
+All Go components emit structured JSON through the shared logger in `apps/rlark/pkg/log` (zapr over zap). Every log line carries the encoder fields `level`, `time`, `caller`, and `msg`; component and request identity is added as structured fields. Record the fields below with these exact names — do not invent synonyms (`ns` vs `namespace`, `kind` vs `resource`) and do not omit a field whose value is known at the log site.
+
+| Field | Type | Meaning | Present when |
+| --- | --- | --- | --- |
+| `component` | string | The binary or long-lived process emitting the line: `server`, `gateway`, `controller-manager`, `agent`, `network-sidecar`, `rlarkadm`, `rlark-upgrade`, `rlark-tools`. Set once at process entry and inherited through context. | always |
+| `controller` | string | The resource kind owned by a reconcile loop (`task`, `node`, `job`, `domain`, `workflow`, `addon`). Set in the shared reconcile shell once per pass; helpers must not re-stamp it. | reconciling a resource |
+| `operation` | string | The discrete action in progress (`reconcile`, `sync`, `pull`, `push`, `dial`, `renew`, `restore`, `purge`). A closed vocabulary; object identity never goes in the value. | an action is in progress |
+| `resource` | string | The canonical Kubernetes kind being acted on (`Task`, `Node`, `Job`). Capitalized kind, distinct from `controller`. | a resource is involved |
+| `namespace` | string | Kubernetes namespace of the target resource. | the resource is namespaced |
+| `name` | string | Kubernetes name of the target resource. | a resource is involved |
+| `agent_namespace` | string | The management namespace a Cluster claims (the agent/cluster ID it authenticates with). It is a field of the Cluster's Spec, not the namespace of the Cluster object, and must never be recorded as `namespace`. | a Cluster or agent identity is involved |
+| `tenant` | string | Stable business tenant identity. Never the namespace string when a real tenant ID exists. | known |
+| `cluster` | string | Stable data-plane cluster identity. | known |
+| `domain` | string | Domain identity for networking paths. | relevant |
+| `request_id` | string | Per-request correlation id generated at the entry boundary (Gateway HTTP, SSH handshake, API) and propagated through context. | entry points and the downstream work they trigger |
+| `error` | error | On `.Error(...)`, the error is passed as the first argument so logr records it under `error`; structured fields follow. | error logs |
+| `duration_ms` | number | Elapsed wall time of a significant operation, in milliseconds. | timing matters |
+
+Rules for applying the vocabulary:
+
+- Identify a resource with **two separate fields**, `namespace` and `name`. Do not use the kind as the field key and do not pack `namespace/name` into a single string: a query filtering by `namespace` must not have to parse a compound value, and the resource kind is carried in `resource`, not in the field name.
+- When a line also references a **second** resource, qualify the identity with that resource's kind (and optionally a role), for example `taskName`, `taskNamespace`, `jobName`, `podName`, `managementPodName`. Never overload `namespace`/`name` for the second object.
+- Free-form supplementary fields such as `gvk`, `rv`, `target`, or `image` may add context, but they must not stand in for the concepts above (in particular, they must not replace `resource`/`namespace`/`name`).
+- `component` is set once at process entry (`log.GetLogger().WithValues("component", "agent")`) and propagated with `log.WithLogger(ctx, logger)` / `log.FromContext(ctx)`. Do not re-add it at every call site. zapr's `WithName` additionally populates the `logger` field; `component` is the queryable contract, and `logger` may remain as supplementary context.
+- Carry correlation through context, not by re-stamping fields. Add `request_id` at the entry boundary; every downstream log inherits it from the context logger.
+- Put the human-readable summary in `msg` and the machine-joinable facts in fields. `msg` should read identically for the same operation across objects; object identity lives in `namespace`/`name`, never interpolated into the message.
+
+### 17.2 Emit logs by the same rules everywhere
+
+- Use only the structured logger (`logger.Info`, `.Error`, `.V(n).Info`). No `fmt.Printf` to stdout/stderr and no `klog` in production paths; the production encoder is JSON.
+- Levels: `Info` for normal lifecycle and decisions; `V(1)` for per-object reconcile progress that is useful at scale but noisy by default; `V(2)` for raw wire or debug detail. `Warn` for recoverable anomalies; `Error` only when a pass failed or an external effect did not succeed.
+- On error, call `logger.Error(err, "reconcile task", "namespace", ns, "name", name)` — error first, then fields. Do not `fmt.Sprintf` the error into the message; preserve the typed error chain (`%w`) separately from the log.
+- Rate-limit or sample logs from hot loops (packet forwarding, connection tracking). A per-packet `Info` log is a denial-of-service against the log pipeline; use counters and gauges there instead.
+- Never emit tokens, private keys, certificate bodies, passwords, credential-bearing connection strings, or raw request bodies that may contain them. Mask at the producer; the shared logger masks credential-bearing field keys before encoding, and `apps/rlark/pkg/logquery/sensitive.go` protects the query/export path, but neither is a license to emit secrets upstream.
+
+### 17.3 Keep metric labels bounded
+
+Prometheus labels are indexes: every distinct combination of label values is a stored time series. A label whose value set grows with the fleet — or with the text an error or user can produce — turns the `/metrics` endpoint into an unbounded memory leak and makes the series unusable for alerting.
+
+- A label value must come from a **closed set declared in code**: an enum, a constant, or a bounded business dimension whose size is known and small. Document the allowed values in a comment next to the metric definition, as `apps/rlark/pkg/controllermanager/controller/metrics.go` does for `controller`/`outcome`/`reason`.
+- Forbidden as routine metric labels: resource names, namespaces, UIDs, task/run/operation IDs, raw error strings, free-form user input, fleet-growing hostnames, and any value a user or attacker can make unbounded. Per-object detail belongs in logs and traces; aggregates belong in metrics.
+- Use a stable label for the component/subsystem and a closed-set label for outcome, reason, type, protocol, direction, or status. To investigate a specific failing object, first read the metric (which combination is elevated), then read logs filtered by `namespace`/`name`/`operation`.
+- A bounded business dimension such as `domain`, `cluster`, or `tenant` may be a label only when the deployment model guarantees a small, slowly growing set — and the metric comment must say so. If the set can grow per-object, move the breakdown to query-time aggregation or to a label drawn from a fixed registry.
+- Never derive a label from an error message. Classify failures into a bounded `reason` code (the controller's `Reason*` constants are the model) and record the raw error in logs.
+
+### 17.4 Name and register metrics consistently
+
+- Every metric uses the shared `rlarkmetrics.Namespace` constant (`"rlark"`), never a hardcoded prefix. Build the name as `<namespace>_<subsystem>_<name>[_<unit>]`:
+  - `subsystem` — one stable string per package (`controller`, `server`, `sidecar`, `nodeserver`, `tun`, `gateway`, `agent`), not varied per call site.
+  - `name` — snake_case, describing what is measured.
+  - `unit` — the unit suffix (`_seconds`, `_bytes`); a counter ends in `_total`, a latency histogram in `_duration_seconds`.
+- Register collectors through an injected `prometheus.Registerer` passed to the constructor (as the controller does), so tests use a throwaway registry and exactly one place in the process owns publication. Avoid package-level `prometheus.MustRegister` singletons: they cannot be tested in isolation and turn registry collisions into a startup panic.
+- Provide a `Help` string on every collector and document label values and the closed set in the adjacent comment.
+- Use Histograms with considered buckets (not always `prometheus.DefBuckets`) for latency and size, Gauges for current counts, Counters for monotonic totals. Do not use a Gauge where a Counter plus `rate()` is correct.
+
+### 17.5 Keep signals correlated and distinct
+
+- Generate a `request_id` at each entry boundary (Gateway HTTP, SSH handshake, API request) and propagate it through `context.Context` into logs, and into traces where tracing is wired. The same `request_id` lets an operator follow one request from Gateway to controller to agent.
+- Keep the signal roles separate (see §13): a Condition is not a log line, a log line is not a metric, an audit event is not a trace. Do not smuggle per-object detail into Status to make it "observable"; use the right signal.
+- Observability failures — a blocked log write, a failing metrics scrape, an unavailable trace exporter — must never block core reconciliation. Degrade gracefully.
+
+## 18. Keep remote endpoints out and keep personal data on the device
+
+- Do not commit remote configuration, telemetry, analytics, or "phone-home" service endpoints into the repository. Any outbound destination must be supplied by the operator through a configuration boundary (flag, config file, environment) whose default contacts no vendor service. Documentation, tests, and sample manifests may use example addresses (`*.example.com`, `localhost`, RFC 5737 documentation ranges); a real vendor or personal endpoint must not be committed.
+- Do not collect usernames, device-side user identity, personal hostnames, or other personal information from the data plane for telemetry. Agents report only the operational facts the control plane needs to reconcile and diagnose: resource identity, observed state, health, and bounded metrics. If a datum is not required for operation or diagnosis, do not gather it.
+- Do not make usage reporting a hidden built-in behavior. If a deployment needs it, it is explicit, opt-in, documented, and sent to an operator-supplied endpoint.
+- Diagnostic collection (support bundle, log export) is operator-initiated and limited to the requested scope. `apps/rlark/pkg/logquery/sensitive.go` masks credential fields on the export path, but masking is not a substitute for not collecting personal data in the first place.
+- Enforce this in review and, where practical, with a repository check that rejects committed non-example endpoints and embedded collection of personal fields.
+
 ## Agent design checklist
 
-Before implementation, an agent should answer:
-
-1. What is the authoritative desired state and observed state?
-2. Who owns each field, child object, and finalizer?
-3. Which identifier is stable business identity, run identity, and Kubernetes instance identity?
-4. What happens when the event is duplicated, lost, or processed after restart?
-5. What happens if an external operation succeeds but its response is lost?
-6. How is legacy data read, and what makes adoption unambiguous?
-7. Which tenant and authorization checks apply at every entry point?
-8. Which failures are permanent, conflicting, in progress, or retryable?
-9. Which condition, event, metric, log, or audit record explains the result?
-10. Which failure and recovery tests demonstrate convergence?
-
-If these questions do not have clear answers, the design is not ready to implement.
+Before implementation, work through the per-change checklist in the repository [`AGENTS.md`](https://github.com/RLinf/RLark/blob/main/AGENTS.md). If those items do not have clear answers, the design is not ready to implement.

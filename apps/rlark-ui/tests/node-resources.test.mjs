@@ -9,6 +9,17 @@ import {
   selectDeviceResourceKey,
 } from "../dist/test/utils/nodeResources.js";
 
+test("node-only missing inventory is unknown rather than no devices", () => {
+  for (const runtime of ["Docker", "Raw"]) {
+    const node = { metadata: { name: "service" }, spec: { runtime: { type: runtime } } };
+    assert.equal(getNodeResourceSummary(node, false).primary, "Device inventory not reported");
+    assert.equal(getNodeResourceSummary(node, true).primary, "设备信息未上报");
+    assert.equal(getNodeResourceSummary({ ...node, status: { capacity: {} } }, false).primary, "No devices");
+    assert.match(getNodeResourceSummary({ ...node, status: { capacity: { "nvidia.com/gpu": "1" } } }, false).primary, /1 \/ 1 GPU/);
+  }
+  assert.equal(getNodeResourceSummary({ metadata: { name: "kubernetes" }, spec: {} }, false).primary, "No devices");
+});
+
 test("formats Kubernetes binary quantities without inflating them", () => {
   assert.equal(
     formatResourceQuantity("ephemeral-storage", "3748906852Ki", true),
@@ -50,7 +61,7 @@ test("reports device scheduling availability from allocatable minus allocated re
   assert.equal(summary.lines[0].amount, "4 / 8 GPU");
 });
 
-test("derives pressure from the ResourcePressure condition, not monitoring thresholds", () => {
+test("the disk reminder combines the pressure conclusion with monitoring samples", () => {
   const node = {
     metadata: { name: "disk-warning" },
     spec: {},
@@ -62,8 +73,11 @@ test("derives pressure from the ResourcePressure condition, not monitoring thres
       },
     },
   };
-  // Monitoring samples alone must not produce a pressure conclusion.
-  assert.equal(isDiskUsageWarning(node), false);
+  // kubelet keeps its own eviction threshold, so a node can be nearly full long
+  // before it reports DiskPressure. Every place that shows the reminder has to
+  // reach the same conclusion, otherwise the node detail page warns while the
+  // job detail page stays silent for the same node.
+  assert.equal(isDiskUsageWarning(node), true);
   node.status.conditions = [
     {
       type: "ResourcePressure",
@@ -72,9 +86,20 @@ test("derives pressure from the ResourcePressure condition, not monitoring thres
     },
   ];
   assert.equal(isDiskUsageWarning(node), true);
+  // A False conclusion does not clear the reminder while the disk is full.
   node.status.conditions[0].status = "False";
   node.status.conditions[0].reason = "NoResourcePressure";
+  assert.equal(isDiskUsageWarning(node), true);
+  // Plenty of free space and no pressure conclusion means no reminder.
+  node.status.storage = {
+    capacityBytes: 1000,
+    usedBytes: 100,
+    availableBytes: 900,
+  };
   assert.equal(isDiskUsageWarning(node), false);
+  // The controller conclusion still wins on its own.
+  node.status.conditions[0].status = "True";
+  assert.equal(isDiskUsageWarning(node), true);
 });
 
 test("keeps disk usage below one hundred percent while space remains", () => {

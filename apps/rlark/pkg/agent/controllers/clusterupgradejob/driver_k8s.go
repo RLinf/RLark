@@ -77,7 +77,7 @@ func (d *K8sDriver) CleanupConfig(ctx context.Context, job *rlarkv1alpha1.Cluste
 	return nil
 }
 
-// StartUpgrade creates a batchv1.Job that runs the rlark-upgrade image.
+// StartUpgrade creates a batchv1.Job that runs rlark-upgrade from the supplied image.
 func (d *K8sDriver) StartUpgrade(ctx context.Context, job *rlarkv1alpha1.ClusterUpgradeJob, rollbackImage, configRef string) (string, error) {
 	timeout := job.Spec.TimeoutSeconds
 	if timeout == 0 {
@@ -144,8 +144,9 @@ func (d *K8sDriver) StartUpgrade(ctx context.Context, job *rlarkv1alpha1.Cluster
 					RestartPolicy:      corev1.RestartPolicyNever,
 					ServiceAccountName: "rlark-agent",
 					Containers: []corev1.Container{{
-						Name:  "upgrade",
-						Image: job.Spec.Image,
+						Name:    "upgrade",
+						Image:   job.Spec.Image,
+						Command: []string{"/usr/local/bin/rlark-upgrade"},
 						Env: []corev1.EnvVar{
 							{Name: "TARGET_IMAGE", Value: job.Spec.Image},
 							{Name: "ROLLBACK_IMAGE", Value: rollbackImage},
@@ -215,24 +216,24 @@ func (d *K8sDriver) readExitCodeFromPods(ctx context.Context, k8sJob *batchv1.Jo
 	logger := log.FromContext(ctx)
 	selector, err := metav1.LabelSelectorAsSelector(k8sJob.Spec.Selector)
 	if err != nil {
-		logger.Info("failed to build selector from job", "job", k8sJob.Name, "error", err)
+		logger.Info("failed to build selector from job", log.FieldResource, "Job", log.FieldNamespace, k8sJob.Namespace, log.FieldName, k8sJob.Name, "error", err)
 		return -1
 	}
 	var pods corev1.PodList
 	if err := d.client.List(ctx, &pods, client.InNamespace(d.namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		logger.Info("failed to list pods for job", "job", k8sJob.Name, "error", err)
+		logger.Info("failed to list pods for job", log.FieldResource, "Job", log.FieldNamespace, k8sJob.Namespace, log.FieldName, k8sJob.Name, "error", err)
 		return -1
 	}
-	logger.Info("found pods for job", "job", k8sJob.Name, "podCount", len(pods.Items))
+	logger.Info("found pods for job", log.FieldResource, "Job", log.FieldNamespace, k8sJob.Namespace, log.FieldName, k8sJob.Name, "podCount", len(pods.Items))
 	for _, pod := range pods.Items {
 		for _, cs := range pod.Status.ContainerStatuses {
 			if cs.State.Terminated != nil {
-				logger.Info("found terminated container", "pod", pod.Name, "container", cs.Name, "exitCode", cs.State.Terminated.ExitCode)
+				logger.Info("found terminated container", log.FieldResource, "Pod", log.FieldNamespace, pod.Namespace, log.FieldName, pod.Name, "container", cs.Name, "exitCode", cs.State.Terminated.ExitCode)
 				return cs.State.Terminated.ExitCode
 			}
 		}
 	}
-	logger.Info("no terminated container found", "job", k8sJob.Name, "podCount", len(pods.Items))
+	logger.Info("no terminated container found", log.FieldResource, "Job", log.FieldNamespace, k8sJob.Namespace, log.FieldName, k8sJob.Name, "podCount", len(pods.Items))
 	return -1
 }
 

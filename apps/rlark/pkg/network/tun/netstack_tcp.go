@@ -56,7 +56,7 @@ func (ns *netstack) getTCPHandler(s *stack.Stack) func(id stack.TransportEndpoin
 			logger.V(1).Info("Forwarding TCP", "srcIP", srcIP, "srcPort", srcPort, "dstIP", dstIP, "dstPort", dstPort)
 			realConn, derr := ns.dial(context.Background(), "tcp", srcIP, srcPort, dstIP, dstPort)
 			if derr != nil {
-				logger.Error(nil, "Failed to dial TCP", "dstIP", dstIP, "dstPort", dstPort, "err", derr)
+				logger.Error(derr, "Failed to dial TCP", "dstIP", dstIP, "dstPort", dstPort)
 				ep.Close()
 				return
 			}

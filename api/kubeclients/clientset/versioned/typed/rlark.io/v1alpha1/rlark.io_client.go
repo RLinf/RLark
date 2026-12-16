@@ -36,6 +36,7 @@ type RlinfV1alpha1Interface interface {
 	NodesGetter
 	PodsGetter
 	TasksGetter
+	UniversalPodsGetter
 	UpgradeJobsGetter
 	WorkflowsGetter
 }
@@ -79,6 +80,10 @@ func (c *RlinfV1alpha1Client) Pods(namespace string) PodInterface {
 
 func (c *RlinfV1alpha1Client) Tasks(namespace string) TaskInterface {
 	return newTasks(c, namespace)
+}
+
+func (c *RlinfV1alpha1Client) UniversalPods(namespace string) UniversalPodInterface {
+	return newUniversalPods(c, namespace)
 }
 
 func (c *RlinfV1alpha1Client) UpgradeJobs() UpgradeJobInterface {

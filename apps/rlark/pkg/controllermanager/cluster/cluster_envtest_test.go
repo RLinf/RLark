@@ -48,6 +48,13 @@ func TestReconcileObservedGenerationAgainstAPIServer(t *testing.T) {
 		t.Fatalf("create node: %v", err)
 	}
 	node.Status.Phase = rlarkv1alpha1.NodeOnline
+	// Phase alone is not readiness or connectivity evidence. Supply the
+	// controller conditions used by the current Cluster aggregation contract.
+	node.Status.Conditions = []metav1.Condition{
+		{Type: "AgentConnected", Status: metav1.ConditionTrue, Reason: "LeaseValid", LastTransitionTime: metav1.Now()},
+		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "NodeReady", LastTransitionTime: metav1.Now()},
+		{Type: "Schedulable", Status: metav1.ConditionTrue, Reason: "Schedulable", LastTransitionTime: metav1.Now()},
+	}
 	if err := c.Status().Update(ctx, node); err != nil {
 		t.Fatalf("update node status: %v", err)
 	}
@@ -69,6 +76,16 @@ func TestReconcileObservedGenerationAgainstAPIServer(t *testing.T) {
 	reconciler := Reconciler{Client: c, Now: func() time.Time { return now }}
 	if _, err := reconciler.Reconcile(ctx, reconcileRequest(cluster.Name)); err != nil {
 		t.Fatalf("reconcile cluster: %v", err)
+	}
+	// The first pass installs the cleanup finalizer; its update normally drives
+	// the next pass through the manager's watch. This test calls the reconciler
+	// directly, so it must explicitly drive that pass too.
+	initialized := getCluster(ctx, t, c, cluster.Name)
+	if initialized.Status.ObservedGeneration != 0 {
+		t.Fatal("finalizer-only pass must not claim to have observed Spec")
+	}
+	if _, err := reconciler.Reconcile(ctx, reconcileRequest(cluster.Name)); err != nil {
+		t.Fatalf("reconcile initialized cluster: %v", err)
 	}
 
 	observed := getCluster(ctx, t, c, cluster.Name)

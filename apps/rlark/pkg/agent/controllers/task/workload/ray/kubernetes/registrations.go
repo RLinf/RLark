@@ -2,9 +2,9 @@ package kubernetes
 
 import (
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination/coordinator"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/workload"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination/coordinator"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/workload"
 )
 
 // Registrations returns the Ray v1 implementation for Kubernetes. The carrier

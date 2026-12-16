@@ -37,6 +37,8 @@ type Client struct {
 }
 
 // NewClient creates a new Client with the given base URL, TLS configuration, and network dialer.
+// The returned Client wraps the netDialer with SSH relay Provider metrics observe calls, so every
+// dial through the remotedialer tunnel records a provider_call_total / call_duration observation.
 func NewClient(baseURL string, tlsConfig *tls.Config, netDialer remotedialer.Dialer) *Client {
 	if netDialer == nil {
 		netDialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -44,6 +46,7 @@ func NewClient(baseURL string, tlsConfig *tls.Config, netDialer remotedialer.Dia
 			return d.DialContext(ctx, network, addr)
 		}
 	}
+	netDialer = dialerWithMetrics(netDialer)
 	transport := &http.Transport{
 		TLSClientConfig: tlsConfig,
 		DialContext:     netDialer,
@@ -241,4 +244,27 @@ func (c *Client) DialWebsocket(ctx context.Context, header http.Header) (*websoc
 		u.Scheme = "ws"
 	}
 	return c.websocketDialer.DialContext(ctx, u.String(), header)
+}
+
+// dialerWithMetrics wraps a remotedialer.Dialer so every dial through the SSH
+// relay Provider records a provider_call_total / call_duration observation.
+// provider, operation, result and reason all draw from the closed-set
+// constants declared in server/metrics.go (providerSSHRelay, opDial, etc.).
+//
+// This is the single point where Server-side SSH relay dials are observed;
+// all callers that construct a Client go through NewClient which already
+// invokes this wrapper, so no caller should wrap a second time.
+func dialerWithMetrics(d remotedialer.Dialer) remotedialer.Dialer {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		start := time.Now()
+		conn, err := d(ctx, network, addr)
+		elapsed := time.Since(start)
+		result := resultSuccess
+		if err != nil {
+			result = resultError
+		}
+		m := Metrics()
+		m.ObserveProviderCall(providerSSHRelay, opDial, result, ClassifyRelayError(err), elapsed)
+		return conn, err
+	}
 }

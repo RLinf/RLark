@@ -2,7 +2,7 @@
 
 import { formats } from "@kubernetes-models/validate";
 export const validate = validate272;
-const schema80 = {"type":"object","properties":{"apiVersion":{"$ref":"rgSv5V2hoWAdXQ_XErlwxUiy6phhz4ZEBCjtqeXtVec"},"kind":{"$ref":"z7Y8NP9E0SgP-G3Vq7AJpgxmnx1lJLp3CToj5u1JUOE"},"metadata":{"$ref":"P3srTZpWadQH4s4N9KfJR0iCqydQo9YAz7xMB2qf0GQ"},"spec":{"$ref":"g4AVPWhs5pfYSEzGuCULDdeg4vZLq5mhHthtTmrdKkY"},"status":{"$ref":"hzgCMdeMEYwu-WGxMbPW22EBASjj06SAS5GGBCFXwRg"}},"required":["apiVersion","kind"],"$id":"rlinf.io.v1alpha1.Workflow"};
+const schema80 = {"type":"object","properties":{"apiVersion":{"$ref":"rgSv5V2hoWAdXQ_XErlwxUiy6phhz4ZEBCjtqeXtVec"},"kind":{"$ref":"z7Y8NP9E0SgP-G3Vq7AJpgxmnx1lJLp3CToj5u1JUOE"},"metadata":{"$ref":"P3srTZpWadQH4s4N9KfJR0iCqydQo9YAz7xMB2qf0GQ"},"spec":{"$ref":"g4AVPWhs5pfYSEzGuCULDdeg4vZLq5mhHthtTmrdKkY"},"status":{"$ref":"S69eEGj4BH5opiANBk3gmJxDiW7gm8QYkTXiWtbGDAU"}},"required":["apiVersion","kind"],"$id":"rlinf.io.v1alpha1.Workflow"};
 const schema81 = {"type":"string","enum":["rlinf.io/v1alpha1"]};
 
 function validate273(data, {instancePath="", parentData, parentDataProperty, rootData=data}={}){
@@ -11388,7 +11388,7 @@ validate281.errors = vErrors;
 return errors === 0;
 }
 
-const schema179 = {"properties":{"conditions":{"$ref":"hhAxL57cvApnLYfNWQbGuX0ymd4M4buVmG7H0q63I0w"},"endTime":{"$ref":"YL2AaRx5mZZL3drs48WsIqN7ZQe66kWzKXDNrUwOgoc"},"jobs":{"$ref":"Yz-_nj6jItM92Hd5eFw6zdHgDbI94J5LlmZdZvJskX4"},"observedGeneration":{"$ref":"otlW-2SioSJxw2ZRa8bQrFi14CUkm_yS2tfdShK98Vk"},"phase":{"$ref":"_Pa50meX6jx9MwHx6ksaL-QiLQkyOp_DNusDog6pR8A"},"startTime":{"$ref":"YL2AaRx5mZZL3drs48WsIqN7ZQe66kWzKXDNrUwOgoc"}},"type":"object","nullable":true};
+const schema179 = {"properties":{"conditions":{"$ref":"hhAxL57cvApnLYfNWQbGuX0ymd4M4buVmG7H0q63I0w"},"endTime":{"$ref":"YL2AaRx5mZZL3drs48WsIqN7ZQe66kWzKXDNrUwOgoc"},"jobs":{"$ref":"Yz-_nj6jItM92Hd5eFw6zdHgDbI94J5LlmZdZvJskX4"},"lastStatusChangeTime":{"$ref":"YL2AaRx5mZZL3drs48WsIqN7ZQe66kWzKXDNrUwOgoc"},"observedGeneration":{"$ref":"otlW-2SioSJxw2ZRa8bQrFi14CUkm_yS2tfdShK98Vk"},"phase":{"$ref":"_Pa50meX6jx9MwHx6ksaL-QiLQkyOp_DNusDog6pR8A"},"startTime":{"$ref":"YL2AaRx5mZZL3drs48WsIqN7ZQe66kWzKXDNrUwOgoc"}},"type":"object","nullable":true};
 const schema180 = {"items":{"$ref":"dZ13d79yfL0AfKGv8XJr0-7aalgpv7dwgkV5EU9HxwM"},"type":"array","nullable":true};
 const schema181 = {"properties":{"lastTransitionTime":{"$ref":"nWP098h5Flk6EOMa_OWYW4EnhyCrisyvgJPgk0WtC9c"},"message":{"$ref":"CG805GD3KzsipQt5EKLOQw9SjU_4PVFnnbOjDh0LzJQ"},"observedGeneration":{"$ref":"Tv0gqme9PlVaT-l831KRjUe4u9reG1m_llVaPqPtqUs"},"reason":{"$ref":"UPBfG4e9zcqG6mx3tN1LWinVzYKOFfIO2VnMgg6lAWI"},"status":{"$ref":"UcCRuQZyUlftnmEwuGDZcciwLAdzzRj4HOLofWAwyW8"},"type":{"$ref":"grctw_GwW6iDVZUzowft1rMz55_d64qiJ_wOfyk2Qoo"}},"required":["lastTransitionTime","message","reason","status","type"],"type":"object"};
 const schema182 = {"format":"date-time","type":"string"};
@@ -11969,7 +11969,7 @@ return errors === 0;
 
 const schema191 = {"enum":["Pending","Running","Stopping","Stopped","Succeeded","Failed"],"type":"string","nullable":true};
 
-function validate769(data, {instancePath="", parentData, parentDataProperty, rootData=data}={}){
+function validate770(data, {instancePath="", parentData, parentDataProperty, rootData=data}={}){
 let vErrors = null;
 let errors = 0;
 if((typeof data !== "string") && (data !== null)){
@@ -11995,7 +11995,7 @@ vErrors.push(err1);
 }
 errors++;
 }
-validate769.errors = vErrors;
+validate770.errors = vErrors;
 return errors === 0;
 }
 
@@ -12049,38 +12049,49 @@ else {
 }
 var valid0 = _errs4 === errors;
 }
-if(data.observedGeneration !== undefined){
-let data3 = data.observedGeneration;
+if(data.lastStatusChangeTime !== undefined){
+let data3 = data.lastStatusChangeTime;
 const _errs5 = errors;
-if(!(validate86(data3, {instancePath:instancePath+"/observedGeneration",parentData:data,parentDataProperty:"observedGeneration",rootData}))){
-vErrors = vErrors === null ? validate86.errors : vErrors.concat(validate86.errors);
+if(!(validate271(data3, {instancePath:instancePath+"/lastStatusChangeTime",parentData:data,parentDataProperty:"lastStatusChangeTime",rootData}))){
+vErrors = vErrors === null ? validate271.errors : vErrors.concat(validate271.errors);
 errors = vErrors.length;
 }
 else {
 }
 var valid0 = _errs5 === errors;
 }
-if(data.phase !== undefined){
-let data4 = data.phase;
+if(data.observedGeneration !== undefined){
+let data4 = data.observedGeneration;
 const _errs6 = errors;
-if(!(validate769(data4, {instancePath:instancePath+"/phase",parentData:data,parentDataProperty:"phase",rootData}))){
-vErrors = vErrors === null ? validate769.errors : vErrors.concat(validate769.errors);
+if(!(validate86(data4, {instancePath:instancePath+"/observedGeneration",parentData:data,parentDataProperty:"observedGeneration",rootData}))){
+vErrors = vErrors === null ? validate86.errors : vErrors.concat(validate86.errors);
 errors = vErrors.length;
 }
 else {
 }
 var valid0 = _errs6 === errors;
 }
-if(data.startTime !== undefined){
-let data5 = data.startTime;
+if(data.phase !== undefined){
+let data5 = data.phase;
 const _errs7 = errors;
-if(!(validate271(data5, {instancePath:instancePath+"/startTime",parentData:data,parentDataProperty:"startTime",rootData}))){
-vErrors = vErrors === null ? validate271.errors : vErrors.concat(validate271.errors);
+if(!(validate770(data5, {instancePath:instancePath+"/phase",parentData:data,parentDataProperty:"phase",rootData}))){
+vErrors = vErrors === null ? validate770.errors : vErrors.concat(validate770.errors);
 errors = vErrors.length;
 }
 else {
 }
 var valid0 = _errs7 === errors;
+}
+if(data.startTime !== undefined){
+let data6 = data.startTime;
+const _errs8 = errors;
+if(!(validate271(data6, {instancePath:instancePath+"/startTime",parentData:data,parentDataProperty:"startTime",rootData}))){
+vErrors = vErrors === null ? validate271.errors : vErrors.concat(validate271.errors);
+errors = vErrors.length;
+}
+else {
+}
+var valid0 = _errs8 === errors;
 }
 }
 validate742.errors = vErrors;

@@ -23,11 +23,12 @@ func buildJob(wf *rlarkv1alpha1.Workflow, jt rlarkv1alpha1.WorkflowJobTemplate, 
 		ObjectMeta: metav1.ObjectMeta{
 			Name: jobName,
 			Labels: map[string]string{
-				"rlinf.io/workflow": wf.Name,
+				workflowLabel: utils.ParentLabelValue(wf.Name),
 			},
 			Annotations: map[string]string{
-				utils.ParentUIDAnnotation:     string(wf.UID),
-				utils.ChildTemplateAnnotation: jt.Name,
+				utils.ParentUIDAnnotation:                 string(wf.UID),
+				utils.ChildTemplateAnnotation:             jt.Name,
+				utils.ParentNameAnnotation(workflowLabel): wf.Name,
 			},
 		},
 		Spec: jt.Spec,

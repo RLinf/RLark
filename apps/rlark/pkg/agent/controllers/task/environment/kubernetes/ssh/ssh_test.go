@@ -12,12 +12,12 @@ import (
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/binding"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/environment"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/binding"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/environment"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 func TestHandlerAddsSecretMountAndDependency(t *testing.T) {

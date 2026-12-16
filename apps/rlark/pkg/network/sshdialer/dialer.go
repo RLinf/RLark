@@ -2,6 +2,7 @@ package sshdialer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -137,6 +138,7 @@ func NewDialerManager(cfg Config) *DialerManager {
 type activityConn struct {
 	net.Conn
 	onActivity  func()
+	onBytes     func(direction string, n int)
 	onRelease   func()
 	onError     func(error)
 	releaseOnce sync.Once
@@ -151,6 +153,9 @@ func (c *activityConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		c.onActivity()
+		if c.onBytes != nil {
+			c.onBytes("rx", n)
+		}
 	}
 	if err != nil && isSSHChannelTransportError(err) {
 		c.errorOnce.Do(func() { c.onError(err) })
@@ -165,6 +170,9 @@ func (c *activityConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
 	if n > 0 {
 		c.onActivity()
+		if c.onBytes != nil {
+			c.onBytes("tx", n)
+		}
 	}
 	if err != nil && isSSHChannelTransportError(err) {
 		c.errorOnce.Do(func() { c.onError(err) })
@@ -215,40 +223,81 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	}
 
 	entry := d.entry
+
 	pooled, err := entry.borrow(ctx, manager)
 	if err != nil {
+		reason := classifyBorrowError(err, ctx)
+		m.incChannelDial(entry.id, "error", reason)
 		return nil, fmt.Errorf("ssh dialer: %w", err)
 	}
 
 	conn, err := pooled.client.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		entry.release(pooled)
+		reason := classifyChannelDialError(err, ctx)
+		m.incChannelDial(entry.id, "error", reason)
 		if isSSHTransportError(err) {
 			log.GetLogger().Info("SSH channel dial failed with transport error, aborting transport",
 				"domain", entry.id,
 				"target", addr,
-				"err", err,
+				"error", err,
 				"errType", fmt.Sprintf("%T", err),
 			)
-			entry.abort(pooled, "channel-dial-error")
+			entry.abort(pooled, ReasonChannelDialError)
 		}
 		return nil, fmt.Errorf("ssh proxy to %s: %w", addr, err)
 	}
 
+	m.incChannelDial(entry.id, "success", "ok")
+
 	return &activityConn{
 		Conn:       conn,
 		onActivity: pooled.touch,
-		onRelease:  func() { entry.release(pooled) },
+		onBytes: func(direction string, n int) {
+			m.incTransportBytes(entry.id, direction, n)
+		},
+		onRelease: func() { entry.release(pooled) },
 		onError: func(err error) {
 			log.GetLogger().Info("SSH channel I/O failed with transport error, aborting transport",
 				"domain", entry.id,
 				"target", addr,
-				"err", err,
+				"error", err,
 				"errType", fmt.Sprintf("%T", err),
 			)
-			entry.abort(pooled, "channel-io-error")
+			entry.abort(pooled, ReasonChannelIOError)
 		},
 	}, nil
+}
+
+// classifyBorrowError maps a borrow-time error to a closed-set reason label.
+func classifyBorrowError(err error, ctx context.Context) string {
+	if ctx.Err() != nil {
+		return ReasonContextCanceled
+	}
+	switch {
+	case errors.Is(err, ErrOverloaded):
+		return ReasonOverloaded
+	case errors.Is(err, ErrDomainRemoved):
+		return ReasonDomainRemoved
+	case errors.Is(err, ErrClosed):
+		return ReasonContextCanceled
+	default:
+		return ReasonNetwork
+	}
+}
+
+// classifyChannelDialError maps a channel dial error to a closed-set reason label.
+func classifyChannelDialError(err error, ctx context.Context) string {
+	if ctx.Err() != nil {
+		return ReasonContextCanceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ReasonTimeout
+	}
+	if isSSHTransportError(err) {
+		return ReasonChannelDialError
+	}
+	return ReasonNetwork
 }
 
 // Dial opens a connection through the domain's SSH transport pool.

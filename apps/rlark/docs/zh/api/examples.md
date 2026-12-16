@@ -157,12 +157,19 @@ Merge Patch 会整体替换数组。修补 `tasks` 或 `jobTemplates` 时，应�
 Task 由 Job 控制器创建，API 客户端应将其视为只读资源。
 
 ```bash
+# rlinf.io/job 标签保存的是 Job name 的摘要，因此改用 Job UID 查询。
+# 先从 Job 本身读取 UID。
+JOB_UID=$(curl -s "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/jobs/ppo-cartpole?namespace=default" | jq -r .metadata.uid)
+
 # 列出某个 Job 的 Task。
-curl "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/tasks?namespace=default&labelSelector=rlinf.io/job=ppo-cartpole"
+curl "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/tasks?namespace=default&labelSelector=rlinf.io/job-uid=$JOB_UID"
 
 # 获取单个 Task，包括其 status 字段。
 curl "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/tasks/ppo-cartpole-actor-head?namespace=default"
 ```
+
+Task 所属 Job 的可读 name 在 `rlinf.io/job-name` 注解中；`rlinf.io/job` 标签值
+是摘要，不得反解析还原成 name。
 
 ## 4. UI 凭据校验
 
@@ -176,18 +183,11 @@ curl -X POST "$RLARK_GATEWAY/api/v1/auth/login" \
 
 该响应仅用于当前 Web UI 的登录门禁，不会为后续 API 调用授予凭据。
 
-## 6. 其他 Gateway 端点
+## 5. 其他 Gateway 端点
 
 ```bash
 # 列出已连接的集群。
 curl "$RLARK_GATEWAY/api/v1/clusters"
-
-# 列出 RLark 管理的 StorageClass 声明；可按已配置的目标集群 ID 过滤。
-curl "$RLARK_GATEWAY/api/v1/storage/storageclass"
-curl "$RLARK_GATEWAY/api/v1/storage/storageclass?clusters=cluster-a,cluster-b"
-
-# 列出存储提供商。
-curl "$RLARK_GATEWAY/api/v1/storage/storageclass/provider"
 
 # 读取 Job 日志。
 curl "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/jobs/$JOB_ID/logs"
@@ -196,4 +196,100 @@ curl "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/jobs/$JOB_ID/logs"
 curl "$RLARK_GATEWAY/api/v1/ssh-user-keys?user=alice"
 ```
 
-存储上传、下载和删除操作请参阅 [存储 API](../storage-api.md)。
+## 6. 存储操作
+
+这些路由的参数、响应字段、校验规则和错误码定义在 [API 参考](reference.md)中。
+
+```bash
+# 列出 RLark 管理的 StorageClass 声明；可按已配置的目标集群 ID 过滤。
+curl "$RLARK_GATEWAY/api/v1/storage/storageclass"
+curl "$RLARK_GATEWAY/api/v1/storage/storageclass?clusters=cluster-a,cluster-b"
+
+# 列出存储提供商；将返回的 "value" 作为 "provider" 提交。
+curl "$RLARK_GATEWAY/api/v1/storage/storageclass/provider"
+
+# 创建以两个集群为目标的 StorageClass 声明。
+curl -X POST "$RLARK_GATEWAY/api/v1/storage/storageclass" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "ceph-rbd",
+    "description": "Checkpoint bucket",
+    "clusters": ["cluster-a", "cluster-b"],
+    "provider": "AWS",
+    "endpoint": "https://s3.us-east-1.amazonaws.com",
+    "region": "us-east-1",
+    "bucket": "rl-checkpoints",
+    "path_style": false,
+    "access_key_id": "AKIAEXAMPLE",
+    "access_key_secret": "your-secret"
+  }'
+
+# 更新目标集群，并通过省略凭据字段保留已存储的凭据。
+curl -X PUT "$RLARK_GATEWAY/api/v1/storage/storageclass/ceph-rbd" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Checkpoint bucket",
+    "clusters": ["cluster-a"],
+    "provider": "AWS",
+    "endpoint": "https://s3.us-east-1.amazonaws.com",
+    "region": "us-east-1",
+    "bucket": "rl-checkpoints",
+    "path_style": false
+  }'
+
+# 删除声明；已分发的资源会被异步清理。
+curl -X DELETE "$RLARK_GATEWAY/api/v1/storage/storageclass/ceph-rbd"
+```
+
+使用文件路由浏览和传输存储桶对象，目录前缀以 `/` 结尾：
+
+```bash
+# 先列出存储桶根目录，再列出某个目录。
+curl "$RLARK_GATEWAY/api/v1/storage/storageclass/ceph-rbd/list"
+curl "$RLARK_GATEWAY/api/v1/storage/storageclass/ceph-rbd/list?prefix=logs/&maxKeys=100"
+
+# 以 multipart/form-data 上传文件。
+curl -X POST "$RLARK_GATEWAY/api/v1/storage/storageclass/ceph-rbd/upload" \
+  -F "file=@./model-checkpoint.pt"
+
+# 将对象下载到本地文件。
+curl -o model-checkpoint.pt \
+  "$RLARK_GATEWAY/api/v1/storage/storageclass/ceph-rbd/object/model-checkpoint.pt"
+
+# 删除某个前缀下的对象。
+curl -X DELETE \
+  "$RLARK_GATEWAY/api/v1/storage/storageclass/ceph-rbd/object/logs/training.log"
+```
+
+### 在 Task 中挂载已管理的 StorageClass
+
+Task 通过 Kubernetes 通用临时卷声明远程存储，`storageClassName` 使用 StorageClass 列表接口返回的值：
+
+```yaml
+workload:
+  template:
+    spec:
+      volumes:
+        - name: data
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: sc-0123456789abcdef
+                resources:
+                  requests:
+                    storage: 10Gi
+```
+
+Kubernetes 根据 `volumeClaimTemplate` 为每个 Pod 创建 PVC，并随 Pod 删除。RLark 支持的卷生命周期见[挂载存储](../user-guide/storage.md)。
+## 查看 UniversalPod 编译结果
+
+此管理 API 示例要求安装 UniversalPod CRD 并运行 controller-manager，使用可信写入身份，且已有同租户 NodeOnly Cluster 及归属于它的 Docker Node。本示例不会运行容器。复制并编辑 [Task 清单](../../examples/universalpod-task.yaml)，替换命名空间、租户和节点身份后再应用：
+
+```bash
+kubectl apply -f universalpod-task.yaml
+kubectl -n rlark-example get task container-group-demo
+kubectl -n rlark-example get universalpods
+```
+
+预期得到两个期望容器组，每组包含两个容器；缺少节点证据时 Task 为 Pending。删除或暂停 Task 会请求停止意图，没有运行时消费者时清理持续等待。使用或移除资源前，请阅读[预览限制与所有权契约](reference.md)。

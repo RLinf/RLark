@@ -9,15 +9,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes"
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination/coordinator"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/evidence"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/trigger"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination/coordinator"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/evidence"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
 )
 
 func (c *Controller) recordVerifiedExecution(snapshot coordination.TaskSnapshot, result coordinator.ReconcileResult) {
@@ -97,6 +98,9 @@ func (c *Controller) fastCandidate(ctx context.Context, key types.NamespacedName
 	if err := c.ManagementClient.Get(ctx, key, &task); err != nil {
 		return fastExecution{}, false
 	}
+	if batchJobTaskFinished(&task) {
+		return fastExecution{}, false
+	}
 	snapshot, err := compatibility.DecodeTask(&task)
 	if err != nil {
 		return fastExecution{}, false
@@ -114,6 +118,9 @@ func (c *Controller) fastCandidate(ctx context.Context, key types.NamespacedName
 	}
 	object, err := c.executionRootObject(ctx, root)
 	if err != nil {
+		return fastExecution{}, false
+	}
+	if snapshot.Configuration.Carrier.Type == taskapi.CarrierTypeKubernetesBatchJob && object.GetDeletionTimestamp() != nil {
 		return fastExecution{}, false
 	}
 	revision, err := kubernetesruntime.ReadExecutionRevision(object)

@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -21,13 +22,17 @@ import (
 	"github.com/rlinf/rlark/api/kubeclients/clientset/versioned"
 	"github.com/rlinf/rlark/api/kubeclients/informers/externalversions"
 	listerv1alpha1 "github.com/rlinf/rlark/api/kubeclients/listers/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/archive"
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/configs"
 	"github.com/rlinf/rlark/apps/rlark/pkg/db"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 	"github.com/rlinf/rlark/apps/rlark/pkg/server/caches"
 	"github.com/rlinf/rlark/apps/rlark/pkg/server/reverseproxy"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // Server is the main struct for the server application, encapsulating all components and dependencies.
@@ -43,14 +48,16 @@ type Server struct {
 	// DB Client and Stores
 	// may be nil if DBConfigPath is not provided, should be checked before use
 	dbClient     *db.DB
-	rcStore      *db.RevokedCertificateStore
+	rcStore      revocationStore
 	rcCache      *gocache.Cache
-	userKeyStore *db.SSHUserKeyStore
+	securityKeys security.KeyStore
+	archiveStore *archive.Postgres
 
 	// resource informers/listers/cache
-	podInformer cache.SharedIndexInformer
-	podLister   listerv1alpha1.PodLister
-	podCache    *caches.PodCache
+	podInformer     cache.SharedIndexInformer
+	podLister       listerv1alpha1.PodLister
+	podCache        *caches.PodCache
+	clusterInformer cache.SharedIndexInformer
 
 	tlsCA *cert.Data
 	tls   cert.Data
@@ -62,6 +69,8 @@ type Server struct {
 
 	// health scope variables
 	peerBroadcasted atomic.Bool // 第一次广播完成后，才认为服务已经准备好
+	// Optional clock substitution for deterministic node-service expiry tests.
+	nodeServiceNow func() time.Time
 }
 
 // NewServer creates a new Server instance with the provided configuration.
@@ -88,7 +97,15 @@ func NewServer(config Config) *Server {
 }
 
 // Run runs the component.
-func (s *Server) Run(ctx context.Context) error {
+func (s *Server) Run(ctx context.Context) (runErr error) {
+	defer func() {
+		if s.dbClient != nil {
+			runErr = errors.Join(runErr, s.dbClient.Close())
+		}
+	}()
+	if s.config.StorageManaged && s.config.DBConfigPath == "" {
+		return fmt.Errorf("managed Server requires --db-config")
+	}
 	if err := s.config.Validate(); err != nil {
 		return fmt.Errorf("validate server config: %w", err)
 	}
@@ -205,7 +222,14 @@ func (s *Server) initKubeClient(ctx context.Context) error {
 	s.podInformer = factory.Rlinf().V1alpha1().Pods().Informer()
 	s.podLister = factory.Rlinf().V1alpha1().Pods().Lister()
 	s.podCache = caches.NewPodCache(s.podInformer)
+	s.clusterInformer = factory.Rlinf().V1alpha1().Clusters().Informer()
+	if err := s.clusterInformer.AddIndexers(cache.Indexers{clusterAgentNamespaceIndex: clusterAgentNamespaceKeys}); err != nil {
+		return fmt.Errorf("index Cluster scopes: %w", err)
+	}
 	factory.Start(ctx.Done())
+	if !cache.WaitForCacheSync(ctx.Done(), s.clusterInformer.HasSynced) {
+		return fmt.Errorf("synchronize Cluster scope cache: %w", ctx.Err())
+	}
 	return nil
 }
 
@@ -221,11 +245,10 @@ func (s *Server) initDatabase(ctx context.Context) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	s.rcStore = db.NewRevokedCertificateStore(s.dbClient.DB)
-	s.userKeyStore = db.NewSSHUserKeyStore(s.dbClient.DB)
 	return nil
 }
 
-func (s *Server) initServerData(ctx context.Context) error {
+func (s *Server) initServerData(ctx context.Context) (initErr error) {
 	// 假设已经获取了操作权，开始进行数据初始化
 
 	// 1. 检查 Kubernetes 是否安装了必要的 CRD，以及 CRD 的版本是否正确。
@@ -247,8 +270,42 @@ func (s *Server) initServerData(ctx context.Context) error {
 
 	// 3. 检查数据库中的表结构和索引，如果不正确则进行迁移。
 	if s.dbClient != nil {
-		if err := s.dbClient.Migrate(ctx); err != nil {
-			return fmt.Errorf("migrate database: %w", err)
+		initializationDB := s.dbClient
+		if s.config.DBMigrationConfigPath != "" {
+			var err error
+			initializationDB, err = db.OpenFromFileConfig(s.config.DBMigrationConfigPath)
+			if err != nil {
+				return err
+			}
+			defer func() { initErr = errors.Join(initErr, initializationDB.Close()) }()
+			owner, runtime := initializationDB.Config(), s.dbClient.Config()
+			if owner.Host != runtime.Host || owner.Port != runtime.Port || owner.Database != runtime.Database || owner.SSLMode != runtime.SSLMode {
+				return fmt.Errorf("core initialization and runtime connections must target the same database")
+			}
+		}
+		store := security.NewPostgresKeys(initializationDB.DB)
+		migrationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		initialize := store.Initialize
+		if err := initialize(migrationCtx, func(ctx context.Context) ([]security.Key, error) {
+			secret, err := s.kubeClient.CoreV1().Secrets(s.config.KubeClientConfig.DefaultNamespace()).Get(ctx, common.SSHUserKeySecretName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return []security.Key{}, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			return security.LegacyKeys(secret)
+		}); err != nil {
+			return fmt.Errorf("initialize core SSH keys: %w", err)
+		}
+		s.securityKeys = security.NewPostgresKeys(s.dbClient.DB)
+		if err := initializationDB.Migrate(ctx); err != nil {
+			return fmt.Errorf("initialize core database: %w", err)
+		}
+		s.archiveStore = archive.NewPostgres(s.dbClient.DB)
+		if err := s.dbClient.VerifyMigrations(ctx); err != nil {
+			return err
 		}
 	}
 

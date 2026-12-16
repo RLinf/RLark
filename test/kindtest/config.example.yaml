@@ -34,14 +34,14 @@ versions:                     # 多版本 / 在途升级：报告基线/目标�
   definitions:                # 代号 -> {git ref, 命名镜像}；测例用 t.upgrade(代号) 切换
     base:                     # 名为 base/baseline 的版本用作报告的“基线”
       ref: <base-sha>
-      images: {rlark: rlark:baseline, ui: rlark-ui:baseline}
+      images: {rlark: rlark:baseline, gateway: rlark-gateway:baseline, ui: rlark-ui:baseline}
     target:                   # 名为 target（或 initial）的版本用作报告的“目标”
       ref: <target-sha>
-      images: {rlark: rlark:target, ui: rlark-ui:target}
+      images: {rlark: rlark:target, gateway: rlark-gateway:target, ui: rlark-ui:target}
   rollout:                    # 切换版本时滚动的负载；缺省则只声明版本、不实际切换
     control:                  # 控制集群（rlark-control）内的负载
       - {kind: deploy, name: rlark-controller-manager, container: rlark-controller-manager, slot: rlark}
-      - {kind: deploy, name: rlark-gateway, container: rlark-gateway, slot: rlark}
+      - {kind: deploy, name: rlark-gateway, container: rlark-gateway, slot: gateway}
       - {kind: deploy, name: rlark-server, container: rlark-server, slot: rlark}
       - {kind: deploy, name: rlark-ui, container: rlark-ui, slot: ui}
     data:                     # 每个数据集群都要滚动的负载

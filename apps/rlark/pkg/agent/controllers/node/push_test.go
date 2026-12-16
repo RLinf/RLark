@@ -121,7 +121,7 @@ func TestReconcileListsOnlyPodsOnCurrentNode(t *testing.T) {
 			&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default"}, Spec: corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}}}}},
 			&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-b", Namespace: "default"}, Spec: corev1.PodSpec{NodeName: "node-b", Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}}}}}},
 		).Build()
-	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).Build()
+	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(discoveryTestCluster("cluster-a")).Build()
 	r := &pushNodeReconciler{c: &Controller{Controller: base.Controller{
 		LocalKubeClient:     local,
 		ManagementClient:    management,
@@ -158,7 +158,7 @@ func TestReconcileRestoresEnabledNodeAfterOffline(t *testing.T) {
 	}).WithObjects(
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"rlark.io/enabled": "true"}}},
 	).Build()
-	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(
+	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(discoveryTestCluster("cluster-a")).WithObjects(
 		managementNode("node-a", rlarkv1alpha1.NodeOffline),
 	).Build()
 	r := &pushNodeReconciler{c: &Controller{Controller: base.Controller{
@@ -202,7 +202,7 @@ func TestReconcilePersistsKubernetesNodeUID(t *testing.T) {
 	}).WithObjects(
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: nodeUID, Labels: map[string]string{"rlark.io/enabled": "true"}}},
 	).Build()
-	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(
+	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(discoveryTestCluster("cluster-a")).WithObjects(
 		managementNode("node-a", rlarkv1alpha1.NodeOffline),
 	).Build()
 	r := &pushNodeReconciler{c: &Controller{Controller: base.Controller{
@@ -255,7 +255,7 @@ func TestReconcileReportsKubernetesCordonState(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: types.UID("k8s-node-uid"), Labels: map[string]string{"rlark.io/enabled": "true"}},
 				Spec:       corev1.NodeSpec{Unschedulable: tc.unschedulable},
 			}).Build()
-			management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(
+			management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(discoveryTestCluster("cluster-a")).WithObjects(
 				managementNode("node-a", rlarkv1alpha1.NodeOffline),
 			).Build()
 			r := &pushNodeReconciler{c: &Controller{Controller: base.Controller{
@@ -294,7 +294,7 @@ func TestReconcileSkipsUnmanagedNode(t *testing.T) {
 	local := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
 	).Build()
-	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).Build()
+	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(discoveryTestCluster("cluster-a")).Build()
 	r := &pushNodeReconciler{c: &Controller{Controller: base.Controller{
 		LocalKubeClient:     local,
 		ManagementClient:    management,
@@ -312,7 +312,7 @@ func TestReconcileSkipsUnmanagedNode(t *testing.T) {
 	}
 }
 
-func TestMergeManagementNodeAnnotations(t *testing.T) {
+func TestActiveManagementNodeAnnotations(t *testing.T) {
 	managementAnnotations := map[string]string{
 		"rlark.io/city":                "深圳市",
 		"rlark.io/gpu-model":           "NVIDIA 4090",
@@ -320,12 +320,9 @@ func TestMergeManagementNodeAnnotations(t *testing.T) {
 		"rlark.io/node-category-cloud": "true",
 		"rlark.io/node-category-robot": "true",
 		"other.example/note":           "management-only",
-	}
-	discoveredAnnotations := map[string]string{
-		"rlark.io/agent-note":          "reported",
-		"rlark.io/city":                "stale-local-value",
-		"rlark.io/node-category-cloud": "false",
-		"rlark.io/node-category-robot": "false",
+		"rlark.io/created-by":          "administrator",
+		"rlark.io/legacy-mixed":        "ambiguous-preserve",
+		nodeStaleSinceAnnotation:       "stale",
 	}
 	wantAnnotations := map[string]string{
 		"rlark.io/city":                "深圳市",
@@ -333,11 +330,33 @@ func TestMergeManagementNodeAnnotations(t *testing.T) {
 		"rlark.io/device-model":        "Unitree G1",
 		"rlark.io/node-category-cloud": "true",
 		"rlark.io/node-category-robot": "true",
-		"rlark.io/agent-note":          "reported",
 		"other.example/note":           "management-only",
+		"rlark.io/created-by":          "administrator",
+		"rlark.io/legacy-mixed":        "ambiguous-preserve",
 	}
-	if got := mergeManagementAnnotations(managementAnnotations, discoveredAnnotations); !reflect.DeepEqual(got, wantAnnotations) {
+	if got := activeManagementAnnotations(managementAnnotations); !reflect.DeepEqual(got, wantAnnotations) {
 		t.Fatalf("merged annotations = %#v, want %#v", got, wantAnnotations)
+	}
+}
+
+func TestBackendAnnotationsAreObservedNotManagementMetadata(t *testing.T) {
+	local := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node", Annotations: map[string]string{
+		"rlark.io/city": "local", "rlark.io/created-by": "untrusted",
+		"example.com/note": "structured\ntext", "kubernetes.io/native": "observed",
+		nodeLabelsOwnerAnnotation: "private", nodeAnnotationsOwnerAnnotation: "private",
+	}}}
+	r := &pushNodeReconciler{c: &Controller{}}
+	built := r.buildRLarkNodeFromK8sNode(local, nil)
+	if len(built.Annotations) != 0 {
+		t.Fatalf("backend annotations leaked into management metadata: %v", built.Annotations)
+	}
+	want := map[string]string{"rlark.io/city": "local", "rlark.io/created-by": "untrusted", "example.com/note": "structured\ntext", "kubernetes.io/native": "observed"}
+	if !reflect.DeepEqual(built.Status.ObservedNodeAnnotations, want) {
+		t.Fatalf("observed annotations = %v, want %v", built.Status.ObservedNodeAnnotations, want)
+	}
+	built.Status.ObservedNodeAnnotations["example.com/note"] = "changed"
+	if local.Annotations["example.com/note"] != "structured\ntext" {
+		t.Fatal("mutated backend object")
 	}
 }
 
@@ -1068,7 +1087,7 @@ func TestPushNodeReconcilerReportsRLarkManagedToManagementNode(t *testing.T) {
 			},
 		).Build()
 
-	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).Build()
+	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(discoveryTestCluster("cluster-a")).Build()
 	r := &pushNodeReconciler{c: &Controller{Controller: base.Controller{
 		LocalKubeClient:     local,
 		ManagementClient:    management,
@@ -1141,7 +1160,7 @@ func TestPushNodeReconcilerReportsZeroRLarkManagedForZeroRLarkPods(t *testing.T)
 			},
 		).Build()
 
-	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).Build()
+	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Node{}).WithObjects(discoveryTestCluster("cluster-a")).Build()
 	r := &pushNodeReconciler{c: &Controller{Controller: base.Controller{
 		LocalKubeClient:     local,
 		ManagementClient:    management,

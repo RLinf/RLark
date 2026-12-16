@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -25,9 +26,9 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/fault"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/observability"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/fault"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/observability"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 const (
@@ -94,7 +95,7 @@ func (p *Provider) ClaimedWorkload(ctx context.Context, task agentruntime.TaskId
 		return "", "", err
 	}
 	var found *agentruntime.ExecutionRevision
-	for _, object := range []client.Object{&appsv1.Deployment{}, &appsv1.DaemonSet{}, &appsv1.StatefulSet{}} {
+	for _, object := range []client.Object{&appsv1.Deployment{}, &appsv1.DaemonSet{}, &appsv1.StatefulSet{}, &batchv1.Job{}} {
 		if err := p.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: task.Logical.Name}, object); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
@@ -166,7 +167,7 @@ func (p *Provider) ListManaged(ctx context.Context, task agentruntime.TaskIdenti
 	// objects with proven current ownership or the narrowly defined legacy shape;
 	// a name match alone never authorizes auxiliary-resource adoption.
 	objects := make([]client.Object, 0)
-	for _, object := range []client.Object{&appsv1.Deployment{}, &appsv1.DaemonSet{}, &appsv1.StatefulSet{}} {
+	for _, object := range []client.Object{&appsv1.Deployment{}, &appsv1.DaemonSet{}, &appsv1.StatefulSet{}, &batchv1.Job{}} {
 		if err := p.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: task.Logical.Name}, object); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
@@ -793,6 +794,12 @@ func applyWorkload(current, desired client.Object, task agentruntime.TaskIdentit
 		kubernetesobjects.MergeWorkloadAnnotations(existing, compatTask)
 		specChanged = !reflect.DeepEqual(existing.Spec.Replicas, want.Spec.Replicas) || !reflect.DeepEqual(existing.Spec.Template, want.Spec.Template)
 		existing.Spec.Replicas, existing.Spec.Template = want.Spec.Replicas, want.Spec.Template
+	case *batchv1.Job:
+		want := desired.(*batchv1.Job)
+		kubernetesobjects.MergeWorkloadAnnotations(existing, compatTask)
+		specChanged = !reflect.DeepEqual(existing.Spec.Completions, want.Spec.Completions) || !reflect.DeepEqual(existing.Spec.Parallelism, want.Spec.Parallelism)
+		existing.Spec.Completions = want.Spec.Completions
+		existing.Spec.Parallelism = want.Spec.Parallelism
 	}
 	// 5. The successful update establishes the canonical generation marker and
 	// removes the one-generation legacy-adoption marker.
@@ -943,6 +950,8 @@ func workloadTemplatePointer(object client.Object) *corev1.PodTemplateSpec {
 	case *appsv1.DaemonSet:
 		return &value.Spec.Template
 	case *appsv1.StatefulSet:
+		return &value.Spec.Template
+	case *batchv1.Job:
 		return &value.Spec.Template
 	default:
 		return nil
@@ -1324,6 +1333,8 @@ func workloadSelector(object client.Object) *metav1.LabelSelector {
 		return value.Spec.Selector
 	case *appsv1.StatefulSet:
 		return value.Spec.Selector
+	case *batchv1.Job:
+		return value.Spec.Selector
 	}
 	return nil
 }
@@ -1355,6 +1366,8 @@ func workloadKind(object client.Object) string {
 		return "DaemonSet"
 	case *appsv1.StatefulSet:
 		return "StatefulSet"
+	case *batchv1.Job:
+		return "Job"
 	}
 	return ""
 }

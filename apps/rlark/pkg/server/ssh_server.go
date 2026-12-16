@@ -12,16 +12,16 @@ import (
 
 	"github.com/charmbracelet/ssh"
 	"github.com/charmbracelet/wish"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
+	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
+	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
-	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
-	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 )
 
 func (s *Server) runSSHServer(ctx context.Context) error {
@@ -41,7 +41,7 @@ func (s *Server) runSSHServer(ctx context.Context) error {
 		<-ctx.Done()
 		logger.Info("Shutting down SSH server", "port", s.config.SSHPort)
 		if err := server.Shutdown(context.Background()); err != nil {
-			logger.Error(nil, "SSH server shutdown error", "err", err)
+			logger.Error(err, "SSH server shutdown error")
 		}
 	}()
 
@@ -140,15 +140,11 @@ func (s *Server) sshPublicKeyAuth() ssh.PublicKeyHandler {
 			}
 
 			realUser := conn.User()
-			if parts := strings.SplitN(keyID, "-", 2); len(parts) > 0 && parts[0] != "" {
-				realUser = parts[0]
-			}
 
-			_, meta, _ := s.parseSignRequest(&SignRequest{
-				Role:     "ssh-guest",
-				ClientID: realUser,
-				KeyID:    keyID,
-			})
+			_, meta, err := s.certificateIdentity(security.CertificateIssue{Profile: "ssh-guest", SSHGuest: &security.SSHGuestCertificate{Subject: realUser, KeyID: keyID}})
+			if err != nil {
+				return nil, err
+			}
 			sshCert := &gossh.Certificate{}
 			cert.SetSSHCertMeta(sshCert, meta)
 			return &sshCert.Permissions, nil
@@ -156,10 +152,41 @@ func (s *Server) sshPublicKeyAuth() ssh.PublicKeyHandler {
 	}
 
 	return func(ctx ssh.Context, key ssh.PublicKey) bool {
-		perm, err := cc.Authenticate(wrapSSHMetadata{ctx}, key)
+		checker := cc
+		if certificate, ok := key.(*gossh.Certificate); ok {
+			meta, _ := cert.GetSSHCertMeta(certificate)
+			if meta[apis.MetaCertRole] == "domain" {
+				policyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_, policy, policyErr := s.domainCredentialPolicy(policyCtx, meta[apis.MetaDomainID], meta[apis.MetaAgentID])
+				cancel()
+				if policyErr != nil || policy.Disabled {
+					return false
+				}
+				authority, err := cert.DomainCertificateAuthority(certificate, meta[apis.MetaDomainID], policy.PublicKeys, policy.DeniedKeys)
+				if err != nil {
+					return false
+				}
+				copyChecker := *cc
+				copyChecker.IsUserAuthority = func(key gossh.PublicKey) bool {
+					return subtle.ConstantTimeCompare(key.Marshal(), authority.Marshal()) == 1
+				}
+				checker = &copyChecker
+			} else {
+				// Dedicated Domain CAs never authorize guest/admin/other roles,
+				// even if an operator accidentally also installed the same key as
+				// a shared CA. Resolve bindings from trusted state, not metadata.
+				bindingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := s.rejectDedicatedIssuerForOtherRole(bindingCtx, certificate)
+				cancel()
+				if err != nil {
+					return false
+				}
+			}
+		}
+		perm, err := checker.Authenticate(wrapSSHMetadata{ctx}, key)
 		if err != nil || perm == nil {
 			metrics.IncSSHConnection(ctx.User(), "auth_failed")
-			logger.Error(nil, "SSH public key authentication failed", "user", ctx.User(), "err", err)
+			logger.Error(err, "SSH public key authentication failed", "user", ctx.User())
 			return false
 		}
 		metrics.IncSSHConnection(ctx.User(), "auth_ok")
@@ -286,7 +313,7 @@ func (s *Server) handleSSHChannel(srv *ssh.Server, conn *gossh.ServerConn, newCh
 	var payload apis.SSHDirectPayload
 	err := gossh.Unmarshal(newChan.ExtraData(), &payload)
 	if err != nil {
-		logger.Error(nil, "Cannot accept extra data", "sessionID", ctx.SessionID(), "err", err)
+		logger.Error(err, "Cannot accept extra data", "sessionID", ctx.SessionID())
 		s.rejectSSHChannel(ctx, newChan, "invalid_payload", fmt.Sprintf("Invalid channel payload: %v", err))
 		return
 	}
@@ -313,7 +340,7 @@ func (s *Server) handleSSHChannel(srv *ssh.Server, conn *gossh.ServerConn, newCh
 	}()
 	dialer, target, err := s.GetDial(dialCtx, "ssh", address, certMeta)
 	if err != nil {
-		logger.Error(nil, "Cannot get dialer", "sessionID", ctx.SessionID(), "err", err)
+		logger.Error(err, "Cannot get dialer", "sessionID", ctx.SessionID())
 		reason := "route_unavailable"
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
 			apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsServiceUnavailable(err) {
@@ -351,20 +378,10 @@ func (s *Server) handleSSHChannel(srv *ssh.Server, conn *gossh.ServerConn, newCh
 }
 
 func (s *Server) authenticateUserKey(username string, key gossh.PublicKey) (string, error) {
-	if s.userKeyStore != nil {
+	if s.securityKeys != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		keys, err := s.userKeyStore.GetSSHUserKeysByUser(ctx, username)
-		if err != nil {
-			return "", err
-		}
-		for _, k := range keys {
-			pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(k.PublicKey))
-			if err == nil && ssh.KeysEqual(key, pubKey) {
-				return fmt.Sprint(k.ID), nil
-			}
-		}
-		return "", nil
+		return s.securityKeys.Authenticate(ctx, username, key)
 	}
 
 	return s.authenticateUserKeyFromSecret(username, key)

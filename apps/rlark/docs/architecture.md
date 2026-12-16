@@ -24,43 +24,24 @@ Server is the core of the control plane, responsible for managing all Agent and 
 
 **Key Responsibilities**:
 
-| Function                | Implementation                                                                                | Key File                                                     |
-| ----------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Agent Tunnel Management | Reverse proxy based on remotedialer; Agent actively connects to Server via WebSocket          | [handle\_proxy.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/server/handle_proxy.go)         |
-| Certificate Signing     | X.509 and SSH certificate issuance/revocation, supporting agent/domain/ssh-guest roles        | [sign.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/server/sign.go)                          |
-| SSH Service             | Two-phase user SSH authentication (certificate + public key), direct-tcpip channel forwarding | [ssh\_server.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/server/ssh_server.go)             |
-| Peer Interconnection    | Server-to-Server P2P connection management                                                     | [peer\_manager.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/server/peer_manager.go)         |
-| K8s Proxy               | Forward K8s API requests to data plane clusters via Agent tunnels                             | [kube\_proxy.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/server/kube_proxy.go)             |
-| Pod Cache               | In-memory Pod cache based on Informer for fast SSH Pod lookup                                 | [caches/pod\_cache.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/server/caches/pod_cache.go) |
+| Function                | Role                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------------ |
+| Agent Tunnel Management | Maintains the reverse tunnels that Agents originate; control-plane traffic to data plane clusters flows through them |
+| Certificate Signing     | X.509 and SSH certificate issuance and revocation for agent, domain, and user SSH roles    |
+| SSH Service             | Authenticates user SSH sessions and forwards them to target Pods through Agent tunnels    |
+| Peer Interconnection    | Server-to-Server connection management                                                     |
+| K8s Proxy               | Forwards K8s API requests to data plane clusters via Agent tunnels                         |
+| Pod Lookup              | Caches Pod location so SSH forwarding can resolve the Agent that owns a target Pod        |
 
-**Agent Connection Lifecycle**:
+**Agent connections**: an Agent originates the tunnel to the Server and authenticates with its client certificate; the Server authorizes the connection and broadcasts the Agent's presence so that control-plane components can reach the Agent's local services. For connection handling details see the [Agent package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.md).
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant S as Server
-
-    Note over A: Startup
-    A->>S: 1. Establish HTTPS WebSocket connection with client certificate
-    S->>S: 2. handleProxyConnect validates certificate
-    S->>S: 3. registerAgent() creates RBAC<br/>(ClusterRole + ClusterRoleBinding)
-    S->>S: 4. AgentBroadcaster broadcasts Agent presence
-    Note over A,S: 5. Tunnel established, control plane can access Agent local services
-```
+Server also admits development-stage independent node services and publishes
+their authenticated observations into the management API, without granting
+workload or tunnel capabilities. See [Server package boundaries](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/server/README.md).
 
 ### 3.2 Gateway
 
-Gateway is the user-facing HTTP API gateway providing RESTful interfaces.
-
-**Key Responsibilities**:
-
-| Function               | Route                                                            | File                                                  |
-| ---------------------- | ---------------------------------------------------------------- | ----------------------------------------------------- |
-| CRD CRUD               | `GET/POST/PUT/PATCH/DELETE /api/v1/rlinf.io/v1alpha1/{resource}` | [router.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/gateway/router.go)              |
-| Certificate Management | `POST /api/v1/certificates/agent`                                | [cert\_handler.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/gateway/cert_handler.go) |
-| SSH Keys               | `GET/POST/DELETE /api/v1/ssh-user-keys`                          | [suk\_handler.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/gateway/suk_handler.go)   |
-| Pod Logs               | `GET /api/v1/.../jobs/:name/logs`                                | [job\_logs.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/gateway/job_logs.go)         |
-| Prometheus Metrics     | Middleware                                                       | [metrics.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/gateway/metrics.go)            |
+Gateway is the user-facing HTTP API application. It authenticates callers and exposes CRD operations, certificate and SSH-key management, storage, cluster, and job log endpoints, proxying data plane requests through the Server; it also exposes Prometheus metrics. Gateway does not implement resource lifecycle logic itself — that belongs to the Controller-Manager and Agents — or administration execution. See the [API Reference](api/reference.md) for HTTP contracts and the [Gateway package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark-gateway/pkg/gateway/README.md) for implementation boundaries.
 
 ### 3.3 Controller-Manager
 
@@ -68,42 +49,69 @@ Controller-Manager runs in the control plane, coordinating the lifecycle of high
 
 **Controller List**:
 
-| Controller          | Responsibility                                                               | Key File                                           |
-| ------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------- |
-| Job Controller      | Split Job into Tasks, drive state machine (Pending→Running→Succeeded/Failed) | [job/](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/controllermanager/job/)           |
-| Domain Controller   | Manage Domain CRD, allocate IP subnets, sign DomainPeer certificates         | [domain/](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/controllermanager/domain/)     |
-| Task Controller     | Watch Task status, sync to corresponding Job                                 | [task/](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/controllermanager/task/)         |
-| Node Controller     | Watch Node registration/offline events                                       | [node/](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/controllermanager/node/)         |
-| Upgrade Controller  | Manage cluster upgrades, create ClusterUpgradeJob per target cluster         | [upgrade/](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/controllermanager/upgrade/)   |
+| Controller          | Responsibility                                                               |
+| ------------------- | ---------------------------------------------------------------------------- |
+| Job Controller      | Split Job into Tasks, converge Job status from observed Task status           |
+| Domain Controller   | Manage Domain CRD, allocate IP subnets, sign DomainPeer certificates         |
+| Task Controller     | Aggregate Node reports for Kubernetes Tasks; compile and persist explicitly bound UniversalPod intent for the Docker control-plane preview |
+| Node Controller     | Watch Node registration/offline events                                       |
+| Cluster Controller  | Reconcile cluster membership and management/Worker health according to explicit topology |
+| Upgrade Controller  | Manage cluster upgrades, create ClusterUpgradeJob per target cluster         |
 
-**Job State Machine**:
+Job phase semantics are described in the [Concepts page](concepts.md#6-job).
 
-```mermaid
-stateDiagram-v2
-    [*] --> Pending : init
-    Pending --> Running : tasks-running
-    Running --> Failed : any-task-failed
-    Running --> Succeeded : all-tasks-succeeded
-    Failed --> [*]
-    Succeeded --> [*]
-```
+The control-plane Task Host uses the shared execution framework and a typed
+UniversalPod Provider. Its responsibility ends at desired resources and their
+observed status; node delivery and Docker execution are outside this assembly.
+See the [shared execution package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/execution/README.md)
+and [preview capability boundary](api/reference.md#universalpod-control-plane-preview).
 
-**Cluster Upgrade**: See [Cluster Upgrade Architecture](architecture/upgrade.md) for details on the upgrade mechanism.
+Independent-node health aggregation is a control-plane responsibility, not a
+Cluster Agent substitute for workload execution. See [Cluster controller boundaries](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/controllermanager/cluster/README.md).
+
+### 3.4 Cluster Upgrade
+
+RLark upgrades data-plane clusters in batches. `UpgradeJob` expresses operator intent for a set of clusters (upgrade image, target clusters, strategy); one `ClusterUpgradeJob` per target cluster is the durable per-cluster desired state that the local Agent reconciles. Fan-out, concurrency throttling, and aggregate reporting stay in the control plane while each cluster converges independently, so one cluster's failure does not block another's.
+
+**Component boundaries**:
+
+| Component | Responsibility |
+|-----------|----------------|
+| Upgrade controller (control plane) | Fan out `UpgradeJob` into per-cluster `ClusterUpgradeJob`s, throttle creation, aggregate status |
+| Cluster Agent (data plane) | Reconcile `ClusterUpgradeJob`: launch the upgrade executor, observe its outcome, record new cluster state |
+| Upgrade executor (`rlark-upgrade`) | Pre-check, replace components, health-check, and roll back in place |
+
+Each cluster's Agent watches its own `ClusterUpgradeJob`, launches the self-contained upgrade executor, and reports the observed outcome; the controller aggregates per-cluster results back into the `UpgradeJob` status.
+
+For the resource schemas see the [CRD Schema Reference](reference/crd.md). For per-cluster and batch phase semantics, aggregation rules, concurrency behavior, and the operator workflow see [Cluster Upgrade](admin-guide/upgrade.md). For the rollback design, health checks, and the executor exit-code contract see the [rlark-upgrade package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlarkadm/pkg/upgradeexecutor/README.md); for the driver and state-store contracts and the Agent-side coordination see the [clusterupgradejob package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/clusterupgradejob/README.md).
+
+### 3.5 Administration tools
+
+The administration application assembles install, uninstall, and upgrade operations. `rlarkadm` manages deployment components, `rlarkctl` provides operator-only Server access, and `rlark-upgrade` executes cluster upgrades. These tools consume shared deployment configuration and core APIs; they do not own resource reconciliation or platform-user identity. See the [administration package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlarkadm/pkg/administration/README.md), [CLI reference](reference/cli.md), and [deployment guide](deployment.md).
 
 ## 4. Data Plane Components
 
 ### 4.1 Agent
+
+The same binary also provides development-stage Docker/Raw independent node
+management, without the Kubernetes workload or NodeServer components. Its boundary
+and dependencies are documented in the [Agent package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.md).
 
 Agent is deployed in each data plane cluster with two operating modes:
 
 | Mode      | Component    | Responsibility                                                                                                                   |
 | --------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `cluster` | clusterAgent | Resource sync: Pull controllers (control plane CR → local k8s resources) + Push controllers (local k8s state → control plane CR) |
-| `node`    | nodeAgent    | Network routing: Runs NodeServer, handles cross-cluster Pod traffic forwarding; Image pre-pull: pre-pulls dispatched task images into the node container runtime (containerd/docker) |
+| `node`    | nodeAgent    | Network routing: Runs NodeServer and handles cross-cluster Pod traffic forwarding; monitors local image pull progress for relevant Tasks without initiating pulls |
+
+Task-side pre-pull and node-side image monitoring have separate responsibilities;
+see the [image monitoring package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/imagepull/README.md).
+
+Connections are originated by the Agent toward the Server; the control plane does not dial into a data plane cluster. This keeps data plane clusters free of inbound reachability requirements and makes the Agent the only component holding data plane credentials.
 
 **clusterAgent Controllers**:
 
-Kubernetes Task execution is built as one complete, single-Runtime assembly: Host/Coordinator, the shared Adapter registry, scoped observation runner, and management Task resync. Build performs bounded metadata/permission preflight without starting watches or writing workloads; one-time Setup precedes manager startup, and any setup failure aborts the Agent. Managers retain ownership of cancellation and worker shutdown. The assembly does not own Node/Pod reporting, node-agent or networking, and it does not introduce Docker/Raw execution or node assignment. See [Runtime assembly boundaries](developer-guide/runtime-provider.md#single-runtime-task-assembly).
+Kubernetes Task execution is assembled as one complete, single-Runtime unit that owns Task reconciliation, Workload Adapter selection, scoped observation, and management Task resync. It deliberately does not own Node and Pod reporting, node-scoped services, or networking, and it does not add Docker or Raw execution or node assignment. See [Runtime assembly boundaries](developer-guide/runtime-provider.md#capability-to-package-documentation-index).
 
 ```mermaid
 graph LR
@@ -124,31 +132,17 @@ graph LR
     pod -->|Push Controller| k8spod
 ```
 
-**Pull Controller** (Task example):
+**Pull direction** (control plane → local cluster): the Agent derives the desired local workload from the Task, converges the cluster toward it, and cleans up the owned workload when the Task is deleted.
 
-1. Watch control plane Task CR create/update/delete events (with finalizer protection)
-2. Decode the Task into an execution snapshot and select the Kubernetes Runtime plus the Ray-oriented Kubernetes Workload Adapter; the carrier declaration selects Deployment or StatefulSet
-3. Compile a declarative object plan whose Adapter selects ownership, lifecycle, owned fields, update mode, and a typed Runtime reconcile profile; ask the Adapter for bounded identity inventory, read that Runtime snapshot, and compute the required operations
-4. Execute ordered, idempotent Apply/Delete operations; a `Replace` object is UID-fenced and deleted before a later reconciliation recreates it, and running Tasks are reconciled again when their desired generation changes
-5. Apply Workload-owned Pod-template mutations such as Ray bootstrap during compilation, then resolve explicit Environment requirements and bind the cross-domain network sidecar only to the Adapter-authorized PodTemplate target
-6. For stop, restart, or deletion, use the Workload implementation frozen in the claim to derive identity inventory without recompiling the current Spec, and keep the finalizer until owned primary workloads are confirmed absent; for upgrade compatibility only, a deleting pre-freeze claim with both selector fields absent may decode and registration-check the selector from the still-finalized Task without compiling resources or persisting that selector; an undecodable claimed Task preserves its workload and waits for recovery
+**Push direction** (local cluster → control plane): the Agent observes local Pods and Nodes and publishes observed state as Task Status, Pod CRs, and periodic Node reports (addresses, capacity, GPU count).
 
-**Push Controller**:
+The Agent's responsibility ends at reconciling Tasks into local workloads and reporting observed state within the scopes it is trusted to watch; semantic interpretation of control-plane resources such as Jobs and Domains stays in the control plane. The in-process Kubernetes implementation is the only production workload path; versioned Runtime Provider and Workload Adapter gRPC contracts exist for future external implementations, but the default Task controller does not select remote implementations. See [Runtime, Workload, and Environment Boundary](developer-guide/runtime-provider.md).
 
-1. Watch local K8s resource changes (Pod create/delete/status changes)
-2. Task observers use Adapter-declared typed/unstructured roots and Runtime-owned Pod owner-chain profiles; they verify identity and enqueue hints only
-3. The Task pull Host/Coordinator alone observes workload semantics and writes Task Status; the separate Pod controller reports Pod CRs
-4. Periodically report Node info (addresses, capacity, GPU count)
-
-The in-process Kubernetes implementation is the only production workload path. Versioned Runtime Provider and Workload Adapter gRPC contracts exist for future external implementations, but the default Task controller does not select remote implementations. A selected Workload Adapter receives the complete Workload configuration and owns all Workload-specific optional features; there is no separate Workload Extension service. See [Runtime, Workload, and Environment Boundary](developer-guide/runtime-provider.md).
-
-Task observation uses a separate namespace-scoped cache for each trusted Runtime scope, not an unrestricted discovery watch. Startup resolves the finite registered GVKs/profiles and checks explicit `get/list/watch` permissions before atomically registering the observer group. A denied or indeterminate permission aborts startup. UID-verified deletion hints force full pull reconciliation; replay and periodic resync recover lost events. Shutdown cancels cache and worker sources together. Production retains one default Kubernetes Runtime and the historical workload namespace; scoped observation is not a claim of complete multi-Runtime execution support.
+For claim and ownership handling, observation scoping, failure recovery, and the legacy compatibility paths, see the [Agent package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.md) and the [Kubernetes Task controller documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/README.md).
 
 ### 4.2 Network Sidecar
 
-For a Task with a domain, the Workload Adapter declares a cross-domain Environment requirement and an exact PodTemplate target. A trusted Kubernetes Environment Handler always injects the sidecar as a restartable init container. During final Runtime lowering, Kubernetes preserves that representation when `KUBERNETES_SUPPORT_SIDECAR_FEATURE` is not `false`; when it is `false`, every restartable init container in an Adapter-declared Pod or PodTemplate unit is converted into a regular container. Missing trusted image configuration or conflicting container/volume declarations fail closed before Runtime effects.
-
-**Key File**: [sidecar/server.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/network/sidecar/server.go)
+When a Task has a domain, a trusted Kubernetes Environment Handler injects the network sidecar into the workload's Pod template so the Pod joins RLark's virtual network. The injection and validation mechanics are described in the [Kubernetes Environment Handler documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/environment/kubernetes/README.md); the related configuration switch is documented in [Agent sidecar containers mode](reference/configuration.md#agent-sidecar-containers-mode).
 
 **Dual Role**:
 
@@ -159,22 +153,19 @@ graph LR
     end
 
     subgraph inbound["Inbound"]
-        i1[Remote NodeServer] -->|TCP| i2[Proxy :5700] --> i3[Target Pod Process]
+        i1[Remote NodeServer] -->|TCP| i2[Sidecar Proxy] --> i3[Target Pod Process]
     end
 ```
 
-**Startup Process**:
+**Sidecar responsibilities**:
 
-1. Obtain virtual IP and subnet prefix from NodeServer's `/get_ip` endpoint
-2. Start Proxy listener (`:5700`) to receive forwarded connections from other Pods
-3. Create TUN device + gVisor netstack to intercept Pod outbound traffic
-4. Send outbound traffic to NodeServer via Unix socket for routing
-
+- Obtains the Pod's virtual IP and subnet prefix from NodeServer.
+- Runs a proxy listener that accepts connections forwarded from other Pods.
+- Intercepts Pod outbound traffic through a TUN device and gVisor netstack.
+- Hands outbound traffic to NodeServer over a Unix socket for routing.
 ### 4.3 NodeServer
 
 NodeServer runs on each node (managed by nodeAgent), handling node-level network routing.
-
-**Key File**: [nodeserver/server.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/network/nodeserver/server.go)
 
 **Core Functions**:
 
@@ -185,100 +176,52 @@ NodeServer runs on each node (managed by nodeAgent), handling node-level network
 
 ### 4.4 ContainerNetworkAdapter
 
-**Key File**: [container/network.go](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/agent/container/network.go)
+`ContainerNetworkAdapter` resolves a target virtual IP into a concrete dial path. Routing is decided from DomainPeer information rather than from node-local configuration, so the same decision holds wherever the sidecar runs:
 
-**Routing Decision**:
-
-```go
-func (a *containerNetworkAdapter) GetContainerNetworkDial(...) (utils.Dial, error) {
-    // 1. Same cluster → direct TCP to target Pod's Proxy
-    if targetPod.GlobalNamespace == a.globalNamespace {
-        return dialer.DialContext(ctx, "tcp", net.JoinHostPort(targetPod.LocalIP, "5700"))
-    }
-    // 2. Cross-cluster → SSH tunnel
-    dialer := a.sshDialerManager.GetDialer(sshdialer.DomainInfo{
-        ID: domainID, SSHAddress: sshAddr, Certificate: cert, PrivateKey: key,
-    })
-    return dialer.DialContext(ctx, "tcp", target)
-}
-```
+- **Same cluster**: dial the target Pod's sidecar proxy directly over TCP.
+- **Cross-cluster**: dial through the Domain's shared SSH transport to the Server, which relays to the target cluster's NodeServer. The relay exists so that data plane clusters do not need direct inbound reachability to each other; it is not a general-purpose NAT traversal mechanism.
 
 ### 4.5 SSH Dialer Manager
 
-**Key Package**: [network/sshdialer](https://github.com/RLinf/RLark/tree/main/apps/rlark/pkg/network/sshdialer)
-
-`DialerManager` owns the connection pools and `GetDialer(DomainInfo)` returns a dialer bound to one Domain. Design highlights:
-
-- Each Domain establishes one shared, multiplexed SSH transport during recovery; concurrent callers wait for the same bounded handshake instead of creating a reconnect storm
-- New channels use the least-loaded healthy connection; idle physical connections are reclaimed by background GC
-- Caller cancellation only stops that caller from waiting and does not cancel or penalize the shared recovery attempt
-- Definite transport failures are closed immediately; channel-local timeouts stay isolated, while keepalive timeouts drain active channels before forced closure
-- Exponential backoff on reconnection failure (1s → 2s → 4s → ... → 30s)
-- SSH handshakes have a hard timeout, and manager shutdown cancels pending reconnects
-- Certificate, private-key, or endpoint changes advance a Domain generation and drain transports created from the old generation
-- Background GC closes idle or over-age connections and evicts inactive Domain entries (default 24 hour timeout)
-- Data-path activity timestamps are updated atomically and rate-limited to avoid a mutex on every read and write
+The SSH dialer manager owns the connection pools behind the cross-cluster relay and returns a dialer bound to one Domain. Its responsibility ends at providing healthy, authorized SSH transports; routing decisions belong to `ContainerNetworkAdapter` and relaying belongs to the Server. Connection sharing, failure recovery, and credential rotation are described in the [SSH dialer package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/network/sshdialer/README.md).
 
 ### 4.6 Embodied Runtime
 
 The **embodied-runtime** is centered on a node-level Device Plugin, typically deployed as a DaemonSet on each data plane node, for managing robot (ROS 1/2) and camera hardware. Camera, ROS 1, and ROS 2 controllers can independently run as local subprocesses, dedicated Pods, or remain disabled. It integrates with the Agent to expose physical devices as Kubernetes device resources (`rlinf.io/device`), allowing training Tasks to request robot arms and cameras just like GPU resources.
 
-**Key Files**: [apps/embodied-runtime/](https://github.com/RLinf/RLark/tree/main/apps/embodied-runtime/)
-
 **Component Overview**:
 
-| Component | Responsibility | Key File |
-|-----------|---------------|----------|
-| Device Plugin | Registers `rlinf.io/device` with kubelet; detects node-local hardware; injects sockets and CLI binaries into Task Pods | [plugin.go](https://github.com/RLinf/RLark/tree/main/apps/embodied-runtime/pkg/deviceplugin/plugin.go) |
-| Mutating Webhook | Auto-injects `devinit` init container into Pods requesting `rlinf.io/device`; manages CA certificate and serving certificate | [webhook.go](https://github.com/RLinf/RLark/tree/main/apps/embodied-runtime/pkg/deviceplugin/webhook.go) |
-| ros-controller | Manages ROS 1 (`roscore` + `roslaunch`) robot lifecycle; exposes gRPC API via Unix socket | [roscontroller/](https://github.com/RLinf/RLark/tree/main/apps/embodied-runtime/pkg/roscontroller/) |
-| ros2-controller | Manages ROS 2 robot lifecycle; exposes gRPC API via Unix socket | [ros2controller/](https://github.com/RLinf/RLark/tree/main/apps/embodied-runtime/pkg/ros2controller/) |
-| camera-controller | Manages camera (V4L2 / RTSP / RealSense) lifecycle; ffmpeg transcoding; exposes gRPC API via Unix socket | [cameracontroller/](https://github.com/RLinf/RLark/tree/main/apps/embodied-runtime/pkg/cameracontroller/) |
-| CLI (rosctr / camctr) | Command-line tools mounted into Task Pods for direct robot/camera control | [cmd/rosctr/](https://github.com/RLinf/RLark/tree/main/apps/embodied-runtime/cmd/rosctr/) |
+| Component | Responsibility |
+|-----------|---------------|
+| Device Plugin | Registers `rlinf.io/device` with kubelet; detects node-local hardware; injects sockets and CLI binaries into Task Pods |
+| Mutating Webhook | Auto-injects `devinit` init container into Pods requesting `rlinf.io/device`; manages CA certificate and serving certificate |
+| ros-controller | Manages ROS 1 (`roscore` + `roslaunch`) robot lifecycle; exposes gRPC API via Unix socket |
+| ros2-controller | Manages ROS 2 robot lifecycle; exposes gRPC API via Unix socket |
+| camera-controller | Manages camera (V4L2 / RTSP / RealSense) lifecycle; ffmpeg transcoding; exposes gRPC API via Unix socket |
+| CLI (rosctr / camctr) | Command-line tools mounted into Task Pods for direct robot/camera control |
 
-**Device Lifecycle**:
+**Device lifecycle ownership**:
 
-1. Device Plugin detects hardware (V4L2 cameras, robot controllers) and registers them with kubelet
-2. Task Pod requests `rlinf.io/device` resources in its spec
-3. **Mutating Webhook** intercepts the Pod creation and auto-injects a `devinit` init container (requesting the same resource) that runs `devinit setup` to create macvlans in the Pod's network namespace
-4. On Allocate, Device Plugin injects Unix sockets and CLI binaries into the Pod
-5. The task container communicates with ros-controller / camera-controller via gRPC over Unix sockets
-6. On Pod termination, Device Plugin cleans up and returns the device to the pool
+- The Device Plugin owns hardware detection (V4L2 cameras, robot controllers), registration with kubelet, injection of Unix sockets and CLI binaries into allocated Pods, and reclamation of devices when a Pod terminates.
+- The Mutating Webhook owns injection of the `devinit` init container into Pods that request `rlinf.io/device`; the init container prepares macvlan interfaces inside the Pod's network namespace before the task container starts.
+- A task container requests devices through the `rlinf.io/device` resource in its Pod spec and communicates with ros-controller / camera-controller through gRPC over the injected Unix sockets.
 
 ## 5. Cross-Cluster Pod Network Data Flow
 
 Pod A (Cluster Beijing) accessing Pod B (Cluster Shanghai):
 
 ```mermaid
-sequenceDiagram
-    participant PA as Pod A Process
-    participant SA as Sidecar A
-    participant NS as NodeServer A
-    participant CNA as ContainerNetworkAdapter
-    participant SD as SSH Dialer Manager
-    participant SRV as Server
-    participant NB as NodeServer B
-    participant SB as Sidecar Proxy B
-    participant PB as Pod B Process
-
-    PA->>SA: TCP → 10.0.0.5:8080 (Pod B virtual IP)
-    SA->>SA: TUN device intercepts
-    SA->>SA: gVisor netstack handles TCP SYN
-    SA->>NS: Unix socket
-    NS->>CNA: Look up target Pod location
-    CNA->>CNA: Check DomainPeer<br/>"10.0.0.5 → agent-shanghai"
-    alt Same cluster
-        CNA-->>NS: Direct TCP connection
-    else Cross-cluster
-        CNA->>SD: Establish SSH tunnel
-        SD->>SRV: SSH direct-tcpip channel
-        SRV->>SRV: Verify cert role: domain<br/>Permission check: checkHostInDomain()
-        SRV->>NS: Agent B tunnel
-    end
-    NS->>SB: TCP → 10.0.0.5:5700
-    SB->>PB: Connect real process 10.0.0.5:8080
-    Note over PA,PB: Bidirectional data forwarding (PipeConnections)
+graph LR
+    PA[Pod A process] --> SA[Sidecar A<br/>TUN + gVisor intercept]
+    SA --> NSA[NodeServer A<br/>routing decision from DomainPeer]
+    NSA -->|same cluster: direct TCP| SB[Sidecar Proxy B]
+    NSA -->|cross-cluster: SSH relay| SRV[Server]
+    SRV --> NSB[NodeServer B]
+    NSB --> SB
+    SB --> PB[Pod B process]
 ```
+
+The sidecar intercepts Pod A's outbound traffic and hands it to the local NodeServer, which resolves the target virtual IP from DomainPeer information. A same-cluster target is dialed directly; a cross-cluster target is relayed through the Server over the Domain's SSH transport, where the Server authorizes the connection by the Domain certificate before forwarding it to the target cluster's NodeServer and on to the target Pod's sidecar proxy.
 
 ## 6. Security System
 
@@ -299,34 +242,11 @@ graph TD
 | `agent`          | Connect to Server tunnel, proxy K8s API requests                            |
 | `domain`         | Access Pods in the same Domain, establish cross-cluster network connections |
 | `ssh-guest`      | SSH bastion access after user-key authentication; per-Pod authorization is not implemented |
-| `admin`          | Issue certificates and Kubernetes impersonation; Gateway revocation is not implemented |
+| `admin`          | Certificate issuance/revocation and Kubernetes impersonation |
 
-### 6.3 User SSH Login Flow
+### 6.3 User SSH Access
 
-```mermaid
-sequenceDiagram
-    participant Admin as Administrator
-    participant GW as Gateway
-    participant User as User
-    participant S as Server
-    participant DB as PostgreSQL
-    participant Agent as Agent
-
-    Admin->>GW: POST /api/v1/ssh-user-keys<br/>{user, public_key}
-    GW->>DB: Store public key
-
-    User->>S: ssh user@server -p 2222
-    S->>S: Phase 1: Certificate auth (CertChecker)
-    S->>S: Phase 2: UserKeyFallback
-    S->>DB: Query user's public keys
-    DB-->>S: Return public keys
-    S->>S: Match client public key → Auth success
-    S->>S: Issue temporary ssh-guest certificate
-
-    User->>S: ssh -L 8080:pod-name:8080<br/>(direct-tcpip channel)
-    S->>S: PodCache lookup for Pod's Agent
-    S->>Agent: Forward via tunnel to Pod
-```
+Gateway exposes user SSH key management; core owns the database-backed security service and Server authenticates SSH sessions. Pod-bound forwarding is relayed through the owning Agent. For the SSH key management contract see the [API Reference](api/reference.md).
 
 ## 7. CRD Resource Model
 
@@ -347,23 +267,4 @@ flowchart LR
 
 ## 8. Key Design Decisions
 
-### 8.1 Why kcp instead of native k8s API Server?
-
-kcp is more lightweight than a native k8s API Server and can run independently without a full Kubernetes cluster, reducing the control plane's resource overhead and operational complexity. Additionally, kcp's native logical cluster concept aligns naturally with RLark's Domain concept, leaving room for future multi-tenant scenarios.
-
-### 8.2 Why SSH tunnels instead of VPN?
-
-VPN solutions require opening the underlying network, which is complex in heterogeneous cluster environments. SSH tunnel approach:
-
-- TCP-based, no network infrastructure changes needed
-- Fine-grained permission control via SSH certificates (one certificate per Domain)
-- Connection multiplexing (ssh.Client multiplexing) reduces handshake overhead
-- Native support for user authentication (SSH public key login)
-
-### 8.3 Why TUN + gVisor instead of iptables/CNI?
-
-iptables/CNI solutions require modifying node network configuration with high privilege requirements. TUN + gVisor approach:
-
-- Runs in userspace; creating TUN devices still requires privileged access
-- gVisor netstack supports the required network protocol handling
-- Can be injected as a Sidecar container, decoupled from business containers
+Platform-level technology choices are documented with their trade-offs next to the code and rules they constrain. The choice of kcp as the Kubernetes-compatible control-plane API server is explained in [Project Design Principles](developer-guide/design-principles.md#7-prefer-native-and-typed-contracts). The choices of SSH relays over VPNs and of TUN + gVisor interception over iptables/CNI approaches are explained in the [network package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/network/README.md).

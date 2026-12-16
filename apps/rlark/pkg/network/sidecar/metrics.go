@@ -55,7 +55,7 @@ func newSidecarMetrics() *sidecarMetrics {
 		[]string{"status"}, // success / error
 	)
 
-	prometheus.MustRegister(tunPacketsTotal, proxyConnectionsTotal, proxyConnectionsActive, hostsSyncTotal)
+	rlarkmetrics.Registry.MustRegister(tunPacketsTotal, proxyConnectionsTotal, proxyConnectionsActive, hostsSyncTotal)
 	m := &sidecarMetrics{
 		tunPacketsTotal:        tunPacketsTotal,
 		proxyConnectionsTotal:  proxyConnectionsTotal,

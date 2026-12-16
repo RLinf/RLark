@@ -51,7 +51,7 @@ func TestRegisterAgentGrantsDeliverySecretAndStatusPermissions(t *testing.T) {
 	cluster, err := rlarkClient.RlinfV1alpha1().Clusters().Get(ctx, clusterID, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, clusterID, cluster.Name)
-	assert.Equal(t, rlarkv1alpha1.ClusterSpec{AgentNamespace: clusterID}, cluster.Spec)
+	assert.Equal(t, rlarkv1alpha1.ClusterSpec{AgentNamespace: clusterID, ManagementMode: rlarkv1alpha1.ClusterManagementModeClusterAgent}, cluster.Spec)
 
 	namespace := apis.RLarkAgentNamespacePrefix + "cluster-a"
 	role, err := client.RbacV1().Roles(namespace).Get(ctx, apis.RLarkAgentServiceAccountName, metav1.GetOptions{})
@@ -94,7 +94,7 @@ func TestAgentConnectionMigratesLegacyCluster(t *testing.T) {
 	cluster, err := rlarkClient.RlinfV1alpha1().Clusters().Get(ctx, clusterID, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, clusterID, cluster.Name)
-	assert.Equal(t, rlarkv1alpha1.ClusterSpec{AgentNamespace: clusterID}, cluster.Spec)
+	assert.Equal(t, rlarkv1alpha1.ClusterSpec{AgentNamespace: clusterID, ManagementMode: rlarkv1alpha1.ClusterManagementModeClusterAgent}, cluster.Spec)
 	_, err = kubeClient.CoreV1().Namespaces().Get(ctx, apis.RLarkAgentNamespacePrefix+"legacy-cluster", metav1.GetOptions{})
 	require.NoError(t, err)
 }
@@ -181,13 +181,20 @@ func TestEnsureClusterCompensatesAfterConcurrentCreate(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: agentNamespace},
 			Spec:       rlarkv1alpha1.ClusterSpec{AgentNamespace: agentNamespace},
 		}
+		if err := rlarkClient.Tracker().Add(cluster); err != nil {
+			t.Fatal(err)
+		}
 		return true, cluster, apierrors.NewAlreadyExists(rlarkv1alpha1.Resource("clusters"), agentNamespace)
 	})
 	rlarkClient.PrependReactor("get", "clusters", func(action clientgotesting.Action) (bool, k8sruntime.Object, error) {
-		return true, &rlarkv1alpha1.Cluster{
+		cluster := &rlarkv1alpha1.Cluster{
 			ObjectMeta: metav1.ObjectMeta{Name: agentNamespace},
 			Spec:       rlarkv1alpha1.ClusterSpec{AgentNamespace: agentNamespace},
-		}, nil
+		}
+		if err := rlarkClient.Tracker().Add(cluster); err != nil {
+			t.Fatal(err)
+		}
+		return true, cluster, nil
 	})
 	server := &Server{rlarkClient: rlarkClient}
 

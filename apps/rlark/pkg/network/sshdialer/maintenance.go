@@ -30,17 +30,17 @@ func (entry *domainEntry) keepaliveLoop(client *pooledSSHClient, interval, timeo
 				}
 				logger.Info("SSH keepalive failed, aborting transport",
 					"domain", entry.id,
-					"err", err,
+					"error", err,
 					"errType", fmt.Sprintf("%T", err),
 				)
-				entry.abort(client, "keepalive-failed")
+				entry.abort(client, ReasonKeepaliveFailed)
 				return
 			case <-timer.C:
 				logger.Info("SSH keepalive timed out, draining connection",
 					"domain", entry.id,
 					"timeout", timeout,
 				)
-				entry.drain(client, "keepalive-timeout", drainGrace)
+				entry.drain(client, ReasonKeepaliveTimeout, drainGrace)
 				return
 			case <-client.keepaliveDone:
 				if !timer.Stop() {
@@ -102,6 +102,8 @@ func (d *DialerManager) cleanup() {
 		kept := entry.clients[:0]
 		for _, client := range entry.clients {
 			if client.active == 0 && (client.lastUsed().Before(cutoff) || time.Since(client.createdAt) >= d.cfg.MaxConnectionAge) {
+				m.decTransportOpen(entry.id)
+				m.incTransportReconnect(entry.id, ReasonCleanupEviction)
 				client.close()
 				continue
 			}

@@ -17,17 +17,25 @@ limitations under the License.
 
 package v1alpha1
 
+import (
+	rlarkiov1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+)
+
 // ClusterSpecApplyConfiguration represents a declarative configuration of the ClusterSpec type for use
 // with apply.
 //
 // ClusterSpec declares the durable operational state of a data-plane cluster.
 type ClusterSpecApplyConfiguration struct {
 	// AgentNamespace is the management-plane namespace that contains the agent heartbeat Lease and Node CRs.
-	AgentNamespace        *string `json:"agentNamespace,omitempty"`
-	Cordoned              *bool   `json:"cordoned,omitempty"`
-	Draining              *bool   `json:"draining,omitempty"`
-	Delisted              *bool   `json:"delisted,omitempty"`
-	DrainPreviousCordoned *bool   `json:"drainPreviousCordoned,omitempty"`
+	AgentNamespace *string `json:"agentNamespace,omitempty"`
+	// ManagementMode is independent of runtime. NodeOnly permits mixed Docker/Raw
+	// node services; ClusterAgent uses the existing Kubernetes Agent path.
+	// Omitted legacy values mean ClusterAgent. Mode mismatches deny agent access.
+	ManagementMode        *rlarkiov1alpha1.ClusterManagementMode `json:"managementMode,omitempty"`
+	Cordoned              *bool                                  `json:"cordoned,omitempty"`
+	Draining              *bool                                  `json:"draining,omitempty"`
+	Delisted              *bool                                  `json:"delisted,omitempty"`
+	DrainPreviousCordoned *bool                                  `json:"drainPreviousCordoned,omitempty"`
 }
 
 // ClusterSpecApplyConfiguration constructs a declarative configuration of the ClusterSpec type for use with
@@ -41,6 +49,14 @@ func ClusterSpec() *ClusterSpecApplyConfiguration {
 // If called multiple times, the AgentNamespace field is set to the value of the last call.
 func (b *ClusterSpecApplyConfiguration) WithAgentNamespace(value string) *ClusterSpecApplyConfiguration {
 	b.AgentNamespace = &value
+	return b
+}
+
+// WithManagementMode sets the ManagementMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ManagementMode field is set to the value of the last call.
+func (b *ClusterSpecApplyConfiguration) WithManagementMode(value rlarkiov1alpha1.ClusterManagementMode) *ClusterSpecApplyConfiguration {
+	b.ManagementMode = &value
 	return b
 }
 

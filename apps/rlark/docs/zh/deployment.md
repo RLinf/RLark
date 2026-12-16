@@ -28,14 +28,16 @@ Helm Chart 是 `rlarkadm` 的替代方案，适合已经使用 Helm 管理集群
 
 ### 2.1 控制面
 
+以下控制面命令均需 `/secure/control-plane-values.yaml`，其中提供[配置参考](reference/configuration.md)规定的四个
+PostgreSQL 连接；复制并编辑 [Helm values 示例](../examples/control-plane-values.yaml)，使用 `chmod 600` 保护该文件。
+核心/Gateway 镜像必须是配套支持启动数据库初始化和 `--storage-managed` 的构建；不含这些能力的旧发布
+镜像无法初始化或运行此部署。自动化 Docker/Raw 控制面安装器不受支持，手工开发示例不是正式存储部署路径。
+
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
-  --create-namespace \
-  --set images.gateway=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.controllerManager=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.server=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.ui=ghcr.io/rlinf/rlark-ui:v0.1.0
+  --create-namespace
 ```
 
 KCP 模式（默认）下，post-install hook Job 会自动从 KCP 提取 `admin.kubeconfig`、安装 CRD、创建 `rlark-ui-auth` secret。管理员密码可通过以下命令查看：
@@ -48,24 +50,33 @@ kubectl -n rlark-system logs job/kcp-post-install | grep -A2 "Admin password"
 
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --create-namespace \
   --set managementApi=kubernetes \
   --set kcp.enabled=false \
-  --set etcd.enabled=false \
-  --set images.gateway=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.controllerManager=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.server=ghcr.io/rlinf/rlark:v0.1.0 \
-  --set images.ui=ghcr.io/rlinf/rlark-ui:v0.1.0
+  --set etcd.enabled=false
 ```
 
 `managementApi=kubernetes` 模式下，CRD 由 Chart 直接安装到目标集群。默认 kcp 模式下，由 post-install hook 将 CRD 安装到 KCP。
+
+#### Server 地址
+
+Gateway 与 Controller Manager 需要调用 Server API 签发证书并代理 Agent 请求。Chart 按 Release 命名空间渲染 `--server-address`，取值为 `https://rlark-server.<命名空间>.svc:8443`，因此安装到任意命名空间都会连接同一 Release 的 Server。若需指向其他地址（例如 Server 已暴露到集群外），设置 `serverAddress`：
+
+```bash
+helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
+  --namespace rlark-system \
+  --set serverAddress=https://rlark-server.example.com:8443
+```
 
 #### 存储配置
 
 ```bash
 # PVC 存储（生产推荐）
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --set global.storage.type=pvc \
   --set global.storage.storageClass=standard \
@@ -73,6 +84,7 @@ helm install rlark-control-plane ./charts/rlark-control-plane \
 
 # hostPath 存储（单节点）
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --set global.storage.type=hostPath \
   --set global.storage.hostPath=/data/rlark
@@ -80,33 +92,16 @@ helm install rlark-control-plane ./charts/rlark-control-plane \
 
 #### 外部数据库
 
-```bash
-helm install rlark-control-plane ./charts/rlark-control-plane \
-  --namespace rlark-system \
-  --set db.host=pg-managed.example.com \
-  --set db.port=5432 \
-  --set db.database=rlark \
-  --set db.user=rlark \
-  --set db.password=CHANGE_ME
-```
-
-使用内置 PostgreSQL：
-
-```bash
-helm install rlark-control-plane ./charts/rlark-control-plane \
-  --namespace rlark-system \
-  --set postgresql.enabled=true \
-  --set db.host=postgresql \
-  --set db.port=5432 \
-  --set db.database=rlark \
-  --set db.user=rlark \
-  --set db.password=CHANGE_ME
-```
+PostgreSQL 为必需依赖。使用 `0600` 权限的 values 文件提供 `db`、`gatewayDB`、`dbMigration`、`gatewayDBMigration`，
+不要通过 `--set` 传密码。外部数据库由管理员配置归属/授权，`postgresql.enabled=false` 不部署本地实例。全新内置实例需显式设置
+`postgresql.enabled=true` 和独立引导凭据。权威契约见[配置参考](reference/configuration.md)，初始化及恢复流程见
+[升级指南](admin-guide/upgrade.md)，包括首次安装的 `--wait`/`--atomic` 限制。`rlarkadm` 自动化控制面存储部署仅支持 Kubernetes。
 
 #### 外部 etcd
 
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --set etcd.address=https://my-etcd.example.com:2379
 ```
@@ -127,6 +122,7 @@ etcd:
 
 ```bash
 helm install rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml \
   --namespace rlark-system \
   --create-namespace \
   -f values.yaml
@@ -139,11 +135,17 @@ helm install rlark-control-plane ./charts/rlark-control-plane \
 
 #### 镜像配置
 
-所有组件镜像都可通过 `values.yaml` 配置。默认情况下，RLark 自身的镜像使用本地 `make docker-build-*` 产生的标签（`rlark:latest`、`rlark-ui:latest`）；从镜像仓库安装时需要覆盖：
+所有组件镜像都可通过 `values.yaml` 配置。Chart 默认使用无前缀标签
+（`rlark:latest`、`rlark-gateway:latest`、`rlark-ui:latest`），而 `make docker-build-*` 默认生成
+`rlinf/<image>:latest`。请将 Chart 镜像值覆盖为实际构建并加载的完整标签；例如以
+`REGISTRY=rlinf` 构建后设置 `images.server=rlinf/rlark:latest`、
+`images.controllerManager=rlinf/rlark:latest`、`images.gateway=rlinf/rlark-gateway:latest`、
+`images.ui=rlinf/rlark-ui:latest`。加载名称不同的标签不能满足 Chart 的镜像引用。
+从镜像仓库部署时也需要覆盖：
 
 ```yaml
 images:
-  gateway: your-registry/rlark:v0.0.50
+  gateway: your-registry/rlark-gateway:v0.0.50
   controllerManager: your-registry/rlark:v0.0.50
   server: your-registry/rlark:v0.0.50
   kcp: your-registry/kcp:v0.30.0
@@ -153,6 +155,14 @@ images:
 # KCP post-install hook 镜像（需要包含 kubectl 和 shell）
 hookImage: your-registry/bitnami/kubectl:1.33.1
 ```
+
+Gateway 使用 `rlark-gateway` 镜像；Server、Controller Manager、Agent、网络 sidecar 和注入工具使用 `rlark`。
+DeployConfig 中分别配置 `gateway-image` 与 `server-image`、`controller-manager-image`、`agent-image`
+以及数据面的 `image` 字段。镜像按应用打包，`rlark` 不包含 Gateway 或管理工具。
+升级控制面时同时提供核心与 Gateway 镜像引用，只替换共享核心镜像不能更新 Gateway。
+Compose 使用 `CORE_IMAGE` 和 `GATEWAY_IMAGE`。本地构建标签需要加载到所有消费它们的集群，
+也可使用 `ghcr.io/rlinf/<image>:<version>` 的发布镜像。
+镜像构建与发布流程见[本地开发](developer-guide/local-development.md)。
 
 ### 2.2 数据面
 
@@ -216,15 +226,21 @@ kind: DeployConfig
 plane: control
 kubernetes:
   kubeconfig: /path/to/control-kubeconfig
-  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
-  server-image: ghcr.io/rlinf/rlark:v0.1.0
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
+  server-image: ghcr.io/rlinf/rlark:v0.1.1
   kcp-image: kcp:v0.30.0
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
   storage:
     type: pvc
     storage-class: ""
     size: 10Gi
+```
+
+`rlarkadm` 会给 Gateway 与 Controller Manager 传入 `--server-address`，使其调用随同部署的 Server。该参数默认取 `rlarkadm` 安装所用的命名空间，即 `https://rlark-server.<命名空间>.svc:8443`。若需指向其他地址（例如 Server 已暴露到集群外），在控制面配置的顶层设置 `server-address`：
+
+```yaml
+server-address: https://rlark-server.example.com:8443
 ```
 
 ```yaml
@@ -248,8 +264,8 @@ cert:
     -----END PRIVATE KEY-----
 kubernetes:
   kubeconfig: /path/to/data-kubeconfig
-  agent-image: ghcr.io/rlinf/rlark:v0.1.0
-  image: ghcr.io/rlinf/rlark:v0.1.0       # 可选；启用 Pod 网络和 SSH 支持
+  agent-image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.1       # 可选；启用 Pod 网络和 SSH 支持
 ```
 
 ## 3. Kubernetes 部署
@@ -374,12 +390,16 @@ volumes:
 
 ### 5.3 Gateway
 
+Gateway 应用存储参数见[配置参考](reference/configuration.md)。已有部署启用前，必须执行
+[升级指南](admin-guide/upgrade.md)中的应用数据迁移流程。
+
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--kubeconfig` | `$KUBECONFIG` | 控制面 kubeconfig |
 | `--addr` | `:8080` | 独立二进制默认值；`rlarkadm` 会覆盖为 `:8090` |
-| `--db-config` | `""` | 数据库配置文件路径 |
-| `--enable-secret-backend` | `false` | 使用 Kubernetes Secret 作为持久化后端（测试模式，仅在未配置 PostgreSQL 时生效） |
+| `--db-config` | `""` | 旧核心归档选择标记；非空启用核心接口，不读取文件 |
+| `--core-archive` | `false` | 启用核心快照与恢复服务 |
+| `--enable-secret-backend` | `false` | 不支持；启用将阻止 Gateway 启动 |
 | `--server-address` | `https://rlark-server.rlark-system.svc:8443` | 用于证书签发的 Server 地址 |
 
 ### 5.4 Agent
@@ -424,7 +444,7 @@ Agent 通过 `--mode` 支持两种角色，语义独立于部署方式：
 | `node` | 节点级网络操作 | DaemonSet（agent-node） |
 | `cluster` + `--node-startup=embedded` | 在共同致命错误取消/join 下添加本机节点服务 | 手工监督进程 |
 
-节点启动默认 external；`rlarkadm` 与 Helm 保持独立 Deployment/DaemonSet，使用小写 Runtime 参数。embedded 不发现或部署远程 Agent，需要两种角色的挂载/权限、节点名及独立 metrics 端口（cluster `:8081`、node `:8082`）。旧组合模式和未实现的 managed 明确拒绝。仅启动读取的 Agent YAML、本地校验、来源诊断及环境兼容见 [配置参考](reference/configuration.md#agent-startup-file-and-validation)，它不是 DeployConfig，没有 reload/rollout controller。
+节点启动默认 external；`rlarkadm` 与 Helm 保持独立 Deployment/DaemonSet，使用小写 Runtime 参数。embedded 不发现或部署远程 Agent，需要两种角色的挂载/权限、节点名及独立 metrics 端口（cluster `:8081`、node `:8082`）。旧组合模式和未实现的 managed 明确拒绝。仅启动读取的 Agent YAML、本地校验、来源诊断及环境兼容见 [配置参考](reference/configuration.md)，它不是 DeployConfig，没有 reload/rollout controller。
 
 当 `--mode=node` 时，Agent 以 DaemonSet 形式在每个节点上运行，负责建立跨集群网络的 SSH 隧道。
 
@@ -656,14 +676,7 @@ kubernetes:
 
 ### 10.3 外部 PostgreSQL
 
-```yaml
-db:
-  host: pg-managed.example.com
-  port: 5432
-  database: rlark
-  user: rlark
-  password: CHANGE_ME
-```
+根据[配置参考](reference/configuration.md)及[迁移流程](admin-guide/upgrade.md)提供四个连接并配置所有者/运行账号授权。
 
 ## 11. 监控与运维
 
@@ -685,6 +698,24 @@ Controller Manager 在 `--metrics-bind-address` 上为每次调谐发布一组�
 
 标签取值全部来自 Go 源码中声明的闭集（资源 Kind、Outcome 枚举、reason 常量）。对象名、命名空间、UID 和原始错误字符串一律不作为标签，因此时间序列数量不会随对象数量增长。
 
+全部 RLark 指标及其标签见 [Prometheus 指标参考](reference/metrics.md)。
+
+#### Prometheus Operator 集成
+
+两个 Helm Chart 都可创建 Prometheus Operator 的监控对象，使 Operator 管理的 Prometheus 抓取各组件指标。该集成默认关闭，因为它依赖 `monitoring.coreos.com` CRD：
+
+```bash
+helm upgrade rlark-control-plane ./charts/rlark-control-plane \
+  -f /secure/control-plane-values.yaml --namespace rlark-system \
+  --set monitoring.enabled=true
+```
+
+控制面 Chart 为 `rlark-server` 创建 ServiceMonitor（Service 端口 `metrics`，`:8888/metrics`），为 `rlark-gateway`（`:8090/metrics`）和 `rlark-controller-manager`（`:8080/metrics`）创建 PodMonitor。数据面 Chart 为 `rlark-agent` 和 `rlark-agent-node`（`:8081/metrics`）创建 PodMonitor。所有对象都创建在 release 所在命名空间。
+
+`monitoring.interval`、`monitoring.scrapeTimeout` 和 `monitoring.labels` 可自定义生成的对象；当 Prometheus 使用非空选择器时，可用 `monitoring.labels` 让其选中这些对象。PodMonitor 端点按端口号引用指标端口，因此只有当容器把该端口声明为 `containerPort` 时端点才会生效；Chart 已声明这些端口。
+
+Chart 未覆盖 kcp：kcp 仅在需要认证的安全 API 端口上提供 `/metrics`，抓取它需要使用带鉴权的 ServiceMonitor，而不是上述明文 HTTP 监控对象。
+
 ### 11.2 日志
 
 使用结构化日志（zap），通过 `LOG_LEVEL` 环境变量控制日志级别：
@@ -692,6 +723,8 @@ Controller Manager 在 `--metrics-bind-address` 上为每次调谐发布一组�
 ```bash
 LOG_LEVEL=debug ./bin/server --kubeconfig ...
 ```
+
+凭据类字段会在写入前脱敏：密码、token、secret、API key、credential、authorization 头和 cookie 显示为 `[REDACTED]`，日志中 map 和 struct 内的同名键同样处理。脱敏基于字段名，拼接进消息文本的密钥不会被识别。
 
 ### 11.3 健康检查
 

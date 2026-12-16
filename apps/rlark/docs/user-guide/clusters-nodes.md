@@ -2,6 +2,22 @@
 
 Use this guide to find a data-plane cluster and confirm that it has suitable Worker capacity before creating a Job.
 
+## Management mode is separate from runtime
+
+1. Open **Clusters** and check the management-mode badge independently of category
+   and runtime counts: **Cluster Agent** or **Independent nodes**.
+2. For independent nodes, inspect the access-health label. An empty cluster shows
+   **No nodes**; Cluster Agent connectivity is **not applicable**.
+3. Do not choose an independent-node cluster for a Job, even when it is Online.
+   It provides management services, not workload execution. Kubernetes unmanaged
+   discovery and workload lifecycle actions are not offered.
+
+See [Cluster concepts](../concepts.md) for vocabulary, the [CRD reference](../reference/crd.md)
+for field/status semantics, and [node service access](../admin-guide/node-service-access.md)
+for enrollment and migration. The Worker phase and lifecycle rules below apply
+to **ClusterAgent** clusters unless otherwise stated. Aggregation mechanisms live
+in the [Cluster package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/controllermanager/cluster/README.md).
+
 ## Task 1: Find an Available Cluster
 
 1. Open **Clusters** in the platform console.
@@ -32,6 +48,11 @@ When creating a Job, the console offers **Online** and **Downgraded** clusters. 
 
 ![Cluster list](../images/ui/first-login-cluster-list.png)
 
+Archived Job restoration uses an asynchronous core operation rather than the active Job resume check.
+Restoration success means a new Job exists; the Job controller still enforces the candidate-node rules above
+when dispatching Tasks, so a restored Job may remain Pending without eligible nodes. See the
+[snapshot and restoration contract](../api/reference.md).
+
 ## Task 2: Check Cluster Capacity
 
 1. In cluster details, review total and offline Workers and running Jobs.
@@ -46,15 +67,32 @@ When creating a Job, the console offers **Online** and **Downgraded** clusters. 
 2. Confirm that it is online and schedulable.
 3. Review its access mode, operating system, architecture, and Agent version.
 4. Review CPU, memory, and GPU resource declarations. `capacity` is physical inventory; `allocatable` is the scheduler-declared amount after reservations; `used` is the sum of scheduled non-terminal Pod requests. The console labels these separately as **Allocatable**, **Scheduled allocation**, and **Scheduling available**; only `allocatable - used` is scheduling availability. These fields are not real-time hardware utilization.
-5. The console shows filesystem **monitored usage** as a separate observational value, never as scheduling capacity. Resource pressure is reported by the `ResourcePressure` Condition; the console does not infer pressure by thresholding monitoring samples.
+5. The console shows filesystem **monitored usage** as a separate observational value, never as scheduling capacity. Placement follows the `ResourcePressure` Condition alone. The disk reminder is a display-layer hint with a wider trigger: it appears when `ResourcePressure=True`, when the Agent reports `status.diskPressure=true`, or when monitored usage reaches 90%. The node detail page and the node column of a Job's Worker list apply that same rule, so a node reads the same on both pages; a reminder raised by the 90% sample alone does not change the Node's `Schedulable` decision.
 6. Check the Jobs and Workers already placed on the node. The node list task summary and the node detail Worker list both count Pods scheduled to the node that have not reached a terminal phase (`Succeeded` or `Failed`), so a Worker that is briefly `Pending` during startup or a restart still appears in both places.
 
 Use **Refresh** on the Nodes page to update the full filtered node list in place. During the request, the current rows remain visible under a dimmed loading mask with a centered spinner, while the surrounding page keeps its position.
 
 ![Node detail](../images/ui/first-login-node-detail.png)
 
-!!! note "Node categories"
-The platform groups Workers using RLark category labels for cloud, edge, and robot resources. A node enters the Worker view once it is managed by RLark (`rlark.io/enabled=true`); its Kubernetes role does not affect visibility, so an operator can manage a control-plane node and see it alongside the other Workers.
+### Node categories and visibility
+
+The console groups Workers using management descriptions and legacy category
+values. A node enters the Worker view once it is managed by RLark
+(`rlark.io/enabled=true`); its Kubernetes role does not affect visibility, so an
+operator can manage a control-plane node and see it alongside the other Workers.
+
+Console category readers can combine legacy sources and infer cloud from GPU
+resources. Their grouping is not the Gateway/Job effective-description resolver
+and does not establish placement eligibility. Confirm the observed capabilities
+and backend selector result before submitting a Job. Description keys and matching
+rules are in the [API reference](../api/reference.md#effective-descriptions-and-placement);
+administrator editing and explicit clearing are in [Node management](../admin-guide/nodes.md#editing-administrator-metadata).
+
+The resource picker submits selected management Node names as
+`kubernetes.io/hostname` selector values. They are not guaranteed to equal the
+observed native hostname labels. If they differ, verify and correct the submitted
+selector against `status.observedNodeLabels` before starting the Job; selecting a
+Worker in the console alone does not guarantee a match.
 
 ## Node State and Field Ownership
 

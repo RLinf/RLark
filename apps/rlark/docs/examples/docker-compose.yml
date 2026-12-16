@@ -41,11 +41,11 @@ services:
 
   # rlark-server - Agent WebSocket tunnel, cert signing, SSH, K8s API proxy
   rlark-server:
-    image: ${IMAGE:-rlark/rlark:latest}
+    image: ${CORE_IMAGE:-rlinf/rlark:latest}
     container_name: rlark-server
     restart: on-failure
     command:
-      - "/rlark-server"
+      - "/usr/local/bin/server"
       - "--kubeconfig=/etc/rlark/kubeconfig.yaml"
       - "--https-port=8443"
       - "--ssh-port=2222"
@@ -68,11 +68,11 @@ services:
 
   # rlark-gateway - User-facing REST API
   rlark-gateway:
-    image: ${IMAGE:-rlark/rlark:latest}
+    image: ${GATEWAY_IMAGE:-rlinf/rlark-gateway:latest}
     container_name: rlark-gateway
     restart: on-failure
+    entrypoint: ["/usr/local/bin/gateway"]
     command:
-      - "/rlark-gateway"
       - "--kubeconfig=/etc/rlark/kubeconfig.yaml"
       - "--addr=:8080"
       - "--server-address=https://rlark-server:8443"
@@ -89,13 +89,13 @@ services:
 
   # rlark-controller-manager - Job→Task, Domain→DomainPeer, IP allocation
   rlark-controller-manager:
-    image: ${IMAGE:-rlark/rlark:latest}
+    image: ${CORE_IMAGE:-rlinf/rlark:latest}
     container_name: rlark-controller-manager
     # The control-plane components depend on kcp, its CRDs, and each other, so
     # retry instead of staying exited when a dependency is not ready yet.
     restart: on-failure
     command:
-      - "/rlark-controller-manager"
+      - "/usr/local/bin/controller-manager"
       - "--kubeconfig=/etc/rlark/kubeconfig.yaml"
       - "--server-address=https://rlark-server:8443"
       - "--leader-election=false"

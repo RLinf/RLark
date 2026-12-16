@@ -20,6 +20,8 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 // Constants used by the package.
@@ -27,39 +29,16 @@ const (
 	AgentVersion      = "0.1.0"
 	HeartbeatInterval = 30 * time.Second
 
-	nodeCityAnnotation     = "rlark.io/city"
-	nodeGPUModelAnnotation = "rlark.io/gpu-model"
-	nodeDeviceAnnotation   = "rlark.io/device-model"
-	nodeLegacyModel        = "rlark.io/model"
-	nodeEnabledLabel       = "rlark.io/enabled"
-	nodeUnschedulableLabel = "rlark.io/unschedulable"
+	nodeEnabledLabel       = nodemetadata.Enabled
+	nodeUnschedulableLabel = nodemetadata.Unschedulable
 )
 
-// isManagementOwnedNodeAnnotation reports whether a Node annotation is authored
-// on the management plane. Categories live here so an administrator decision is
-// not overwritten by annotations found on the data-plane Kubernetes Node.
-func isManagementOwnedNodeAnnotation(key string) bool {
-	switch key {
-	case nodeCityAnnotation, nodeGPUModelAnnotation, nodeDeviceAnnotation, nodeLegacyModel,
-		rlarkv1alpha1.LabelNodeCategory,
-		rlarkv1alpha1.LabelNodeCategory + "-" + string(rlarkv1alpha1.NodeCategoryCloud),
-		rlarkv1alpha1.LabelNodeCategory + "-" + string(rlarkv1alpha1.NodeCategoryEdge),
-		rlarkv1alpha1.LabelNodeCategory + "-" + string(rlarkv1alpha1.NodeCategoryRobot):
-		return true
-	default:
-		return false
-	}
-}
-
-func mergeManagementAnnotations(management, discovered map[string]string) map[string]string {
-	merged := make(map[string]string, len(management)+len(discovered))
+func activeManagementAnnotations(management map[string]string) map[string]string {
+	merged := make(map[string]string, len(management))
 	for key, value := range management {
-		if !strings.HasPrefix(key, "rlark.io/") || isManagementOwnedNodeAnnotation(key) {
-			merged[key] = value
-		}
-	}
-	for key, value := range discovered {
-		if !isManagementOwnedNodeAnnotation(key) {
+		// Only this discovery lifecycle marker belongs to this writer. Legacy
+		// mixed metadata cannot be safely classified by prefix and is preserved.
+		if key != nodeStaleSinceAnnotation {
 			merged[key] = value
 		}
 	}
@@ -73,7 +52,12 @@ type pushNodeReconciler struct {
 
 // Reconcile reconciles the resource.
 func (r *pushNodeReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	logger := log.FromContext(ctx).WithValues("node", req.NamespacedName)
+	logger := log.FromContext(ctx).WithValues(
+		"controller", "node",
+		"resource", "Node",
+		"namespace", req.Namespace,
+		"name", req.Name,
+	)
 
 	var k8sNode corev1.Node
 	if err := r.c.LocalKubeClient.Get(ctx, types.NamespacedName{Name: req.Name}, &k8sNode); err != nil {
@@ -112,27 +96,17 @@ func (r *pushNodeReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 }
 
 func (r *pushNodeReconciler) buildRLarkNodeFromK8sNode(k8sNode *corev1.Node, pods []corev1.Pod) *rlarkv1alpha1.Node {
-	// ObservedNodeLabels is the full label set the agent reads from the local
-	// Kubernetes Node. This is the authoritative source of truth for what
-	// labels are actually on the data-plane node. metadata.labels on the
-	// management Node CR only receives RLark system labels from this
-	// reconciler; Gateway label edits are relayed directly to the data-plane
-	// Kubernetes Node and are not written here.
+	// The full native map belongs only in Status. Management metadata receives
+	// a finite discovery-owned index set, never a prefix-based import.
 	observedLabels := make(map[string]string, len(k8sNode.Labels)+1)
-	systemLabels := make(map[string]string)
 	for k, v := range k8sNode.Labels {
 		observedLabels[k] = v
-		if strings.HasPrefix(k, "rlark.io/") {
-			// rlark.io/ 系统标签仍同步到 metadata.labels，因为 controller-manager
-			// 和其他控制面组件通过 label selector 观察节点状态（如 enabled）。
-			systemLabels[k] = v
-		}
 	}
-	systemLabels[rlarkv1alpha1.LabelAgentType] = r.c.AgentType
+	systemLabels := nodemetadata.DiscoveryLabels(k8sNode.Labels, r.c.AgentType)
 
 	annotations := make(map[string]string)
 	for k, v := range k8sNode.Annotations {
-		if strings.HasPrefix(k, "rlark.io/") {
+		if k != nodeLabelsOwnerAnnotation && k != nodeAnnotationsOwnerAnnotation {
 			annotations[k] = v
 		}
 	}
@@ -141,22 +115,22 @@ func (r *pushNodeReconciler) buildRLarkNodeFromK8sNode(k8sNode *corev1.Node, pod
 	requested := requestedResourcesForNode(k8sNode.Name, pods)
 	return &rlarkv1alpha1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        k8sNode.Name,
-			Namespace:   r.c.ManagementNamespace,
-			Labels:      systemLabels,
-			Annotations: annotations,
+			Name:      k8sNode.Name,
+			Namespace: r.c.ManagementNamespace,
+			Labels:    systemLabels,
 		},
 		Status: rlarkv1alpha1.NodeStatus{
-			KubernetesNodeUID:  k8sNode.UID,
-			KubernetesReady:    kubernetesReady(k8sNode),
-			KubernetesCordoned: &cordoned,
-			DiskPressure:       diskPressure(k8sNode),
-			Capacity:           k8sNode.Status.Capacity,
-			Allocatable:        k8sNode.Status.Allocatable,
-			Used:               requested,
-			CapabilitySnapshot: capabilitySnapshot(k8sNode, r.c.AgentType, requested),
-			Addresses:          k8sNode.Status.Addresses,
-			ObservedNodeLabels: observedLabels,
+			KubernetesNodeUID:       k8sNode.UID,
+			KubernetesReady:         kubernetesReady(k8sNode),
+			KubernetesCordoned:      &cordoned,
+			DiskPressure:            diskPressure(k8sNode),
+			Capacity:                k8sNode.Status.Capacity,
+			Allocatable:             k8sNode.Status.Allocatable,
+			Used:                    requested,
+			CapabilitySnapshot:      capabilitySnapshot(k8sNode, r.c.AgentType, requested),
+			Addresses:               k8sNode.Status.Addresses,
+			ObservedNodeLabels:      observedLabels,
+			ObservedNodeAnnotations: annotations,
 			NodeInfo: rlarkv1alpha1.NodeInfo{
 				Architecture:    k8sNode.Status.NodeInfo.Architecture,
 				KernelVersion:   k8sNode.Status.NodeInfo.KernelVersion,
@@ -399,8 +373,22 @@ func addResourceList(target, values corev1.ResourceList) {
 }
 
 func (r *pushNodeReconciler) updateManagementNode(ctx context.Context, logger logr.Logger, desiredNode *rlarkv1alpha1.Node, storageCollected bool) (reconcile.Result, error) {
+	var clusters rlarkv1alpha1.ClusterList
+	if err := r.c.ManagementClient.List(ctx, &clusters); err != nil {
+		return reconcile.Result{}, fmt.Errorf("resolve discovery scope: %w", err)
+	}
+	scope, err := nodemetadata.ClusterForNamespace(clusters.Items, desiredNode.Namespace)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	// Scope comes from the authenticated management API, never native labels.
+	tenant.Inherit(scope, desiredNode)
+	if err := nodemetadata.ValidateKubernetesScope(desiredNode, scope); err != nil {
+		return reconcile.Result{}, err
+	}
+	desiredNode.Labels[rlarkv1alpha1.LabelClusterID] = scope.Name
 	var mgmtNode rlarkv1alpha1.Node
-	err := r.c.ManagementClient.Get(ctx, types.NamespacedName{Name: desiredNode.Name, Namespace: desiredNode.Namespace}, &mgmtNode)
+	err = r.c.ManagementClient.Get(ctx, types.NamespacedName{Name: desiredNode.Name, Namespace: desiredNode.Namespace}, &mgmtNode)
 	if err != nil && client.IgnoreNotFound(err) != nil {
 		logger.Error(err, "failed to get management Node")
 		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
@@ -415,16 +403,38 @@ func (r *pushNodeReconciler) updateManagementNode(ctx context.Context, logger lo
 		return reconcile.Result{RequeueAfter: HeartbeatInterval}, nil
 	}
 
-	// Annotations still merge (only rlark.io/ system annotations flow from
-	// k8s Node; management-owned annotations stay untouched). Labels: only
-	// rlark.io/ system labels are pushed from data plane to metadata.labels.
-	// Non-system labels (team.example/*, kubernetes.io/*) are observed through
-	// status.ObservedNodeLabels instead. Gateway label edits are relayed
-	// directly to the data-plane Kubernetes Node, so they are not written here.
-	mgmtNode.Annotations = mergeManagementAnnotations(mgmtNode.Annotations, desiredNode.Annotations)
+	if !mgmtNode.DeletionTimestamp.IsZero() {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, nil
+	}
+	if err := nodemetadata.ValidateKubernetesScope(&mgmtNode, scope); err != nil {
+		return reconcile.Result{}, err
+	}
+	// Preserve every other writer's fields. UID and version preconditions fence
+	// the patch against deletion/recreation and concurrent metadata edits.
+	beforeMetadata := mgmtNode.DeepCopy()
+	mgmtNode.Annotations = activeManagementAnnotations(mgmtNode.Annotations)
 	mgmtNode.Labels = mergeSystemLabels(mgmtNode.Labels, desiredNode.Labels)
-	if err := r.c.ManagementClient.Update(ctx, &mgmtNode); err != nil {
-		logger.Error(err, "failed to update management Node spec")
+	mgmtNode.Labels[rlarkv1alpha1.LabelClusterID] = scope.Name
+	metadataPatch := client.MergeFromWithOptions(beforeMetadata, client.MergeFromWithOptimisticLock{})
+	metadataData, err := metadataPatch.Data(&mgmtNode)
+	if err != nil {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
+	}
+	var metadataBody map[string]any
+	if err := json.Unmarshal(metadataData, &metadataBody); err != nil {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
+	}
+	metadata, ok := metadataBody["metadata"].(map[string]any)
+	if !ok {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, fmt.Errorf("node discovery patch has no metadata preconditions")
+	}
+	metadata["uid"] = mgmtNode.UID
+	metadataData, err = json.Marshal(metadataBody)
+	if err != nil {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
+	}
+	if err := r.c.ManagementClient.Patch(ctx, &mgmtNode, client.RawPatch(types.MergePatchType, metadataData)); err != nil {
+		logger.Error(err, "failed to patch management Node discovery metadata")
 		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
 	}
 
@@ -444,11 +454,57 @@ func (r *pushNodeReconciler) updateManagementNode(ctx context.Context, logger lo
 	mgmtNode.Status.Used = desiredNode.Status.Used
 	mgmtNode.Status.CapabilitySnapshot = desiredNode.Status.CapabilitySnapshot
 	mgmtNode.Status.ObservedNodeLabels = desiredNode.Status.ObservedNodeLabels
+	mgmtNode.Status.ObservedNodeAnnotations = desiredNode.Status.ObservedNodeAnnotations
 	mgmtNode.Status.ActiveWorkloads = desiredNode.Status.ActiveWorkloads
 	if storageCollected {
 		mgmtNode.Status.Storage = desiredNode.Status.Storage
 	}
-	if err := r.c.ManagementClient.Status().Patch(ctx, &mgmtNode, client.MergeFrom(beforeStatus)); err != nil {
+	// Use an explicit replacement for annotations so observed-empty remains {},
+	// rather than disappearing through omitempty or retaining removed map keys.
+	statusPatch := client.MergeFromWithOptions(beforeStatus, client.MergeFromWithOptimisticLock{})
+	data, err := statusPatch.Data(&mgmtNode)
+	if err != nil {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
+	}
+	var body map[string]any
+	if err := json.Unmarshal(data, &body); err != nil {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
+	}
+	metadata, ok = body["metadata"].(map[string]any)
+	if !ok {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, fmt.Errorf("node observation patch has no metadata preconditions")
+	}
+	metadata["uid"] = mgmtNode.UID
+	status, _ := body["status"].(map[string]any)
+	if status == nil {
+		status = map[string]any{}
+		body["status"] = status
+	}
+	annotations := make(map[string]any, len(desiredNode.Status.ObservedNodeAnnotations))
+	for key, value := range desiredNode.Status.ObservedNodeAnnotations {
+		annotations[key] = value
+	}
+	for key := range beforeStatus.Status.ObservedNodeAnnotations {
+		if _, exists := desiredNode.Status.ObservedNodeAnnotations[key]; !exists {
+			annotations[key] = nil
+		}
+	}
+	status["observedNodeAnnotations"] = annotations
+	labels := make(map[string]any, len(desiredNode.Status.ObservedNodeLabels))
+	for key, value := range desiredNode.Status.ObservedNodeLabels {
+		labels[key] = value
+	}
+	for key := range beforeStatus.Status.ObservedNodeLabels {
+		if _, exists := desiredNode.Status.ObservedNodeLabels[key]; !exists {
+			labels[key] = nil
+		}
+	}
+	status["observedNodeLabels"] = labels
+	data, err = json.Marshal(body)
+	if err != nil {
+		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
+	}
+	if err := r.c.ManagementClient.Status().Patch(ctx, &mgmtNode, client.RawPatch(types.MergePatchType, data)); err != nil {
 		logger.Error(err, "patch management Node status")
 		return reconcile.Result{RequeueAfter: HeartbeatInterval}, err
 	}
@@ -457,19 +513,7 @@ func (r *pushNodeReconciler) updateManagementNode(ctx context.Context, logger lo
 	return reconcile.Result{RequeueAfter: HeartbeatInterval}, nil
 }
 
-// mergeSystemLabels pushes rlark.io/ system labels from the data plane to the
-// management CR while preserving any other labels already present on
-// metadata.labels. RLark does not treat those preserved labels as the
-// data-plane label set; status.ObservedNodeLabels is authoritative.
+// mergeSystemLabels updates only discovery-owned keys and preserves legacy data.
 func mergeSystemLabels(managed, observed map[string]string) map[string]string {
-	result := make(map[string]string, len(managed)+len(observed))
-	for k, v := range managed {
-		result[k] = v
-	}
-	for k, v := range observed {
-		if strings.HasPrefix(k, "rlark.io/") {
-			result[k] = v
-		}
-	}
-	return result
+	return nodemetadata.MergeDiscoveryLabels(managed, observed)
 }

@@ -1,6 +1,6 @@
 // Package persistence 提供统一的资源持久化存储抽象。
 //
-// Syncer（保存资源状态）和 Gateway（查询/恢复/删除）共用同一个 Backend 接口，
+// Core Syncer uses Backend for resource snapshots. Gateway uses core service contracts,
 // 支持 PostgreSQL（生产）和 Secret（测试）两种实现。
 package persistence
 
@@ -24,7 +24,7 @@ type ListResult struct {
 }
 
 // Backend 定义持久化存储接口。
-// Syncer 用 Save（保存状态），Gateway 用 Load/List/Delete（查询/恢复/删除）。
+// Core sync uses Save; query/restore services own their read and operation contracts.
 type Backend interface {
 	// Save 保存资源状态（由 Syncer 的 Handler 生成 ResourceModel）。
 	Save(ctx context.Context, m db.ResourceModel) error

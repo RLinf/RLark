@@ -1,6 +1,10 @@
 import type { Job, JobTag, JobType, MountType, Phase } from "../data";
-import type { CRDJob, CRDJobTask, CRDVolume, CRDWorkflow } from "../crdModels";
-import { JOB_TYPE_LABEL } from "./job.js";
+import type { CRDJob, CRDJobTask, CRDVolume } from "../crdModels";
+import {
+  JOB_TYPE_LABEL,
+  PLACEMENT_MODES_ANNOTATION,
+  parsePlacementModes,
+} from "./job.js";
 
 // 生成稳定的 tag id：用 key:value 组合哈希，保证同一 CRD 多次转换得到相同 id。
 function tagId(key: string, value: string): string {
@@ -18,6 +22,32 @@ function tagId(key: string, value: string): string {
 function storageGi(quantity?: string | number): number {
   const match = String(quantity ?? "").match(/^(\d+)(?:Gi)?$/);
   return match ? Number(match[1]) : 10;
+}
+
+/** Prefix of a parent name label value that holds a digest instead of a name. */
+const PARENT_LABEL_DIGEST_PREFIX = "sha256.";
+
+/**
+ * Reads the parent object name that a controller recorded alongside the given
+ * name label. Controllers write a digest into the label itself so that an
+ * over-long parent name cannot block the child, and the readable name into the
+ * matching `<label>-name` annotation. Objects written before the digest existed
+ * still carry the verbatim name in the label. A digest is never a name, so it
+ * is reported as missing rather than shown or resolved.
+ */
+export function parentNameFromLabel(
+  meta:
+    | {
+        labels?: Record<string, string>;
+        annotations?: Record<string, string>;
+      }
+    | undefined,
+  label: string,
+): string {
+  const annotated = meta?.annotations?.[`${label}-name`];
+  if (annotated) return annotated;
+  const labelled = meta?.labels?.[label] ?? "";
+  return labelled.startsWith(PARENT_LABEL_DIGEST_PREFIX) ? "" : labelled;
 }
 
 type JobMount = {
@@ -187,6 +217,8 @@ export function crdToJob(crd: CRDJob): Job {
       ...(sharedMemorySize ? { advanced: { sharedMemorySize } } : {}),
     };
   });
+  const runtimeMode =
+    tasks.length > 0 ? runtimeModeFromCarrier(tasks[0]) : undefined;
   const env =
     container?.env
       ?.filter((e) => e.name !== "RLARK_TASK_ROLE")
@@ -198,6 +230,7 @@ export function crdToJob(crd: CRDJob): Job {
   return {
     id: crd.metadata?.name ?? "",
     name: crd.metadata?.name ?? "",
+    uid: crd.metadata?.uid ?? "",
     displayName,
     type: readJobType(crd, tasks),
     phase,
@@ -234,6 +267,9 @@ export function crdToJob(crd: CRDJob): Job {
     stopped: crd.spec?.suspended ?? false,
     domain: crd.spec?.domain ?? "",
     sshPublicKey: crd.spec?.sshPublicKey ?? "",
+    placementModes: parsePlacementModes(
+      crd.metadata?.annotations?.[PLACEMENT_MODES_ANNOTATION],
+    ),
     tags:
       crd.spec?.tags && crd.spec.tags.length > 0
         ? crd.spec.tags.flatMap((tag) =>
@@ -245,6 +281,7 @@ export function crdToJob(crd: CRDJob): Job {
           )
         : [],
     resources,
+    ...(runtimeMode ? { runtimeMode } : {}),
     taskStatuses: allTaskStatuses.map((status) => ({
       name: status.name ?? "",
       phase: status.phase ?? "Pending",
@@ -274,32 +311,31 @@ export function mapRoleToJobType(tasks: CRDJobTask[]): JobType {
   return "Custom";
 }
 
-export function crdToWorkflow(crd: CRDWorkflow) {
-  const jobs = crd.status?.jobs ?? [];
-  const running = jobs.filter((j) => j.phase === "Running").length;
-  const phase = crd.metadata?.deletionTimestamp
-    ? "Deleting"
-    : crd.spec?.suspended &&
-        (crd.status?.phase === "Pending" || crd.status?.phase === "Running")
-      ? "Stopping"
-      : (crd.status?.phase ?? "Pending");
-  return {
-    name: crd.metadata?.name ?? "",
-    phase: phase as Phase,
-    jobCount: crd.spec?.jobTemplates?.length ?? 0,
-    runningJobs: running,
-    created: crd.metadata?.creationTimestamp ?? "—",
-    templates: crd.spec?.jobTemplates ?? [],
-    jobStatuses: jobs,
-    stopped: crd.spec?.suspended ?? false,
-  };
-}
-
 function carrierReplicas(task: CRDJobTask): number {
   const parameters = task.workload.carrier.parameters;
   if (!parameters || typeof parameters !== "object") return 1;
-  const replicas = Number((parameters as { replicas?: unknown }).replicas);
-  return Number.isFinite(replicas) ? replicas : 1;
+  const counts = parameters as { replicas?: unknown; completions?: unknown };
+  const replicas =
+    task.workload.carrier.type === "rlinf.io/kubernetes-batchjob"
+      ? counts.completions
+      : counts.replicas;
+  return typeof replicas === "number" &&
+    Number.isInteger(replicas) &&
+    replicas >= 0 &&
+    replicas <= 2147483647
+    ? replicas
+    : 1;
+}
+
+function runtimeModeFromCarrier(task: CRDJobTask): string | undefined {
+  const carrierType = task.workload.carrier.type;
+  if (carrierType === "rlinf.io/kubernetes-batchjob") {
+    return "ephemeral";
+  }
+  if (carrierType === "rlinf.io/kubernetes-statefulset") {
+    return "persistent";
+  }
+  return undefined;
 }
 
 function rayScript(

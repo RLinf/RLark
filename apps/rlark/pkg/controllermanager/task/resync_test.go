@@ -93,6 +93,23 @@ func TestDefaultResyncOptionsAreBounded(t *testing.T) {
 	}
 }
 
+func TestResyncRepairsNonPendingUniversalPodTasks(t *testing.T) {
+	docker := mkResyncTask("docker", rlarkv1alpha1.TaskPhaseRunning)
+	docker.Spec.Runtime.Kind = "Docker"
+	kubernetes := mkResyncTask("kubernetes", rlarkv1alpha1.TaskPhaseRunning)
+	kubernetes.Spec.Runtime.Kind = "Kubernetes"
+	reader := &stubReader{pages: []rlarkv1alpha1.TaskList{{Items: []rlarkv1alpha1.Task{docker, kubernetes}}}}
+	events := make(chan event.GenericEvent, 2)
+	r := newResync(reader, events, DefaultResyncOptions())
+	if err := r.scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	keys := drain(events)
+	if len(keys) != 1 || keys[0] != "rlark-system/docker" {
+		t.Fatalf("incorrect repair scope: %v", keys)
+	}
+}
+
 func TestNewResyncNormalizesPageSize(t *testing.T) {
 	events := make(chan event.GenericEvent, 1)
 	for _, pageSize := range []int64{0, -5} {

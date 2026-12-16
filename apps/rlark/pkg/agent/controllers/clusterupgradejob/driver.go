@@ -64,7 +64,7 @@ const (
 
 // ClusterState represents the current version and config of a data-plane cluster.
 type ClusterState struct {
-	// Image is the currently deployed rlark-upgrade image tag.
+	// Image is the currently deployed administration/upgrade-worker image reference.
 	Image string
 	// DeployConfig is the full deploy-config YAML captured at last upgrade time.
 	DeployConfig string

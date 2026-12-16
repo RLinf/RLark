@@ -21,7 +21,9 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
@@ -379,6 +381,9 @@ func nodeSchedulingPredicate() predicate.Predicate {
 			// would reconcile against a stale condition before the Node Controller
 			// refreshes it.
 			return nodeReadyForScheduling(oldNode.Status.Conditions) != nodeReadyForScheduling(newNode.Status.Conditions) ||
+				nodemetadata.DescriptionChanged(oldNode, newNode) ||
+				oldNode.Status.KubernetesNodeUID != newNode.Status.KubernetesNodeUID ||
+				tenant.IDOf(oldNode) != tenant.IDOf(newNode) ||
 				!reflect.DeepEqual(oldNode.Status.CapabilitySnapshot, newNode.Status.CapabilitySnapshot) ||
 				!reflect.DeepEqual(oldNode.Status.ObservedNodeLabels, newNode.Status.ObservedNodeLabels) ||
 				!reflect.DeepEqual(oldNode.DeletionTimestamp, newNode.DeletionTimestamp)
@@ -398,6 +403,9 @@ func clusterSchedulingPredicate() predicate.Predicate {
 				return true
 			}
 			return oldCluster.Spec.Cordoned != newCluster.Spec.Cordoned ||
+				oldCluster.Spec.AgentNamespace != newCluster.Spec.AgentNamespace ||
+				oldCluster.Spec.EffectiveManagementMode() != newCluster.Spec.EffectiveManagementMode() ||
+				tenant.IDOf(oldCluster) != tenant.IDOf(newCluster) ||
 				oldCluster.Spec.Draining != newCluster.Spec.Draining ||
 				oldCluster.Spec.Delisted != newCluster.Spec.Delisted ||
 				oldCluster.Status.Phase != newCluster.Status.Phase ||

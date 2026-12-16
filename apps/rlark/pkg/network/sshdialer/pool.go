@@ -43,7 +43,7 @@ func (d *DialerManager) getOrCreate(info DomainInfo) *domainEntry {
 		clients := append([]*pooledSSHClient(nil), entry.clients...)
 		entry.mu.Unlock()
 		for _, client := range clients {
-			entry.drain(client, "domain-config-changed", d.cfg.KeepaliveDrainGrace)
+			entry.drain(client, ReasonClientConfigChanged, d.cfg.KeepaliveDrainGrace)
 		}
 		return entry
 	}
@@ -65,9 +65,11 @@ func (entry *domainEntry) borrow(ctx context.Context, d *DialerManager) (*pooled
 		client := entry.borrowCandidateLocked()
 		if client != nil {
 			client.active++
+			m.incChannel(entry.id)
 			client.touch()
 			entry.touch()
 			if d != nil && client.active >= d.cfg.MaxChannelsPerConnection && len(entry.clients) < d.cfg.MaxConnectionsPerDomain && !entry.reconnecting {
+				m.incTransportReconnect(entry.id, ReasonChannelOverflow)
 				entry.startReconnectLocked(d)
 			}
 			entry.mu.Unlock()
@@ -167,11 +169,13 @@ func (entry *domainEntry) release(client *pooledSSHClient) {
 	entry.mu.Lock()
 	if client.active > 0 {
 		client.active--
+		m.decChannel(entry.id)
 	}
 	client.touch()
 	entry.touch()
 	if client.draining && client.active == 0 {
 		entry.removeLocked(client)
+		m.decTransportOpen(entry.id)
 		client.close()
 	}
 	entry.mu.Unlock()
@@ -194,6 +198,7 @@ func (entry *domainEntry) reconnect(ctx context.Context, d *DialerManager, info 
 	}
 
 	var client *pooledSSHClient
+	startAt := time.Now()
 	if err == nil {
 		var sshClientErr error
 		sshClient, dialErr := d.dialSSHWithMergedCtx(ctx, info)
@@ -204,19 +209,23 @@ func (entry *domainEntry) reconnect(ctx context.Context, d *DialerManager, info 
 			client.generation = generation
 		}
 	}
+	elapsed := time.Since(startAt).Seconds()
 
 	entry.mu.Lock()
 	stale := generation != entry.generation
+	status := "error"
 	if client != nil && !stale && !d.closed.Load() {
 		entry.clients = append(entry.clients, client)
 		entry.reconnectBackoff = 0
 		entry.lastReconnectErr = nil
+		status = "success"
 	} else {
 		if client != nil {
 			client.close()
 		}
 		if stale {
 			err = nil
+			status = "stale"
 		} else if !errors.Is(err, ErrClosed) {
 			entry.reconnectBackoff = nextBackoff(entry.reconnectBackoff, entry.initialBackoff, entry.maxBackoff)
 		}
@@ -227,6 +236,15 @@ func (entry *domainEntry) reconnect(ctx context.Context, d *DialerManager, info 
 	ch := entry.reconnectCh
 	entry.reconnectCh = nil
 	entry.mu.Unlock()
+
+	// Record establish outcome and duration.
+	if status == "success" || status == "error" {
+		m.incTransportEstablish(entry.id, status, elapsed)
+	}
+	if status == "success" {
+		m.incTransportOpen(entry.id)
+	}
+
 	if ch != nil {
 		close(ch)
 	}
@@ -270,6 +288,8 @@ func (entry *domainEntry) abort(client *pooledSSHClient, reason string) {
 		"idleFor", time.Since(client.lastUsed()).Round(time.Second),
 	)
 	entry.removeLocked(client)
+	m.decTransportOpen(entry.id)
+	m.incTransportReconnect(entry.id, reason)
 	client.close()
 }
 
@@ -288,6 +308,8 @@ func (entry *domainEntry) drain(client *pooledSSHClient, reason string, grace ti
 	)
 	if client.active == 0 {
 		entry.removeLocked(client)
+		m.decTransportOpen(entry.id)
+		m.incTransportReconnect(entry.id, reason)
 		client.close()
 		entry.mu.Unlock()
 		return
@@ -300,6 +322,8 @@ func (entry *domainEntry) drain(client *pooledSSHClient, reason string, grace ti
 		defer entry.mu.Unlock()
 		if entry.containsLocked(client) {
 			entry.removeLocked(client)
+			m.decTransportOpen(entry.id)
+			m.incTransportReconnect(entry.id, reason)
 			client.close()
 		}
 	})

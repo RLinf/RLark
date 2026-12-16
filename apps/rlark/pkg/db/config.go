@@ -3,6 +3,9 @@ package db
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"time"
 
 	"go.yaml.in/yaml/v2"
@@ -15,6 +18,7 @@ type Config struct {
 	Database string `json:"database" yaml:"database"`
 	User     string `json:"user" yaml:"user"`
 	Password string `json:"password" yaml:"password"`
+	SSLMode  string `json:"sslMode" yaml:"sslMode"`
 
 	MaxOpenConns    int           `json:"maxOpenConns" yaml:"maxOpenConns"`
 	MaxIdleConns    int           `json:"maxIdleConns" yaml:"maxIdleConns"`
@@ -41,18 +45,18 @@ func DefaultConfig() Config {
 
 // DSN returns the PostgreSQL DSN string used by pgdriver.
 func (c Config) DSN() string {
-	return fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=disable",
-		c.User, c.Password, c.Host, c.Port, c.Database,
-	)
+	mode := c.SSLMode
+	if mode == "" {
+		mode = "disable"
+	}
+	return c.DSNWithSSL(mode)
 }
 
 // DSNWithSSL returns the DSN with configurable SSL mode.
 func (c Config) DSNWithSSL(sslmode string) string {
-	return fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		c.User, c.Password, c.Host, c.Port, c.Database, sslmode,
-	)
+	u := url.URL{Scheme: "postgres", User: url.UserPassword(c.User, c.Password), Host: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), Path: "/" + c.Database}
+	u.RawQuery = url.Values{"sslmode": {sslmode}}.Encode()
+	return u.String()
 }
 
 // UnmarshalConfig unmarshals the config.

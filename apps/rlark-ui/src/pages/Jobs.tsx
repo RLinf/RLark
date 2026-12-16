@@ -44,12 +44,20 @@ import type { Copy as CopyType } from "../i18n";
 import type { CRDNode, NodeEventEntry } from "../types";
 import type { CRDTask } from "../crdModels";
 import { useAutoRefresh } from "../hooks";
+import { logger } from "../logger";
 import { copyText } from "../utils/clipboard";
 import { crdToJob, describeVolumeSource } from "../utils/crd";
 import { effectiveJobPhase, type JobDisplayPhase } from "../utils/jobPhase";
 import { formatChinaDateTime } from "../utils/time";
 import { resolveSSHKeyOwners, type SSHUserKey } from "../utils/sshKeys";
 import { isDiskUsageWarning } from "../utils/nodeResources";
+import {
+  type DomainAvailability,
+  type NamedObject,
+  isDomainMissing,
+  nextDomainAvailability,
+  NONE_DOMAIN_AVAILABILITY,
+} from "../utils/domainAvailability";
 import { pullProgressLabel } from "../utils/pullProgress";
 import { overlayContainer } from "../utils/overlayContainer";
 import {
@@ -59,8 +67,10 @@ import {
   workerEventTime,
 } from "../utils/workerEvents";
 import {
+  getNodeRank,
   isValidJobDisplayName,
   JOB_DISPLAY_NAME_MAX_LENGTH,
+  POD_INSTANCE_INDEX_LABEL,
 } from "../utils/job";
 import {
   ColumnFilterButton,
@@ -1800,7 +1810,9 @@ export function JobDetailPage({
 
   const { refresh: refreshTasks } = useAutoRefresh(
     async () => {
-      const labelSelector = `rlinf.io/job=${job.name}`;
+      // Tasks carry their Job name only as a digest label, so select by the
+      // Job UID label instead of trying to rebuild the digest in the browser.
+      const labelSelector = `rlinf.io/job-uid=${job.uid}`;
       const items = await tasksApi.list({ labelSelector });
       const nodeMap: Record<string, string> = {};
       const clusterMap: Record<string, string> = {};
@@ -1885,14 +1897,17 @@ export function JobDetailPage({
       setNodeDeviceModelMap(deviceModelMap);
     },
     10000,
-    [job.name],
+    [job.uid],
   );
 
-  const workerTaskNames = job.taskStatuses.map((ts) => {
-    const childTaskName = ts.name.toLowerCase().replace(/\s+/g, "-");
-    return `${job.name}-${childTaskName}`.toLowerCase().replace(/\s+/g, "-");
-  });
-  const workerTaskNamesKey = workerTaskNames.join(",");
+  // Pods carry their Task name only as a digest label, so select by the Task
+  // UID label. The UIDs come from the Task list fetched above instead of being
+  // rebuilt from the Job name and the template names.
+  const workerTaskUIDs = tasks
+    .map((item) => item.metadata?.uid ?? "")
+    .filter(Boolean)
+    .sort();
+  const workerTaskUIDsKey = workerTaskUIDs.join(",");
 
   const handleWorkerRefresh = async () => {
     if (workerRefreshing) return;
@@ -1902,7 +1917,7 @@ export function JobDetailPage({
   };
 
   useEffect(() => {
-    if (!workerTaskNamesKey) {
+    if (!workerTaskUIDsKey) {
       setPods([]);
       setDomainIPMap({});
       setWorkerRefreshing(false);
@@ -1910,7 +1925,7 @@ export function JobDetailPage({
     }
     let cancelled = false;
     setWorkerRefreshing(true);
-    const labelSelector = `rlark.io/task-name in (${workerTaskNamesKey})`;
+    const labelSelector = `rlark.io/task-uid in (${workerTaskUIDsKey})`;
 
     const domainsPromise = domainsApi.list();
     const podsPromise = podsApi.list({ labelSelector });
@@ -1932,6 +1947,7 @@ export function JobDetailPage({
             node: item.status?.node ?? "",
             ip: item.status?.ip ?? "",
             message: item.status?.message ?? "",
+            instanceIndex: item.metadata?.labels?.[POD_INSTANCE_INDEX_LABEL],
           };
           // The control plane can briefly return duplicate/history Pod CRs for
           // one runtime Worker. Keep one row per actual Pod identity.
@@ -1961,7 +1977,7 @@ export function JobDetailPage({
     return () => {
       cancelled = true;
     };
-  }, [workerTaskNamesKey, workerRefreshKey]);
+  }, [workerTaskUIDsKey, workerRefreshKey]);
 
   const pendingPodNames = useMemo(
     () =>
@@ -2200,7 +2216,9 @@ export function JobDetailPage({
       }
     } catch (e) {
       // 静默失败，不影响日志查询主流程
-      console.error("failed to fetch log workers:", e);
+      logger.error("failed to fetch log workers", {
+        error: e instanceof Error ? e.message : String(e),
+      });
     }
   };
 
@@ -3559,8 +3577,48 @@ function JobPublicOverview({
     return () => controller.abort();
   }, [job.sshPublicKey]);
 
+  // 任务引用的网络域可能在任务创建之后被删除，也可能在删除后被同名重建。Domain
+  // 是网络域 IP 分配的入口：域对象不存在时控制器不会再为该任务的 Pod 分配网络域
+  // IP，而 Pod 本身仍能正常启动，界面上没有任何报错。Job 自身的刷新不会改变域名，
+  // 所以这里按周期重新比对现存的 Domain，让删除后出现告警、同名恢复后告警消失，
+  // 首次查询失败也能在下一轮自动纠正，并引导用户通过「编辑后重启」重新落到现存
+  // 的网络域上。
+  const [domainAvailability, setDomainAvailability] =
+    useState<DomainAvailability>(NONE_DOMAIN_AVAILABILITY);
+
+  useAutoRefresh(
+    async () => {
+      const domainName = (job.domain ?? "").trim();
+      if (!domainName) {
+        setDomainAvailability(NONE_DOMAIN_AVAILABILITY);
+        return;
+      }
+      let domains: NamedObject[] | null = null;
+      try {
+        domains = await domainsApi.list();
+      } catch {
+        // 查询失败无法证明网络域已被删除，保留上一轮结论，下一轮再校准。
+        domains = null;
+      }
+      setDomainAvailability((previous) =>
+        nextDomainAvailability(previous, domainName, domains),
+      );
+    },
+    10000,
+    [job.domain],
+  );
+
+  const domainMissing = isDomainMissing(domainAvailability, job.domain);
+
   const resolvedSSHKeys = resolveSSHKeyOwners(job.sshPublicKey, sshKeys);
-  const baseConfigRows = [
+  const baseConfigRows: Array<{
+    label: string;
+    value: string;
+    fullValue?: string;
+    className?: string;
+    warning?: string;
+    warningAction?: { label: string; onClick: () => void };
+  }> = [
     {
       label: zh ? "Worker 数量" : "Worker count",
       value: `${runningWorkerCount} / ${totalWorkers}`,
@@ -3578,6 +3636,17 @@ function JobPublicOverview({
       value: job.domain || (zh ? "未配置" : "Not configured"),
       fullValue: job.domain,
       className: job.domain ? "public-config-truncated-value" : undefined,
+      warning: domainMissing
+        ? zh
+          ? "该网络域已被删除，任务不会再获得网络域 IP，跨集群网络不可用。请通过「编辑后重启」重新分配网络域。"
+          : "This network domain was deleted. The job no longer receives a network domain IP and cross-cluster networking is unavailable. Use \u201cEdit and restart\u201d to assign an existing domain."
+        : undefined,
+      warningAction: domainMissing
+        ? {
+            label: zh ? "编辑后重启" : "Edit and restart",
+            onClick: lifecycleActions.onRestart,
+          }
+        : undefined,
     },
     {
       label: "TensorBoard",
@@ -3673,11 +3742,35 @@ function JobPublicOverview({
                 <div key={row.label}>
                   <span>{row.label}</span>
                   <code
-                    className={row.className}
-                    title={row.fullValue || row.value}
+                    className={
+                      row.warning
+                        ? `${row.className ?? ""} public-config-value-invalid`.trim()
+                        : row.className
+                    }
+                    title={row.warning || row.fullValue || row.value}
                   >
                     {row.value}
+                    {row.warning && (
+                      <AlertTriangle
+                        className="public-config-value-warning-icon"
+                        aria-hidden="true"
+                      />
+                    )}
                   </code>
+                  {row.warning && (
+                    <p className="public-config-value-warning" role="alert">
+                      {row.warning}
+                      {row.warningAction && (
+                        <button
+                          type="button"
+                          className="public-config-value-warning-action"
+                          onClick={row.warningAction.onClick}
+                        >
+                          {row.warningAction.label}
+                        </button>
+                      )}
+                    </p>
+                  )}
                 </div>
               ))}
               <div className="public-ssh-keys-row">
@@ -4182,6 +4275,30 @@ function RoleRuntimeConfig({
                 empty={zh ? "未配置高级配置" : "No advanced settings"}
               />
             )}
+            <RoleRuntimeDataTable
+              className="role-runtime-mode-table"
+              title={zh ? "运行模式" : "Runtime Mode"}
+              headers={[zh ? "模式" : "Mode", zh ? "说明" : "Description"]}
+              rows={[
+                [
+                  job.runtimeMode === "ephemeral"
+                    ? zh
+                      ? "一次性任务"
+                      : "Ephemeral Task"
+                    : zh
+                      ? "常驻任务"
+                      : "Persistent Task",
+                  job.runtimeMode === "ephemeral"
+                    ? zh
+                      ? "任务运行完脚本后自动退出"
+                      : "Task exits after script completion"
+                    : zh
+                      ? "任务启动后一直运行，直到手动停止"
+                      : "Task runs until manually stopped",
+                ],
+              ]}
+              empty={zh ? "未配置运行模式" : "No runtime mode configured"}
+            />
           </div>
         </div>
       )}
@@ -5131,38 +5248,6 @@ function WorkerTableRow({
     domainIPMap[`${pod?.namespace}/${pod?.podNamespace}/${pod?.podName}`] ??
     "—";
 
-  // 获取节点 RANK：优先从环境变量 RLINF_NODE_RANK 获取，否则从 task 的 ray-node-rank-start annotation 加上 worker index 计算
-  const getNodeRank = (worker: WorkerItem, pods: PodInfo[]) => {
-    const pod = pods[0];
-    if (!pod) return "—";
-
-    // 方式一：从环境变量获取
-    const envRank = pod.env?.find((e) => e.name === "RLINF_NODE_RANK")?.value;
-    if (envRank) return envRank;
-
-    // 方式二：从 task 的 annotation 计算
-    // 从 worker 名称中提取 task 名称（去掉 -0, -1, -2 等后缀）
-    const taskNameMatch = worker.name.match(/^(.+)-(\d+)$/);
-    if (taskNameMatch) {
-      const taskName = taskNameMatch[1];
-      const index = parseInt(taskNameMatch[2], 10);
-
-      // 从 tasks 列表中查找对应的 task
-      const task = tasks.find((t) => t.metadata?.name === taskName);
-      if (task?.metadata?.annotations?.["rlark.io/ray-node-rank-start"]) {
-        const startRank = parseInt(
-          task.metadata.annotations["rlark.io/ray-node-rank-start"],
-          10,
-        );
-        if (!isNaN(startRank)) {
-          return String(startRank + index);
-        }
-      }
-    }
-
-    return "—";
-  };
-
   return (
     <>
       <tr>
@@ -5263,7 +5348,7 @@ function WorkerTableRow({
           </span>
         </td>
         <td>
-          <span className="node-rank-chip">{getNodeRank(worker, pods)}</span>
+          <span className="node-rank-chip">{getNodeRank(pod, tasks)}</span>
         </td>
         <td>
           <code className="inline-code">{pod?.ip || "—"}</code>

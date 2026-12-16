@@ -16,10 +16,11 @@ import (
 const clusterRole = "smoke"
 
 type Input struct {
-	RLarkImage string
-	UIImage    string
-	RLarkadm   string
-	Timeout    time.Duration
+	RLarkImage   string
+	GatewayImage string
+	UIImage      string
+	RLarkadm     string
+	Timeout      time.Duration
 }
 
 type Environment struct {
@@ -29,19 +30,20 @@ type Environment struct {
 
 func LoadInput(config shared.Config) (Input, error) {
 	input := Input{
-		RLarkImage: os.Getenv("RLARK_SMOKE_IMAGE"),
-		UIImage:    os.Getenv("RLARK_SMOKE_UI_IMAGE"),
-		RLarkadm:   shared.EnvOrDefault("RLARK_SMOKE_RLARKADM", filepath.Join(config.RepoRoot, "apps", "rlark", "bin", "rlarkadm")),
+		RLarkImage:   os.Getenv("RLARK_SMOKE_IMAGE"),
+		GatewayImage: os.Getenv("RLARK_SMOKE_GATEWAY_IMAGE"),
+		UIImage:      os.Getenv("RLARK_SMOKE_UI_IMAGE"),
+		RLarkadm:     shared.EnvOrDefault("RLARK_SMOKE_RLARKADM", filepath.Join(config.RepoRoot, "apps", "rlark", "bin", "rlarkadm")),
 	}
 	timeout, err := shared.DurationEnv("RLARK_SMOKE_TIMEOUT", 20*time.Minute)
 	if err != nil {
 		return Input{}, err
 	}
 	input.Timeout = timeout
-	if input.RLarkImage == "" || input.UIImage == "" {
-		return Input{}, fmt.Errorf("RLARK_SMOKE_IMAGE and RLARK_SMOKE_UI_IMAGE are required")
+	if input.RLarkImage == "" || input.GatewayImage == "" || input.UIImage == "" {
+		return Input{}, fmt.Errorf("RLARK_SMOKE_IMAGE, RLARK_SMOKE_GATEWAY_IMAGE and RLARK_SMOKE_UI_IMAGE are required")
 	}
-	if !immutableImage(input.RLarkImage) || !immutableImage(input.UIImage) {
+	if !immutableImage(input.RLarkImage) || !immutableImage(input.GatewayImage) || !immutableImage(input.UIImage) {
 		return Input{}, fmt.Errorf("smoke images must use a digest or an immutable non-latest tag")
 	}
 	return input, nil
@@ -60,7 +62,7 @@ func Scenario(input Input, config rlarkframework.Config, command shared.CommandR
 			} else if info.Mode()&0o111 == 0 {
 				return fmt.Errorf("rlarkadm %q is not executable", input.RLarkadm)
 			}
-			for _, image := range []string{input.RLarkImage, input.UIImage} {
+			for _, image := range []string{input.RLarkImage, input.GatewayImage, input.UIImage, rlarkframework.PostgreSQLImage()} {
 				if _, err := command.Run(ctx, "docker", "image", "inspect", image); err != nil {
 					return fmt.Errorf("required local image %q is unavailable: %w", image, err)
 				}
@@ -76,7 +78,7 @@ func Scenario(input Input, config rlarkframework.Config, command shared.CommandR
 				return nil, err
 			}
 			clusterName := provisioned.Metadata["cluster."+clusterRole]
-			for _, image := range []string{input.RLarkImage, input.UIImage} {
+			for _, image := range []string{input.RLarkImage, input.GatewayImage, input.UIImage, rlarkframework.PostgreSQLImage()} {
 				if _, err := command.Run(ctx, config.Kind.Binary, "load", "docker-image", image, "--name", clusterName); err != nil {
 					return nil, fmt.Errorf("load image %q into Kind: %w", image, err)
 				}
@@ -85,6 +87,7 @@ func Scenario(input Input, config rlarkframework.Config, command shared.CommandR
 			content := fmt.Sprintf(`apiVersion: rlark.io/v1alpha1
 kind: DeployConfig
 plane: control
+%s
 kubernetes:
   management-api: kubernetes
   kubeconfig: %q
@@ -92,10 +95,11 @@ kubernetes:
   controller-manager-image: %q
   server-image: %q
   ui-image: %q
+  postgresql-image: %q
   image-pull-policy: Never
   storage:
     type: emptyDir
-`, provisioned.Clusters[clusterRole].Kubeconfig, input.RLarkImage, input.RLarkImage, input.RLarkImage, input.UIImage)
+`, rlarkframework.DisposableStorageYAML(), provisioned.Clusters[clusterRole].Kubeconfig, input.GatewayImage, input.RLarkImage, input.RLarkImage, input.UIImage, rlarkframework.PostgreSQLImage())
 			if err := os.WriteFile(deployConfig, []byte(content), 0o600); err != nil {
 				return nil, fmt.Errorf("write deploy config: %w", err)
 			}

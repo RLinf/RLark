@@ -8,7 +8,9 @@ metadata:
   labels:
     app: postgresql
 spec:
-  replicas: {{ .Values.postgresql.replicas | default .Values.replicas | default 1 }}
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: postgresql
@@ -26,11 +28,21 @@ spec:
             - containerPort: 5432
           env:
             - name: POSTGRES_USER
-              value: {{ required "db.user is required when postgresql.enabled=true" .Values.db.user | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: rlark-postgres-bootstrap
+                  key: user
             - name: POSTGRES_PASSWORD
-              value: {{ required "db.password is required when postgresql.enabled=true" .Values.db.password | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: rlark-postgres-bootstrap
+                  key: password
             - name: POSTGRES_DB
-              value: {{ required "db.database is required when postgresql.enabled=true" .Values.db.database | quote }}
+              value: postgres
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d postgres"]
+            periodSeconds: 5
           volumeMounts:
             - name: pg-data
               mountPath: /var/lib/postgresql/data
@@ -52,8 +64,8 @@ spec:
           emptyDir: {}
         {{- end }}
         - name: pg-init
-          configMap:
-            name: rlark-postgres-init
+          secret:
+            secretName: rlark-postgres-init
       {{- with $storage.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

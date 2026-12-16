@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -14,12 +15,39 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// observeProviderCall records one InventoryStore operation for Provider
+// metrics. metrics can be nil (no-op). This is a package-private helper so
+// Load/Save/Delete each defer one call without duplicating the start/defer
+// pattern.
+func observeProviderCall(metrics interface {
+	ObserveProviderCall(provider, operation, result, reason string, elapsed time.Duration)
+}, provider, operation string, err error, elapsed time.Duration) {
+	if metrics == nil {
+		return
+	}
+	if err != nil {
+		metrics.ObserveProviderCall(provider, operation, "error", "store_error", elapsed)
+		return
+	}
+	metrics.ObserveProviderCall(provider, operation, "success", "success", elapsed)
+}
+
 type ConfigMapInventoryStore struct {
 	Client client.Client
 	Mode   Mode
+
+	// Metrics is optional; when set, Load / Save / Delete each record a
+	// provider_call observation under the "inventory_store_configmap" provider.
+	Metrics interface {
+		ObserveProviderCall(provider, operation, result, reason string, elapsed time.Duration)
+	}
 }
 
-func (s ConfigMapInventoryStore) Load(ctx context.Context, declaration *corev1.Secret) (Inventory, error) {
+func (s ConfigMapInventoryStore) Load(ctx context.Context, declaration *corev1.Secret) (_ Inventory, retErr error) {
+	start := time.Now()
+	defer func() {
+		observeProviderCall(s.Metrics, ProviderInventoryStoreCM, OpInventoryLoad, retErr, time.Since(start))
+	}()
 	raw := declaration.Annotations[InventoryAnnotation]
 	if raw == "" {
 		var status corev1.ConfigMap
@@ -44,7 +72,11 @@ func (s ConfigMapInventoryStore) Load(ctx context.Context, declaration *corev1.S
 	return inventory, nil
 }
 
-func (s ConfigMapInventoryStore) Save(ctx context.Context, declaration *corev1.Secret, inventory Inventory) error {
+func (s ConfigMapInventoryStore) Save(ctx context.Context, declaration *corev1.Secret, inventory Inventory) (retErr error) {
+	start := time.Now()
+	defer func() {
+		observeProviderCall(s.Metrics, ProviderInventoryStoreCM, OpInventorySave, retErr, time.Since(start))
+	}()
 	data, err := json.Marshal(inventory)
 	if err != nil {
 		return err

@@ -13,6 +13,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/configs"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -31,11 +32,11 @@ func (s *Server) initPeerTransport(ctx context.Context) error {
 	if len(s.ca) == 0 {
 		return fmt.Errorf("no CA available for peer transport")
 	}
-	signType, meta, err := s.parseSignRequest(&SignRequest{Role: "peer"})
+	identity, err := s.issuanceIdentity(security.CertificateIssue{Profile: "peer"})
 	if err != nil {
 		return fmt.Errorf("parse sign request: %w", err)
 	}
-	certData, err := cert.Sign(&s.ca[0], signType, meta)
+	certData, err := cert.SignIdentity(&s.ca[0], identity)
 	if err != nil {
 		return fmt.Errorf("sign peer certificate: %w", err)
 	}
@@ -166,7 +167,7 @@ func (s *Server) runPeerTunnel(ctx context.Context) error {
 		// 列出所有 Lease
 		leaseList, err := client.List(ctx, metav1.ListOptions{})
 		if err != nil {
-			logger.Error(nil, "Failed to list leases", "err", err)
+			logger.Error(err, "Failed to list leases")
 			// 等待一段时间后重试，避免频繁请求 Kubernetes API 导致压力过大。
 			select {
 			case <-ctx.Done():
@@ -184,7 +185,7 @@ func (s *Server) runPeerTunnel(ctx context.Context) error {
 			// 如果过期太长时间，删除该 Lease，避免列表中充斥大量过期的 Lease。
 			if lease.Spec.RenewTime != nil && time.Since(lease.Spec.RenewTime.Time) > time.Minute*30 {
 				if err := client.Delete(ctx, lease.Name, metav1.DeleteOptions{}); err != nil {
-					logger.Error(nil, "Failed to delete expired lease", "lease", lease.Name, "err", err)
+					logger.Error(err, "Failed to delete expired lease", "lease", lease.Name)
 				}
 				continue
 			}
@@ -208,7 +209,7 @@ func (s *Server) runPeerTunnel(ctx context.Context) error {
 			ResourceVersion: leaseList.ResourceVersion,
 		})
 		if err != nil {
-			logger.Error(nil, "Failed to watch leases", "err", err)
+			logger.Error(err, "Failed to watch leases")
 			// 等待一段时间后重试，避免频繁请求 Kubernetes API 导致压力过大。
 			select {
 			case <-ctx.Done():
@@ -218,7 +219,7 @@ func (s *Server) runPeerTunnel(ctx context.Context) error {
 			continue
 		}
 		if err := watchLeases(ctx, watcher, setLease, unsetLease); err != nil {
-			logger.Error(nil, "Lease watch ended, re-listing", "err", err)
+			logger.Error(err, "Lease watch ended, re-listing")
 		}
 	}
 }

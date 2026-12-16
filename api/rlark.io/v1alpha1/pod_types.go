@@ -21,15 +21,17 @@ const (
 	PodLabelLocalPodUID       = "rlark.io/local-pod-uid"
 	PodLabelAgentScope        = "rlark.io/agent-scope"
 	PodLabelDomain            = "rlark.io/domain"
+	PodLabelInstanceIndex     = "rlark.io/instance-index" // Pod 在所属 Task 内的逻辑实例序号
 )
 
 // PodSpec 包含 Pod 的标识和引用信息，由数据面上报时设置。
 type PodSpec struct {
-	Domain        string `json:"domain,omitempty"`        // 所属 Domain 名称
-	TaskNamespace string `json:"taskNamespace,omitempty"` // 关联的 Task 命名空间
-	TaskName      string `json:"taskName,omitempty"`      // 关联的 Task 名称
-	PodNamespace  string `json:"podNamespace,omitempty"`  // 数据面 Pod 所在的命名空间
-	PodName       string `json:"podName,omitempty"`       // 数据面 Pod 的名称
+	Domain        string   `json:"domain,omitempty"`        // 所属 Domain 名称
+	TaskNamespace string   `json:"taskNamespace,omitempty"` // 关联的 Task 命名空间
+	TaskName      string   `json:"taskName,omitempty"`      // 关联的 Task 名称
+	PodNamespace  string   `json:"podNamespace,omitempty"`  // 数据面 Pod 所在的命名空间
+	PodName       string   `json:"podName,omitempty"`       // 数据面 Pod 的名称
+	Aliases       []string `json:"aliases,omitempty"`       // Pod 的别名列表
 }
 
 // PodStatus 包含 Pod 的运行状态信息（节点、IP、阶段等），

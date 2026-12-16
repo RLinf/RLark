@@ -6,7 +6,7 @@ import type {
   CRDPod,
   SignAgentCertResponse,
 } from "./types.js";
-import type { CRDJob, CRDTask, CRDWorkflow } from "./crdModels.js";
+import type { CRDJob, CRDTask } from "./crdModels.js";
 
 type ItemList<T> = { items?: T[] };
 type DataResponse<T> = { data?: T };
@@ -52,6 +52,7 @@ let systemConfigCache: SystemConfigResponse | undefined;
 let systemConfigRequest: Promise<SystemConfigResponse> | undefined;
 
 export interface SSHKeyItem {
+  id?: string;
   index: number;
   user: string;
   public_key: string;
@@ -221,15 +222,6 @@ export const podsApi = {
   },
 };
 export const domainsApi = resourceApi<CRDDomain>("domains");
-export const workflowsApi = {
-  ...resourceApi<CRDWorkflow>("workflows"),
-  setStopped(name: string, stopped: boolean) {
-    return request(resourcePath("workflows", name), {
-      method: "PATCH",
-      body: { spec: { suspended: stopped } },
-    });
-  },
-};
 
 export const jobsApi = {
   ...resourceApi<CRDJob>("jobs"),
@@ -248,9 +240,7 @@ export const jobsApi = {
         body: { spec: { suspended: true } },
       });
     }
-    return request(`${resourcePath("jobs", name)}/start`, {
-      method: "POST",
-    });
+    return request(`${resourcePath("jobs", name)}/start`, { method: "POST" });
   },
   logs<T>(name: string, query: Record<string, string | undefined>) {
     return requestJson<T>(
@@ -302,10 +292,13 @@ export const sshKeysApi = {
       body: { user, public_key: publicKey },
     });
   },
-  remove(user: string, index: number) {
-    return request(withQuery(`/api/v1/ssh-user-keys/${index}`, { user }), {
-      method: "DELETE",
-    });
+  remove(user: string, id: string | number) {
+    return request(
+      withQuery(`/api/v1/ssh-user-keys/${encodeURIComponent(id)}`, { user }),
+      {
+        method: "DELETE",
+      },
+    );
   },
 };
 

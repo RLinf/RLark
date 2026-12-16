@@ -35,6 +35,8 @@ type PodExpansion interface{}
 
 type TaskExpansion interface{}
 
+type UniversalPodExpansion interface{}
+
 type UpgradeJobExpansion interface{}
 
 type WorkflowExpansion interface{}

@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,15 +28,16 @@ type pullNodeReconciler struct {
 }
 
 // Reconcile watches management Node CRs and projects their one-shot operations
-// onto the local Kubernetes Node or local Tasks. The reconciler has one job:
-// translate Node Drain operations into Task DrainRequests.
-//
-// Label changes are no longer pulled from management CR metadata.labels — the
-// Gateway relays PATCH requests directly to the data-plane Kubernetes Node via
-// proxyKubeRequest, so the data-plane agent never needs to reconcile labels
-// from a management CR that may be stale or incomplete.
+// onto the local Kubernetes Node or local Tasks. Custom labels come only from
+// spec.nodeLabels, never from management metadata.labels. Native label relay
+// remains a separate compatibility path for keys outside this contract.
 func (r *pullNodeReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	logger := log.FromContext(ctx).WithValues("node", req.NamespacedName)
+	logger := log.FromContext(ctx).WithValues(
+		"controller", "node",
+		"resource", "Node",
+		"namespace", req.Namespace,
+		"name", req.Name,
+	)
 
 	var mgmtNode rlarkv1alpha1.Node
 	if err := r.c.ManagementClient.Get(ctx, req.NamespacedName, &mgmtNode); err != nil {
@@ -54,24 +56,57 @@ func (r *pullNodeReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 	}
 
 	result := reconcile.Result{}
+	if mgmtNode.Spec.NodeLabels != nil || mgmtNode.Status.NodeLabelsStatus != nil || localNode.Annotations[nodeLabelsOwnerAnnotation] != "" {
+		result.RequeueAfter = 30 * time.Second
+	}
+	if mgmtNode.Spec.NodeAnnotations != nil || mgmtNode.Status.NodeAnnotationsStatus != nil || localNode.Annotations[nodeAnnotationsOwnerAnnotation] != "" {
+		result.RequeueAfter = 30 * time.Second
+	}
 	if mgmtNode.DeletionTimestamp == nil && activeDrainOperation(&mgmtNode) != nil {
 		result.RequeueAfter = drainRequeueInterval
 	}
-	if err := r.reconcileDrainRequests(ctx, &localNode, &mgmtNode); err != nil {
-		logger.Error(err, "failed to reconcile Node Drain requests")
-		return result, err
+
+	// These contracts are independent. A metadata write or feedback failure
+	// must not prevent drain/release or scheduling reconciliation. Read again
+	// between steps: even a failed call may have committed effects, changed a
+	// resource version, or mutated its working copy before publication failed.
+	managementUID, backendUID := mgmtNode.UID, localNode.UID
+	steps := []struct {
+		name string
+		run  func(context.Context, *corev1.Node, *rlarkv1alpha1.Node) error
+	}{
+		{"labels", r.reconcileNodeLabels},
+		{"annotations", r.reconcileNodeAnnotations},
+		{"drain requests", r.reconcileDrainRequests},
+		{"scheduling label", func(ctx context.Context, local *corev1.Node, management *rlarkv1alpha1.Node) error {
+			return r.reconcileSchedulingLabel(ctx, logger, local, management)
+		}},
+	}
+	var failures []error
+	for i, step := range steps {
+		if err := ctx.Err(); err != nil {
+			return result, errors.Join(append(failures, err)...)
+		}
+		if i > 0 {
+			var currentManagement rlarkv1alpha1.Node
+			if err := r.c.ManagementClient.Get(ctx, req.NamespacedName, &currentManagement); err != nil {
+				return result, errors.Join(append(failures, client.IgnoreNotFound(err))...)
+			}
+			var currentLocal corev1.Node
+			if err := r.c.LocalKubeClient.Get(ctx, types.NamespacedName{Name: mgmtNode.Name}, &currentLocal); err != nil {
+				return result, errors.Join(append(failures, client.IgnoreNotFound(err))...)
+			}
+			if currentManagement.UID != managementUID || currentLocal.UID != backendUID {
+				return result, errors.Join(append(failures, fmt.Errorf("node instance changed between pull reconciliation steps"))...)
+			}
+			mgmtNode, localNode = currentManagement, currentLocal
+		}
+		if err := step.run(ctx, &localNode, &mgmtNode); err != nil {
+			failures = append(failures, fmt.Errorf("reconcile %s: %w", step.name, err))
+		}
 	}
 
-	// Keep the RLark-owned scheduling label in sync (rlark.io/unschedulable).
-	// This label signals RLark node affinity; unlike a full metadata.labels
-	// sync it only handles the single internal key, so other labels added
-	// by kubelet or device plugins are never touched.
-	if err := r.reconcileSchedulingLabel(ctx, logger, &localNode, &mgmtNode); err != nil {
-		logger.Error(err, "failed to reconcile scheduling label")
-		return result, err
-	}
-
-	return result, nil
+	return result, errors.Join(failures...)
 }
 
 // reconcileSchedulingLabel keeps the RLark-owned rlark.io/unschedulable label

@@ -37,6 +37,7 @@ container_ip() {
 }
 
 IMAGE="localhost:5555/rlark:latest"
+GATEWAY_IMAGE="localhost:5555/rlark-gateway:latest"
 
 # =============================================================================
 # Cleanup previous run
@@ -81,12 +82,11 @@ ok "Local registry: localhost:5555 (IP: $REGISTRY_IP)"
 # =============================================================================
 # Step 3: Build and push images
 # =============================================================================
-log "Step 3: Building 6 Go binaries (server, agent, controller-manager, gateway, network-sidecar, rlark-tools)..."
+log "Step 3: Building and pushing core and Gateway app images..."
 cd "$PROJECT_ROOT/apps/rlark"
 mkdir -p /tmp/rlark-bin
 
-# Pull busybox (try Docker Hub, then mirror, use local if available). It backs
-# both the sample workloads and the rlark image base, so pull it before build.
+# Pull busybox for sample workloads (try Docker Hub, then mirror).
 if ! docker pull busybox:latest 2>/dev/null; then
   if ! docker pull docker.m.daocloud.io/library/busybox:latest 2>/dev/null; then
     warn "Cannot pull busybox, using local copy"
@@ -96,7 +96,7 @@ if ! docker pull busybox:latest 2>/dev/null; then
   fi
 fi
 docker image inspect busybox:latest >/dev/null 2>&1 || \
-  err "busybox:latest is required as the rlark image base"
+  err "busybox:latest is required for the sample workloads"
 docker tag busybox:latest localhost:5555/busybox:latest 2>/dev/null || true
 docker push localhost:5555/busybox:latest 2>/dev/null || warn "Cannot push busybox"
 
@@ -122,39 +122,14 @@ docker tag "rayproject/ray:$RAY_TAG" localhost:5555/ray:quickstart
 docker push localhost:5555/ray:quickstart || \
   err "Cannot push the Ray workload image to the local registry"
 
-GOOS=linux CGO_ENABLED=0 go build -o /tmp/rlark-bin/server ./cmd/server/ &
-GOOS=linux CGO_ENABLED=0 go build -o /tmp/rlark-bin/agent ./cmd/agent/ &
-GOOS=linux CGO_ENABLED=0 go build -o /tmp/rlark-bin/controller-manager ./cmd/controller-manager/ &
-GOOS=linux CGO_ENABLED=0 go build -o /tmp/rlark-bin/gateway ./cmd/gateway/ &
-GOOS=linux CGO_ENABLED=0 go build -o /tmp/rlark-bin/network-sidecar ./cmd/network-sidecar/ &
-GOOS=linux CGO_ENABLED=0 go build -o /tmp/rlark-bin/rlark-tools ./cmd/rlark-tools/ &
-wait
-log "  server:               $(du -h /tmp/rlark-bin/server               | cut -f1)"
-log "  agent:                $(du -h /tmp/rlark-bin/agent                | cut -f1)"
-log "  controller-manager:   $(du -h /tmp/rlark-bin/controller-manager   | cut -f1)"
-log "  gateway:              $(du -h /tmp/rlark-bin/gateway              | cut -f1)"
-log "  network-sidecar:      $(du -h /tmp/rlark-bin/network-sidecar      | cut -f1)"
-log "  rlark-tools:          $(du -h /tmp/rlark-bin/rlark-tools          | cut -f1)"
+case "$(uname -m)" in
+  arm64|aarch64) IMAGE_PLATFORM=linux/arm64 ;;
+  *) IMAGE_PLATFORM=linux/amd64 ;;
+esac
+make docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM"
+make -C ../rlark-gateway docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM"
 
-# busybox, not scratch: the Kubernetes Runtime injects an rlark-tools-init
-# init container that runs "cp /usr/local/bin/rlark-tools" from this image, so
-# the image must ship rlark-tools and a working cp.
-cat > /tmp/Dockerfile.rlark <<'DOCKERFILE'
-FROM busybox:latest
-COPY server /rlark-server
-COPY agent /rlark-agent
-COPY controller-manager /rlark-controller-manager
-COPY gateway /rlark-gateway
-COPY network-sidecar /usr/local/bin/network-sidecar
-COPY rlark-tools /usr/local/bin/rlark-tools
-DOCKERFILE
-
-docker build -t "$IMAGE" -f /tmp/Dockerfile.rlark /tmp/rlark-bin
-log "  Docker image built: $IMAGE"
-docker push "$IMAGE"
-log "  Docker image pushed to local registry"
-
-ok "Images pushed: $IMAGE, localhost:5555/busybox:latest, localhost:5555/ray:quickstart"
+ok "Images pushed: $IMAGE, $GATEWAY_IMAGE, localhost:5555/busybox:latest, localhost:5555/ray:quickstart"
 
 # =============================================================================
 # Step 4: Start kcp and PostgreSQL
@@ -283,7 +258,7 @@ ok "kubeconfig, DB config, CRDs, and UI credentials ready"
 log "Step 6: Starting control plane..."
 KCP_KUBECONFIG=/tmp/rlark/kcp-kubeconfig.yaml \
 DB_CONFIG=/tmp/rlark/db-config.yaml \
-IMAGE="$IMAGE" \
+CORE_IMAGE="$IMAGE" GATEWAY_IMAGE="$GATEWAY_IMAGE" \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d --force-recreate rlark-server
 
 log "Waiting for Server to initialize Gateway certificates..."
@@ -308,7 +283,7 @@ $CERTS_READY || err "Server did not initialize Gateway certificates"
 
 KCP_KUBECONFIG=/tmp/rlark/kcp-kubeconfig.yaml \
 DB_CONFIG=/tmp/rlark/db-config.yaml \
-IMAGE="$IMAGE" \
+CORE_IMAGE="$IMAGE" GATEWAY_IMAGE="$GATEWAY_IMAGE" \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d --no-deps --force-recreate rlark-gateway rlark-controller-manager
 
 log "Waiting for Gateway..."
