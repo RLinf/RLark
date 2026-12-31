@@ -47,6 +47,7 @@ const (
 // Reconciler reconciles Job resources.
 type Reconciler struct {
 	client.Client
+	NodeAllocations         NodeAllocationReader
 	Scheme                  *runtime.Scheme
 	MaxConcurrentReconciles int
 	// Shell classifies every pass, translates a retry class into a jittered

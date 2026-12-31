@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	rlarkiov1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
@@ -16,6 +17,8 @@ const (
 	imageHistoryScanLimit = 500
 	imageHistoryListLimit = 10
 )
+
+type imageHistoryKey struct{ Tenant, Image string }
 
 type imageUsage struct {
 	Image      string    `json:"image"`
@@ -34,7 +37,7 @@ func (g *Gateway) initializeImageUsage() error {
 
 	g.imagesMu.Lock()
 	defer g.imagesMu.Unlock()
-	g.images = make(map[string]imageUsage)
+	g.images = make(map[imageHistoryKey]imageUsage)
 	for i := range jobs.Items {
 		g.recordJobImagesLocked(&jobs.Items[i])
 	}
@@ -53,13 +56,14 @@ func (g *Gateway) recordJobImagesLocked(job *rlarkiov1alpha1.Job) {
 		lastUsedAt = time.Now()
 	}
 	for _, image := range jobImages(job) {
-		usage := g.images[image]
+		key := imageHistoryKey{tenant.IDOf(job), image}
+		usage := g.images[key]
 		usage.Image = image
 		usage.UseCount++
 		if usage.LastUsedAt.Before(lastUsedAt) {
 			usage.LastUsedAt = lastUsedAt
 		}
-		g.images[image] = usage
+		g.images[key] = usage
 	}
 }
 
@@ -89,12 +93,29 @@ func jobImages(job *rlarkiov1alpha1.Job) []string {
 }
 
 func (g *Gateway) listImages(c *gin.Context) {
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return
+	}
 	g.imagesMu.RLock()
-	images := make([]imageUsage, 0, len(g.images))
-	for _, image := range g.images {
-		images = append(images, image)
+	visible := make(map[string]imageUsage)
+	for key, image := range g.images {
+		if !scope.allows(key.Tenant) {
+			continue
+		}
+		usage := visible[key.Image]
+		usage.Image = key.Image
+		usage.UseCount += image.UseCount
+		if usage.LastUsedAt.Before(image.LastUsedAt) {
+			usage.LastUsedAt = image.LastUsedAt
+		}
+		visible[key.Image] = usage
 	}
 	g.imagesMu.RUnlock()
+	images := make([]imageUsage, 0, len(visible))
+	for _, image := range visible {
+		images = append(images, image)
+	}
 
 	sort.Slice(images, func(i, j int) bool {
 		return images[i].LastUsedAt.After(images[j].LastUsedAt)

@@ -1,5 +1,13 @@
 {{- define "rlark-control-plane.validateDatabases" -}}
 {{- $configs := dict "db" .Values.db "gatewayDB" .Values.gatewayDB "dbMigration" .Values.dbMigration "gatewayDBMigration" .Values.gatewayDBMigration -}}
+{{- if ne .Values.nodeAllocationDB nil -}}
+{{- $_ := set $configs "nodeAllocationDB" .Values.nodeAllocationDB -}}
+{{- end -}}
+{{- with .Values.tenantNetwork -}}
+{{- if not .database -}}{{ fail "tenantNetwork.database is required" }}{{- end -}}
+{{- $_ := set $configs "tenantNetwork.database" .database -}}
+{{- if or (not .poolCIDR) (not .platformCIDR) -}}{{ fail "tenantNetwork requires poolCIDR and platformCIDR" }}{{- end -}}
+{{- end -}}
 {{- range $name, $config := $configs -}}
 {{- if not $config -}}{{ fail (printf "%s PostgreSQL configuration is required" $name) }}{{- end -}}
 {{- range $field := list "host" "port" "database" "user" "password" -}}
@@ -25,10 +33,20 @@
 {{- end -}}
 {{- end -}}
 {{- $users := list .Values.db.user .Values.gatewayDB.user .Values.dbMigration.user .Values.gatewayDBMigration.user -}}
+{{- with .Values.tenantNetwork -}}
+{{- $w := .database -}}
+{{- if or (has $w.user $users) (has $w.user (list "public" "postgres")) (hasPrefix "pg_" $w.user) -}}{{ fail "tenantNetwork requires a dedicated database role" }}{{- end -}}
+{{- if or (ne $w.host $.Values.gatewayDB.host) (ne (int $w.port) (int $.Values.gatewayDB.port)) (ne $w.database $.Values.gatewayDB.database) (ne ($w.sslMode | default "disable") ($.Values.gatewayDB.sslMode | default "disable")) -}}{{ fail "tenantNetwork must target the Gateway database" }}{{- end -}}
+{{- end -}}
 {{- if ne (len (uniq $users)) 4 -}}{{ fail "core/Gateway runtime and migration accounts must all be distinct" }}{{- end -}}
-{{- range $pair := list (list .Values.db .Values.dbMigration) (list .Values.gatewayDB .Values.gatewayDBMigration) -}}
+{{- $pairs := list (list .Values.db .Values.dbMigration) (list .Values.gatewayDB .Values.gatewayDBMigration) -}}
+{{- with .Values.nodeAllocationDB -}}
+{{- if or (eq .user "public") (has .user $users) -}}{{ fail "nodeAllocationDB requires a dedicated read-only user" }}{{- end -}}
+{{- $pairs = append $pairs (list $.Values.gatewayDB .) -}}
+{{- end -}}
+{{- range $pair := $pairs -}}
 {{- $runtime := index $pair 0 -}}{{- $migration := index $pair 1 -}}
-{{- if or (ne $runtime.host $migration.host) (ne (int $runtime.port) (int $migration.port)) (ne $runtime.database $migration.database) (ne ($runtime.sslMode | default "disable") ($migration.sslMode | default "disable")) -}}{{ fail "runtime and migration credentials must target the same database" }}{{- end -}}
+{{- if or (ne $runtime.host $migration.host) (ne (int $runtime.port) (int $migration.port)) (ne $runtime.database $migration.database) (ne ($runtime.sslMode | default "disable") ($migration.sslMode | default "disable")) -}}{{ fail "migration and reader connections must match their runtime database" }}{{- end -}}
 {{- end -}}
 {{- if .Values.postgresql.enabled -}}
 {{- if or (not .Values.postgresql.user) (not .Values.postgresql.password) -}}{{ fail "managed PostgreSQL requires bootstrap user and password" }}{{- end -}}

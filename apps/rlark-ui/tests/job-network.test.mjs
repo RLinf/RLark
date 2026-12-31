@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  automaticNetworkDomain,
   generateJobCRD,
 } from "../dist/test/utils/job.js";
 
@@ -31,14 +30,6 @@ const base = {
   roles,
   runScript: "echo ready",
 };
-
-test("selects the configured network domain regardless of task placement", () => {
-  assert.equal(automaticNetworkDomain([]), "");
-  assert.equal(
-    automaticNetworkDomain([{ name: "network-b" }, { name: "network-a" }]),
-    "network-a",
-  );
-});
 
 test("enables the configured network domain for same-cluster jobs", () => {
   const sameCluster = {

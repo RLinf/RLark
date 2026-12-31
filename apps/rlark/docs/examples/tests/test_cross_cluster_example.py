@@ -84,6 +84,15 @@ class CrossClusterExampleTest(unittest.TestCase):
 
 
 class QuickstartScriptTest(unittest.TestCase):
+    def test_cross_cluster_probe_uses_the_default_tenant_namespace(self):
+        script = (EXAMPLES / "quickstart.sh").read_text().replace("\\\n", " ")
+        probe = script[script.index("  wait_for_workload()"):script.index('  echo "--- Cross-cluster test result')]
+        commands = [line for line in probe.splitlines() if "kubectl --kubeconfig " in line]
+        self.assertGreaterEqual(len(commands), 5)
+        for line in commands:
+            with self.subTest(command=line.strip()):
+                self.assertIn("-n ns-default", line)
+
     def test_scripts_publish_the_ray_workload_image(self):
         for name in ("quickstart.sh", "quickstart-cp.sh"):
             script = (EXAMPLES / name).read_text()

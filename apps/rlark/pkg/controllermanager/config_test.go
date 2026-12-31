@@ -120,3 +120,16 @@ func TestManagerOptionsUsesLeaderElectionIdentity(t *testing.T) {
 		t.Fatalf("lock = %q", options.LeaderElectionResourceLockInterface.Describe())
 	}
 }
+
+func TestNodeAllocationConfigPrecedence(t *testing.T) {
+	t.Setenv("RLARK_NODE_ALLOCATION_DB_CONFIG", "/etc/rlark/reader.yaml")
+	cfg := DefaultConfig()
+	if cfg.NodeAllocationDBConfigPath != "/etc/rlark/reader.yaml" || cfg.DBConfigPath != "" {
+		t.Fatal("allocation connection must be independent of core storage")
+	}
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	cfg.SetupFlags(fs)
+	if err := fs.Parse([]string{"--node-allocation-db-config=/custom.yaml"}); err != nil || cfg.NodeAllocationDBConfigPath != "/custom.yaml" {
+		t.Fatalf("explicit allocation config did not override environment: %v", err)
+	}
+}

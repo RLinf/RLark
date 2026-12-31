@@ -311,6 +311,10 @@ func (p *Provider) ListInstances(ctx context.Context, query agentruntime.Instanc
 	if err := validateTask(query.Task); err != nil {
 		return agentruntime.InstanceSnapshot{}, err
 	}
+	namespace, err := p.taskNamespace(query.Task)
+	if err != nil {
+		return agentruntime.InstanceSnapshot{}, err
+	}
 	instances := make([]agentruntime.Instance, 0)
 	objectsForRevision := make([]client.Object, 0)
 	for _, workload := range query.Workloads {
@@ -318,6 +322,9 @@ func (p *Provider) ListInstances(ctx context.Context, query agentruntime.Instanc
 		// no instances, preventing stale observations from crossing incarnations.
 		if err := p.validateRef(workload); err != nil {
 			return agentruntime.InstanceSnapshot{}, err
+		}
+		if workload.Namespace != namespace {
+			return agentruntime.InstanceSnapshot{}, fault.New(fault.Conflict, "instance parent is outside the Task namespace")
 		}
 		object, err := p.newObject(workload.ID)
 		if err != nil {
@@ -586,6 +593,15 @@ func (p *Provider) Delete(ctx context.Context, request agentruntime.DeleteReques
 		finalErr = err
 		return err
 	}
+	namespace, err := p.taskNamespace(request.Task)
+	if err != nil {
+		finalErr = err
+		return err
+	}
+	if request.Ref.Namespace != namespace {
+		finalErr = fault.New(fault.Conflict, "delete reference is outside the Task namespace")
+		return finalErr
+	}
 	object, err := p.newObject(request.Ref.ID)
 	if err != nil {
 		finalErr = err
@@ -603,6 +619,9 @@ func (p *Provider) Delete(ctx context.Context, request agentruntime.DeleteReques
 		return finalErr
 	}
 	options := []client.DeleteOption{}
+	if uid := object.GetUID(); uid != "" {
+		options = append(options, client.Preconditions{UID: &uid})
+	}
 	if workloadKind(object) != "" {
 		options = append(options, client.PropagationPolicy(metav1.DeletePropagationForeground))
 	}

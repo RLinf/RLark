@@ -3,6 +3,9 @@ package task
 import (
 	"context"
 	"fmt"
+	"github.com/rlinf/rlark/apps/rlark/pkg/agent/tenantnamespace"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,7 +39,7 @@ type runtimeObservationRequest struct {
 
 func runtimeEventHandler(scope KubernetesObservationScope, pod bool) handler.TypedEventHandler[client.Object, runtimeObservationRequest] {
 	add := func(obj client.Object, deleted bool, q workqueue.TypedRateLimitingInterface[runtimeObservationRequest]) {
-		if obj == nil || obj.GetNamespace() != scope.Namespace || obj.GetName() == "" || obj.GetUID() == "" {
+		if obj == nil || !scope.containsNamespace(obj.GetNamespace()) || obj.GetName() == "" || obj.GetUID() == "" {
 			return
 		}
 		// Preserve the legacy Pod watch filter before enqueueing or resolving
@@ -101,7 +104,7 @@ type runtimeObservationReconciler struct {
 }
 
 func (r *runtimeObservationReconciler) Reconcile(ctx context.Context, req runtimeObservationRequest) (reconcile.Result, error) {
-	if req.Key.Namespace != r.push.scope.Namespace {
+	if !r.push.scope.containsNamespace(req.Key.Namespace) {
 		return reconcile.Result{}, nil
 	}
 	if req.Pod {
@@ -129,6 +132,9 @@ func (r *runtimeObservationReconciler) Reconcile(ctx context.Context, req runtim
 	}
 	if task.UID != req.TaskUID || !r.push.scope.allowsTask(&task) || task.Spec.Workload.Carrier.Type != r.push.observation.CarrierType {
 		return reconcile.Result{}, nil
+	}
+	if ok, err := r.push.scope.verifyTaskPlacement(ctx, r.push.c.LocalKubeClient, &task, req.Key.Namespace); !ok || err != nil {
+		return reconcile.Result{}, err
 	}
 	return reconcile.Result{}, r.push.c.triggers.emit(trigger.Trigger{
 		Key: trigger.Key{Namespace: task.Namespace, Name: task.Name}, Kind: trigger.RuntimeState,
@@ -166,6 +172,31 @@ func (r *runtimeObservationReconciler) reconcilePod(ctx context.Context, req run
 
 func boolPointer(value bool) *bool { return &value }
 
+func (s KubernetesObservationScope) containsNamespace(namespace string) bool {
+	if !s.TenantNamespaces {
+		return namespace == s.Namespace
+	}
+	id, ok := strings.CutPrefix(namespace, "ns-")
+	if !ok {
+		return false
+	}
+	canonical, err := tenant.WorkloadNamespace(id)
+	return err == nil && canonical == namespace
+}
+
+func (s KubernetesObservationScope) verifyTaskPlacement(ctx context.Context, local client.Client, task *rlarkv1alpha1.Task, namespace string) (bool, error) {
+	if !s.TenantNamespaces {
+		return namespace == s.Namespace, nil
+	}
+	id := tenant.IDOf(task)
+	canonical, err := tenant.WorkloadNamespace(id)
+	if err != nil || canonical != namespace {
+		return false, nil
+	}
+	_, err = tenantnamespace.Verify(ctx, local, id)
+	return err == nil, err
+}
+
 func (s KubernetesObservationScope) allowsTask(task *rlarkv1alpha1.Task) bool {
 	if task.Namespace != s.ManagementNamespace || string(task.Spec.Runtime.Kind) != string(kubernetesruntime.Kind) {
 		return false
@@ -177,7 +208,7 @@ func (s KubernetesObservationScope) allowsTask(task *rlarkv1alpha1.Task) bool {
 }
 
 func (s KubernetesObservationScope) allowsRoot(root client.Object) bool {
-	if root.GetNamespace() != s.Namespace || root.GetAnnotations()[ManagementTaskNamespaceAnnotation] != s.ManagementNamespace {
+	if !s.containsNamespace(root.GetNamespace()) || root.GetAnnotations()[ManagementTaskNamespaceAnnotation] != s.ManagementNamespace {
 		return false
 	}
 	annotations := root.GetAnnotations()

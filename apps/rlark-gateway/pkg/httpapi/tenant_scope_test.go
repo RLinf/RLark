@@ -11,7 +11,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	rlarkiov1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
-	"github.com/rlinf/rlark/apps/rlark/pkg/db"
+	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/access"
+	db "github.com/rlinf/rlark/apps/rlark/pkg/resourcequery"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
@@ -22,9 +23,9 @@ type stubUserProvider struct {
 	err    error
 }
 
-func (p stubUserProvider) List(context.Context) ([]user, error) { return nil, p.err }
+func (p stubUserProvider) ListUsers(context.Context) ([]user, error) { return nil, p.err }
 
-func (p stubUserProvider) Get(_ context.Context, id string) (*user, error) {
+func (p stubUserProvider) GetUser(_ context.Context, id string) (*user, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -34,7 +35,7 @@ func (p stubUserProvider) Get(_ context.Context, id string) (*user, error) {
 	return p.caller, nil
 }
 
-func (p stubUserProvider) Authenticate(context.Context, string, string) (*user, error) {
+func (p stubUserProvider) ResolveIdentity(context.Context, access.AuthCredential) (*user, error) {
 	return p.caller, p.err
 }
 
@@ -67,18 +68,63 @@ func TestTenantScopeWriteTenantFallsBackToDefault(t *testing.T) {
 
 func TestTenantScopeRestrictListOptions(t *testing.T) {
 	opts := db.ListOptions{}
-	(tenantScope{admin: true}).restrictListOptions(&opts)
+	(tenantScope{admin: true}).restrictListOptions(&opts, "jobs")
 	if len(opts.LabelSelector) != 0 {
 		t.Fatalf("an administrator list must stay unfiltered, got %#v", opts.LabelSelector)
 	}
 
-	(tenantScope{tenants: []string{"team-a", "team-b"}}).restrictListOptions(&opts)
+	(tenantScope{tenants: []string{"team-a", "team-b"}}).restrictListOptions(&opts, "jobs")
 	if len(opts.LabelSelector) != 1 {
 		t.Fatalf("LabelSelector = %#v, want one entry", opts.LabelSelector)
 	}
 	selector := opts.LabelSelector[0]
 	if selector.Key != tenant.IDLabel || selector.Op != "in" || selector.Value != "team-a,team-b" {
 		t.Fatalf("unexpected selector: %#v", selector)
+	}
+}
+
+func TestTenantScopeRestrictListOptionsKeepsBindingScopedListOnLabels(t *testing.T) {
+	// List visibility covers ownership only. A usage binding grants visibility
+	// on single-object reads, and a label selector cannot express the
+	// disjunction "owned or shared by name", so the list restriction stays a
+	// plain tenant label selector.
+	scope := tenantScope{
+		tenants:  []string{"team-a"},
+		bindings: map[string]map[string]struct{}{"nodes": {"node-shared": {}}},
+	}
+
+	opts := db.ListOptions{}
+	scope.restrictListOptions(&opts, "nodes")
+	if len(opts.LabelSelector) != 1 {
+		t.Fatalf("LabelSelector = %#v, want one tenant label entry", opts.LabelSelector)
+	}
+	selector := opts.LabelSelector[0]
+	if selector.Key != tenant.IDLabel || selector.Op != "in" || selector.Value != "team-a" {
+		t.Fatalf("unexpected selector: %#v", selector)
+	}
+}
+
+func TestTenantScopeAllowsResourceMergesOwnerAndBinding(t *testing.T) {
+	scope := tenantScope{
+		tenants:  []string{"team-a"},
+		bindings: map[string]map[string]struct{}{"nodes": {"node-shared": {}}},
+	}
+	if !scope.allowsResource("nodes", "node-owned", "team-a") {
+		t.Fatal("an owned node must be visible")
+	}
+	if !scope.allowsResource("nodes", "node-shared", "team-b") {
+		t.Fatal("a node shared through a usage binding must be visible")
+	}
+	if scope.allowsResource("nodes", "node-foreign", "team-b") {
+		t.Fatal("a node that is neither owned nor shared must stay hidden")
+	}
+	if !(tenantScope{admin: true}).allowsResource("nodes", "node-foreign", "team-b") {
+		t.Fatal("an administrator must see every node")
+	}
+	// A missing tenant label belongs to the default tenant, matching the node
+	// list aggregation which receives platform nodes owned by "default".
+	if !(tenantScope{tenants: []string{tenant.DefaultID}}).allowsResource("nodes", "platform", "") {
+		t.Fatal("an unlabelled node must belong to the default tenant")
 	}
 }
 
@@ -90,10 +136,26 @@ func TestTenantScopeRestrictKubeListDropsForeignObjects(t *testing.T) {
 	}}
 
 	scope := tenantScope{tenants: []string{"team-a", tenant.DefaultID}}
-	if err := scope.restrictKubeList(list); err != nil {
+	if err := scope.restrictKubeList(list, "jobs"); err != nil {
 		t.Fatal(err)
 	}
 	if len(list.Items) != 2 || list.Items[0].Name != "mine" || list.Items[1].Name != "legacy" {
+		t.Fatalf("unexpected items: %#v", list.Items)
+	}
+}
+
+func TestTenantScopeRestrictKubeListKeepsSharedNode(t *testing.T) {
+	list := &rlarkiov1alpha1.NodeList{Items: []rlarkiov1alpha1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "shared", Labels: map[string]string{tenant.IDLabel: "team-b"}}},
+	}}
+	scope := tenantScope{
+		tenants:  []string{"team-a"},
+		bindings: map[string]map[string]struct{}{"nodes": {"shared": {}}},
+	}
+	if err := scope.restrictKubeList(list, "nodes"); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 {
 		t.Fatalf("unexpected items: %#v", list.Items)
 	}
 }
@@ -102,7 +164,7 @@ func TestTenantScopeRestrictKubeListKeepsAdminListIntact(t *testing.T) {
 	list := &rlarkiov1alpha1.JobList{Items: []rlarkiov1alpha1.Job{
 		{ObjectMeta: metav1.ObjectMeta{Name: "theirs", Labels: map[string]string{tenant.IDLabel: "team-b"}}},
 	}}
-	if err := (tenantScope{admin: true}).restrictKubeList(list); err != nil {
+	if err := (tenantScope{admin: true}).restrictKubeList(list, "jobs"); err != nil {
 		t.Fatal(err)
 	}
 	if len(list.Items) != 1 {
@@ -111,7 +173,7 @@ func TestTenantScopeRestrictKubeListKeepsAdminListIntact(t *testing.T) {
 }
 
 func TestTenantScopeRestrictKubeListRejectsNonList(t *testing.T) {
-	if err := (tenantScope{tenants: []string{"team-a"}}).restrictKubeList(map[string]any{}); err == nil {
+	if err := (tenantScope{tenants: []string{"team-a"}}).restrictKubeList(map[string]any{}, "jobs"); err == nil {
 		t.Fatal("restrictKubeList() accepted a value that is not a list object")
 	}
 }
@@ -244,8 +306,26 @@ func TestTenantScopeForUnscopedResourceSkipsResolution(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
 
 	g := &Gateway{users: stubUserProvider{err: context.DeadlineExceeded}}
-	scope, ok := g.tenantScopeFor(c, "nodes")
+	scope, ok := g.tenantScopeFor(c, "clusters")
 	if !ok || !scope.admin {
-		t.Fatalf("tenantScopeFor(nodes) = %#v, %v; want an unrestricted scope", scope, ok)
+		t.Fatalf("tenantScopeFor(clusters) = %#v, %v; want an unrestricted scope", scope, ok)
+	}
+}
+
+func TestTenantScopeForNodeRequiresScopeResolution(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	// Node visibility combines ownership with usage bindings, so it is scoped
+	// and a failed scope resolution must refuse the request instead of falling
+	// back to an unrestricted list.
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+
+	g := &Gateway{users: stubUserProvider{err: context.DeadlineExceeded}}
+	if _, ok := g.tenantScopeFor(c, "nodes"); ok {
+		t.Fatal("tenantScopeFor(nodes) continued although the caller scope could not be resolved")
+	}
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusInternalServerError)
 	}
 }

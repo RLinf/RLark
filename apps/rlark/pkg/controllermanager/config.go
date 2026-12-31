@@ -2,6 +2,7 @@ package controllermanager
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -79,9 +80,12 @@ type Config struct {
 	// Server Address
 	ServerAddress string
 
-	// DBConfigPath is the file path to the database configuration (e.g., YAML or JSON).
-	DBConfigPath   string
-	StorageManaged bool
+	// NodeAllocationDBConfigPath selects a dedicated reader for the Gateway scheduling view.
+	NodeAllocationDBConfigPath string
+	DomainDBConfigPath         string
+	GlobalDomainCIDR           string
+	DBConfigPath               string
+	StorageManaged             bool
 
 	LeaderElection configs.LeaderElectionConfig
 
@@ -125,10 +129,17 @@ type Config struct {
 
 // DefaultConfig returns the default config.
 func DefaultConfig() Config {
+	global := os.Getenv("RLARK_GLOBAL_DOMAIN_CIDR")
+	if global == "" {
+		global = "10.240.0.0/24"
+	}
 	return Config{
-		KubeClientConfig: configs.DefaultKubernetesClientConfig(),
-		ServerAddress:    "https://rlark-server.rlark-system.svc:8443",
-		DBConfigPath:     "",
+		GlobalDomainCIDR:           global,
+		KubeClientConfig:           configs.DefaultKubernetesClientConfig(),
+		ServerAddress:              "https://rlark-server.rlark-system.svc:8443",
+		DomainDBConfigPath:         os.Getenv("RLARK_TENANT_DOMAIN_DB_CONFIG"),
+		DBConfigPath:               "",
+		NodeAllocationDBConfigPath: os.Getenv("RLARK_NODE_ALLOCATION_DB_CONFIG"),
 
 		LeaderElection: func() configs.LeaderElectionConfig {
 			config := configs.DefaultLeaderElectionConfig()
@@ -175,6 +186,9 @@ func (c *Config) SetupFlags(fs *pflag.FlagSet) {
 	c.KubeClientConfig.SetupFlags(fs)
 
 	fs.StringVar(&c.ServerAddress, "server-address", c.ServerAddress, "The address for the RLark server to listen on (e.g., https://:8443)")
+	fs.StringVar(&c.NodeAllocationDBConfigPath, "node-allocation-db-config", c.NodeAllocationDBConfigPath, "Read-only PostgreSQL configuration for the Gateway node scheduling projection")
+	fs.StringVar(&c.DomainDBConfigPath, "tenant-domain-db-config", c.DomainDBConfigPath, "Tenant database configuration for reconciling default domains")
+	fs.StringVar(&c.GlobalDomainCIDR, "global-domain-cidr", c.GlobalDomainCIDR, "Reserved platform domain prefix when domain provisioning is enabled")
 	fs.StringVar(&c.DBConfigPath, "db-config", c.DBConfigPath, "Path to database configuration file")
 	fs.BoolVar(&c.StorageManaged, "storage-managed", c.StorageManaged, "Require initialized PostgreSQL; never execute database migrations")
 	c.LeaderElection.SetupFlags(fs, "")

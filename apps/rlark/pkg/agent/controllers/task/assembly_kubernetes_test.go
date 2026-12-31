@@ -28,7 +28,6 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/binding"
-	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 func assemblyInput(t *testing.T, allowed bool) (KubernetesTaskAssemblyInput, *atomic.Int32) {
@@ -72,7 +71,7 @@ func TestTaskAssemblyBuildReturnsOnlyCompleteWiring(t *testing.T) {
 	if c.host.Bundle.Implementations != c.execution.Implementations.(workloadImplementationRegistry) || a.resync.host != c.host || a.resync.namespace != input.ManagementNamespace {
 		t.Fatal("Host, Coordinator, observations and resync were not assembled together")
 	}
-	if c.observationScope.Namespace != tenant.DefaultNamespace || len(a.observers.controllers) != 3 || requests.Load() != 13 {
+	if !c.observationScope.TenantNamespaces || c.observationScope.Namespace != "" || len(a.observers.controllers) != 3 || requests.Load() != 13 {
 		t.Fatalf("scope=%v observers=%d preflight=%d", c.observationScope, len(a.observers.controllers), requests.Load())
 	}
 	if c.PullMaxConcurrentReconciles != 2 || c.PushMaxConcurrentReconciles != 3 || a.setupTried {

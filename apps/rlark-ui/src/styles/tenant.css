@@ -1,0 +1,135 @@
+/* Shared tenant controls, settings and notices. */
+
+.sidebar nav {
+  container-type: inline-size;
+}
+
+.tenant-switcher {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 3px;
+  margin: 4px 2px 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--ink);
+  background: var(--panel);
+}
+
+.tenant-switcher svg {
+  grid-row: span 2;
+  color: var(--blue);
+}
+
+.tenant-switcher-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.tenant-switcher select {
+  width: 100%;
+  min-width: 0;
+  padding-block: 0;
+  padding-inline-start: 0;
+  border: 0;
+  color: var(--ink);
+  background-color: var(--panel);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.tenant-switcher:focus-within {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.tenant-switcher select:focus-visible {
+  outline: 0;
+}
+
+/* The rail narrows on both the manual collapse and the tablet breakpoint.
+   Keep the native picker and its accessible name over the whole icon. */
+@container (max-width: 90px) {
+  .tenant-switcher {
+    display: flex;
+    align-self: center;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    margin-inline: 0;
+  }
+
+  .tenant-switcher-label {
+    display: none;
+  }
+
+  .tenant-switcher select {
+    position: absolute;
+    inset: 0;
+    height: 100%;
+    opacity: 0;
+  }
+}
+
+.tenant-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 8px 12px;
+  border: 1px solid #f0c674;
+  border-radius: 8px;
+  background: rgba(240, 198, 116, 0.14);
+  font-size: 13px;
+}
+
+.tenant-notice button {
+  margin-left: auto;
+}
+
+.tenant-page {
+  padding: 16px 20px;
+}
+
+.tenant-page h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tenant-toolbar,
+.tenant-settings-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.tenant-settings-form {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.tenant-settings-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 280px;
+}
+
+.tenant-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 64px 20px;
+  text-align: center;
+}

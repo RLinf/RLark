@@ -163,7 +163,9 @@ func (ns *netstack) run(ctx context.Context, iface tunDevice) error {
 	_ = iface.Close()
 	ep.Close()
 	for completed < 2 {
-		<-errCh
+		if workerErr := <-errCh; err == nil {
+			err = workerErr
+		}
 		completed++
 	}
 	return err

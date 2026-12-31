@@ -3,6 +3,9 @@ package v1alpha1
 const (
 	WorkflowLabel = "rlinf.io/workflow"
 
+	// JobOriginalCreatedAtAnnotation preserves the first Job instance's creation time across restores.
+	JobOriginalCreatedAtAnnotation = "rlark.io/original-created-at"
+
 	ClusterStoppedAnnotation = "rlark.io/stopped"
 	// ClusterDrainSuspendedAnnotation records that Task.Spec.Suspended was set by a
 	// cluster drain, so cancelling the drain only resumes Tasks the drain suspended.

@@ -33,7 +33,9 @@ device-plugin 是入口。启动时它依次：
 1. 向 kubelet 注册并申报 `rlinf.io/device[-<model>]` 资源。
 2. 探测硬件，生成 ros-controller / ros2-controller / camera-controller 的 YAML 配置。
 3. 启动控制器 —— 每个可独立选择本地子进程或 Pod 模式（`manager_mode: local | pod | disabled`）。
-4. 收到 `Allocate` 请求时，把 socket 目录（`/var/run/rlark`）与 CLI 目录（`/opt/rlinf/bin`）注入业务 Pod，并通过 `RLINF_EMBODIED_*` 环境变量告知哪些运行时可用，同时暴露其 socket 路径（`RLINF_EMBODIED_{ROS,ROS2,CAMERA}_SOCKET_PATH`），使 CLI 无需硬编码即可连接。配置 `host_devices` 下列出的宿主 `/dev/*` 节点会作为 `DeviceSpec` 直接透传挂载（不经过控制器）。当配置了 `host_macvlans` 时，插件还会在 `/var/run/rlark/devinit.sock` 上启动一个按需设备 gRPC 服务；Pod 的 init 容器执行 `devinit setup` 即可把节点配置的 macvlan 注入到自身网络命名空间。
+4. 收到 `Allocate` 请求时，把宿主 socket 目录（`/var/run/rlark`）只读挂载到 `/var/run/rlark-device`，并注入 CLI 目录（`/opt/rlinf/bin`）注入业务 Pod，并通过 `RLINF_EMBODIED_*` 环境变量告知哪些运行时可用，同时暴露其 socket 路径（`RLINF_EMBODIED_{ROS,ROS2,CAMERA}_SOCKET_PATH`），使 CLI 无需硬编码即可连接。配置 `host_devices` 下列出的宿主 `/dev/*` 节点会作为 `DeviceSpec` 直接透传挂载（不经过控制器）。当配置了 `host_macvlans` 时，插件还会在 `/var/run/rlark/devinit.sock` 上启动一个按需设备 gRPC 服务；Pod 的 init 容器执行 `devinit setup` 即可把节点配置的 macvlan 注入到自身网络命名空间。
+
+业务容器应通过注入的 `RLINF_EMBODIED_*_SOCKET_PATH` 连接服务，而不是硬编码宿主路径。独立的只读挂载避免开放宿主目录写权限，也不会与任务的 `/var/run/rlark/ssh`、`/var/run/rlark/processes` 挂载冲突。启用 webhook 时，临时初始化或监听失败会限速重试直到成功或进程停止，不影响设备分配；`failurePolicy: Ignore` 下重试期间仍可能放行未注入初始化容器的 Pod，恢复后不会补注入已有 Pod。
 
 业务 Pod 随后用挂载进来的 CLI（或直接走 gRPC）驱动硬件。
 
@@ -254,20 +256,26 @@ host_macvlans:
   - host_nic: eno1            # 为空时按 IP 子网自动探测
     name: macvlan0
     ip: 172.16.0.0/24         # 网络地址 → 自动挑选未用主机 IP
+    # ip_start: 172.16.0.100
+    # ip_end: 172.16.0.149
     gateway: 172.16.0.1       # 可选，机器人子网的默认网关
 ```
+
+[节点地址范围与初始化故障处理](../rlark/docs/zh/admin-guide/embodied-runtime.md)
 
 列表非空时，插件会注入 `RLINF_EMBODIED_DEVINIT_ENABLED=1` 与 `RLINF_EMBODIED_DEVINIT_SOCKET_PATH`，供 init 容器 / CLI 发现该服务。配置过程幂等 —— 同一 pause 网络命名空间中上一个容器实例遗留的接口会被复用。
 
 #### 准入 webhook（自动注入 devinit）
 
-上面的 init 容器可以由 device plugin 自带的 **mutating webhook 自动注入**，运维无需在每个业务 Pod 里手写。当启用 `--webhook` 且配置了 `host_macvlans` 时，device plugin 会启动一个 HTTPS webhook，拦截 Pod 的 CREATE/UPDATE：对任何申请 `rlinf.io/device[-<model>]` 的 Pod，追加一个名为 `rlark-devinit`、执行 `devinit setup` 的 init 容器。被注入的容器只**声明同一设备资源** —— device plugin 的 `Allocate` 会为它注入 RunDir socket 挂载和 `RLINF_EMBODIED_DEVINIT_SOCKET_PATH` 环境变量，webhook 无需添加任何额外卷或挂载。未申请资源的 Pod（以及使用 `hostNetwork` 的 Pod，由 `devinit` 处理）不受影响。
+上面的 init 容器可以由 device plugin 自带的 **mutating webhook 自动注入**，运维无需在每个业务 Pod 里手写。启用 `--webhook` 时，device plugin 会启动一个 HTTPS webhook，不依赖本节点是否配置了 `host_macvlans`，拦截 Pod 的 CREATE/UPDATE：对任何申请 `rlinf.io/device[-<model>]` 的 Pod，追加一个名为 `rlark-devinit`、执行 `devinit setup` 的 init 容器。被注入的容器只**声明同一设备资源** —— device plugin 的 `Allocate` 会为它注入 RunDir socket 挂载和 `RLINF_EMBODIED_DEVINIT_SOCKET_PATH` 环境变量，webhook 无需添加任何额外卷或挂载。未申请资源的 Pod（以及使用 `hostNetwork` 的 Pod，由 `devinit` 处理）不受影响。
+
+Service 后所有启用 webhook 的同模型插件提供一致的准入行为，包括未配置宿主 macvlan 的节点。初始化使用业务 Pod 最终所在节点的本地设备服务；该节点不存在初始化 socket 时，`devinit` 跳过初始化。不同模型共用一个 Service 仍不受支持。
 
 该 webhook 具备**自动 CA 管理**：
 
 1. 从 Secret 读取 CA 证书+私钥（设置了 `--webhook-ca-secret-name` 时），否则在内存中生成自签名 CA。
-2. 读取 `MutatingWebhookConfiguration`（由 `--webhook-mutating-config` 指定）；当某 webhook 的 `caBundle` 为空时，把 CA 证书 patch 进去。
-3. 用该 CA 签发服务证书并启动 HTTPS 服务。
+2. 用该 CA 签发服务证书。
+3. 监听前读取 `MutatingWebhookConfiguration`（由 `--webhook-mutating-config` 指定）；当某 webhook 的 `caBundle` 为空时，把 CA 证书 patch 进去。启动失败后的重试复用同一 CA 与服务证书。
 
 `caBundle` 非空时 webhook 不动它（视为已托管）；不匹配时打印告警。init 镜像默认取自动发现的 device plugin 镜像（downward API），回退到 `busybox:latest`。devinit 二进制从宿主通过 BinDir 挂载，镜像无需包含它。
 
@@ -275,7 +283,7 @@ device-plugin CLI 参数：
 
 | 参数 | 用途 |
 |------|------|
-| `--webhook` | 启用 webhook（要求配置中存在 `host_macvlans`）。 |
+| `--webhook` | 启用 webhook，包括本节点未配置 `host_macvlans` 的情况。 |
 | `--webhook-addr` | HTTPS 监听地址（默认 `:9443`）。 |
 | `--webhook-path` | 准入端点路径（默认 `/mutate`）。 |
 | `--webhook-mutating-config` | 待自动管理 `caBundle` 的 `MutatingWebhookConfiguration` 名称。 |
@@ -283,7 +291,7 @@ device-plugin CLI 参数：
 | `--webhook-ca-secret-name` / `--webhook-ca-secret-namespace` | 持久化 CA 的 Secret（留空 = 内存中生成）。 |
 | `--webhook-devinit-image` | 注入的 init 容器镜像（默认：自动发现的 device plugin 镜像，回退到 `busybox:latest`）。二进制从宿主挂载，镜像无需包含 devinit。 |
 
-参见 [Helm chart](./charts/embodied-runtime) 的 `webhook:` 值，提供一键式部署：渲染 webhook Service、`MutatingWebhookConfiguration`（`caBundle` 留空）、所需 RBAC（集群级 `mutatingwebhookconfigurations` 的 get/patch + 命名空间级 `secrets`），并把上述参数全部接进 device-plugin DaemonSet。启用方式：
+参见 [Helm chart](./charts/embodied-runtime) 的 `webhook:` 值，提供一键式部署：渲染 webhook Service、`MutatingWebhookConfiguration`（不声明运行时维护的 `caBundle`）、所需 RBAC（集群级 `mutatingwebhookconfigurations` 的 get/patch + 命名空间级 `secrets`），并把上述参数全部接进 device-plugin DaemonSet。启用方式：
 
 ```yaml
 webhook:
@@ -292,19 +300,24 @@ webhook:
   failurePolicy: Ignore   # Ignore = webhook 不可用时也放行 Pod（无 macvlan）；Fail = 拒绝
   caSecret:               # 持久化 CA，跨重启复用（推荐）
     name: devinit-ca
-    namespace: rlark-system   # 默认取发布命名空间
+    namespace: ""        # 默认与 device-plugin 同命名空间
   # devinitImage: ""      # 默认取 .Values.devicePlugin.image，回退到 busybox:latest（二进制从宿主挂载）
 ```
 
-webhook 仅在 `webhook.enabled` 与 `config.hostMacvlans` **同时**设置时渲染；未配置 macvlan 时启用它无效（handler 不注入任何内容）。
+独立 chart 仅在 `webhook.enabled` 为 true 且全局 `config.hostMacvlans` 或节点覆盖 `host_macvlans` 非空时渲染 webhook。RLark 内置 Addon 使用同一份 chart 默认值：宿主 macvlan 配置推导插件 hostPID，但不会自动开启 webhook。需要自动注入 devinit 时，将 Addon 的 `webhookEnabled` 开关设为 true。
 
 ---
 
 ## 部署
 
+### Chart 与内置 Addon
+
+唯一模板源是 `charts/embodied-runtime`。父目录 `charts/` 是纯资源 Go 模块，使用 `all:` embed 包含 Helm helpers；RLark Addon 用 Helm SDK 离线渲染同一份 chart，直接采用其 `values.yaml` 默认值（model 为空，控制器和 webhook 关闭），仅用户参数覆盖默认值，仍由 Agent 管理资源生命周期，不创建 Helm release。可选的 `rosEnabled`、`cameraEnabled`、`ros2Enabled`、`webhookEnabled` 开关仅提供 true/false，默认 false，覆盖高级 YAML 中对应的 enabled 字段。高级配置（YAML）（`chartValues`）使用原生配置字段，可配置 model、hostDevices、ROS types、ROS2 等；优先级为 chart 默认 < 高级 values < 独立参数（含开关默认值）< 管理的命名空间，map 递归合并，列表整体替换。节点覆盖使用 `nodeOverrides` 中的原生插件字段，由 yq init 容器合并。Chart 更新需要重新构建 Agent/Gateway。业务 Pod 不增加特权。
+
+
 ### Helm chart
 
-推荐使用 [Helm chart](./charts/embodied-runtime)，它渲染 DaemonSet、ConfigMap、RBAC、可选的 headless Service，以及 —— 当 `webhook.enabled` 与 `config.hostMacvlans` 同时设置时 —— 准入 webhook 的 Service、`MutatingWebhookConfiguration` 与集群级 RBAC。所有可调项见 [`charts/embodied-runtime/values.yaml`](./charts/embodied-runtime/values.yaml)。
+推荐使用 [Helm chart](./charts/embodied-runtime)，它渲染 DaemonSet、ConfigMap、RBAC、可选的 headless Service，以及 —— 当 `webhook.enabled` 开启且全局或节点覆盖包含宿主 macvlan 时 —— 准入 webhook 的 Service、`MutatingWebhookConfiguration` 与集群级 RBAC。所有可调项见 [`charts/embodied-runtime/values.yaml`](./charts/embodied-runtime/values.yaml)。
 
 ```bash
 # 最小部署（无控制器、无 webhook）

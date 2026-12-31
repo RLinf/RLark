@@ -250,7 +250,7 @@ func decodeJSONValue(value *commonv1.TypedValue, want agentruntime.ObjectKind, t
 }
 
 func toWireTaskIdentity(task agentruntime.TaskIdentity) *commonv1.TaskIdentity {
-	return &commonv1.TaskIdentity{LogicalId: &commonv1.LogicalTaskId{Namespace: task.Logical.Namespace, Name: task.Logical.Name}, ObjectUid: task.ObjectUID, Generation: task.Generation}
+	return &commonv1.TaskIdentity{TenantId: task.TenantID, LogicalId: &commonv1.LogicalTaskId{Namespace: task.Logical.Namespace, Name: task.Logical.Name}, ObjectUid: task.ObjectUID, Generation: task.Generation}
 }
 
 func fromWireTaskIdentity(task *commonv1.TaskIdentity) (agentruntime.TaskIdentity, error) {
@@ -261,7 +261,7 @@ func fromWireTaskIdentity(task *commonv1.TaskIdentity) (agentruntime.TaskIdentit
 	if err := logical.Validate(); err != nil {
 		return agentruntime.TaskIdentity{}, err
 	}
-	return agentruntime.TaskIdentity{Logical: logical, ObjectUID: task.GetObjectUid(), Generation: task.GetGeneration()}, nil
+	return agentruntime.TaskIdentity{TenantID: task.GetTenantId(), Logical: logical, ObjectUID: task.GetObjectUid(), Generation: task.GetGeneration()}, nil
 }
 
 func toWireType(kind agentruntime.ObjectKind) *commonv1.TypeReference {

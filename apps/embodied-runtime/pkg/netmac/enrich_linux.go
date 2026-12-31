@@ -3,6 +3,7 @@
 package netmac
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -82,26 +83,7 @@ func EnrichMACVLANConfig(cfg *MACVLANConfig, logPrefix string) {
 	log.Printf("%s enrich macvlan %q: auto-picked IP %s", prefix, cfg.Name, cfg.IP)
 }
 
-// probeFreeIP returns the first free IPv4 in ipNet (priority order from
-// startOctet) confirmed by an active ARP probe run in the host netns: an IP
-// is free iff nothing on the host's L2 segment replies to an ARP request for
-// it. This is live and self-cleaning — when a pod's netns is torn down its
-// macvlan disappears, so the IP stops replying and is reclaimable, with no
-// in-process table to leak.
-//
-// Candidates are probed in parallel batches: a batch sends one ARP request
-// per candidate back-to-back (broadcast), then reads replies for a short
-// window, so a batch's cost is ~one window regardless of how many candidates
-// it holds — it stays fast even when the subnet is nearly full. The
-// lowest-index free candidate in the first batch with any free candidate is
-// returned (deterministic priority).
-//
-// A self-test guards against a silently-broken probe: the host replies to
-// ARP for its own IP, so if the probe reports the host IP as free we know
-// the probe is unusable (wrong netns, no CAP_NET_RAW, bad interface) and fall
-// back to the passive ARP-cache selection — never handing out an unverified
-// IP. hostIP is also excluded from the candidate list. nic must be the
-// host's physical interface on the robot subnet.
+// Standalone controller compatibility path. Device setup uses strict probing.
 func probeFreeIP(ipNet *net.IPNet, nic string, hostIP net.IP, startOctet int) net.IP {
 	candidates := candidateIPs(ipNet, hostIP, startOctet)
 	if len(candidates) == 0 {
@@ -114,21 +96,15 @@ func probeFreeIP(ipNet *net.IPNet, nic string, hostIP net.IP, startOctet int) ne
 	}
 	defer probe.Close()
 
-	// Self-test: the host must reply to ARP for its own IP. A "free" result
-	// here means the probe is not actually seeing host traffic → unusable.
-	if hostIP != nil {
-		if free := probe.probeBatchFree([]net.IP{hostIP.To4()}); free[hostIP.To4().String()] {
-			log.Printf("[netmac] arp self-test: host IP %s reported free — probe unusable, falling back to passive ARP cache", hostIP)
-			return passivePick(ipNet, hostIP, startOctet)
-		}
-	}
-
 	for i := 0; i < len(candidates); i += arpProbeBatch {
 		end := i + arpProbeBatch
 		if end > len(candidates) {
 			end = len(candidates)
 		}
-		free := probe.probeBatchFree(candidates[i:end])
+		free, err := probe.probeBatchFree(context.Background(), candidates[i:end])
+		if err != nil {
+			return passivePick(ipNet, hostIP, startOctet)
+		}
 		for _, c := range candidates[i:end] {
 			if free[c.To4().String()] {
 				return c
@@ -140,11 +116,14 @@ func probeFreeIP(ipNet *net.IPNet, nic string, hostIP net.IP, startOctet int) ne
 
 // passivePick selects an IP using the passive host ARP cache — the original,
 // non-live method. Used as a fallback when the active ARP probe is
-// unavailable or fails its self-test. Unlike the active probe it cannot
+// unavailable. Unlike the active probe it cannot
 // reclaim an IP whose pod has died (the ARP cache may still list it), so it
 // is best-effort.
 func passivePick(ipNet *net.IPNet, hostIP net.IP, startOctet int) net.IP {
 	used := readHostARPCache()
+	if used == nil {
+		used = map[string]bool{}
+	}
 	if hostIP != nil {
 		used[hostIP.String()] = true
 	}

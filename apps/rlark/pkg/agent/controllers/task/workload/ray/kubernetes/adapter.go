@@ -31,6 +31,7 @@ import (
 	executionprocess "github.com/rlinf/rlark/apps/rlark/pkg/execution/process"
 	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/workload"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 // NamespaceResolver maps a management Task identity to local Kubernetes placement.
@@ -446,6 +447,7 @@ func decodeConfiguration(request workload.CompileRequest) (*rlarkv1alpha1.Task, 
 	identity := request.Task.Identity
 	task := &rlarkv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: identity.Logical.Name, Namespace: identity.Logical.Namespace, UID: types.UID(identity.ObjectUID), Generation: identity.Generation}}
 	task.Annotations = map[string]string{rlarkv1alpha1.RayRoleAnnotation: string(ray.Role)}
+	tenant.Inherit(&request.Task.Configuration.Template, task)
 	if ray.HeadTaskName != "" {
 		task.Annotations[rlarkv1alpha1.RayHeadTaskNameAnnotation] = ray.HeadTaskName
 	}

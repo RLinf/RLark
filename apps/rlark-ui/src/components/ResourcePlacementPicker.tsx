@@ -16,10 +16,8 @@ import {
 } from "../utils/nodeState";
 import {
   getGPUResourceKey,
-  getNodeDeviceModel,
   getNodeGPUModel,
   getNodeLocation,
-  selectDeviceResourceKey,
 } from "../utils/nodes";
 import { parseNodeSelectorStr, selectorToStr } from "../utils/job";
 import {
@@ -34,6 +32,8 @@ type ResourceKind = "gpu" | "device" | "compute";
 const UNLABELED_GPU = "__unlabeled_gpu__";
 const unlabeledGPULabel = (zh: boolean) =>
   zh ? "未标注 GPU" : "Unlabeled GPU";
+const deviceResourceLabel = (key: string, zh: boolean) =>
+  key === "rlinf.io/device" ? (zh ? "端侧设备" : "Edge device") : key;
 
 type NodeResource = {
   node: CRDNodeLite;
@@ -72,7 +72,8 @@ const quantity = (value?: string) => {
 };
 
 const requestedResourceAmount = (gpu: string, device?: string) => {
-  const parsed = Number.parseInt(device ?? gpu, 10);
+  if (Number(gpu) <= 0 && device !== undefined) return 1;
+  const parsed = Number.parseInt(gpu, 10);
   return Number.isFinite(parsed) ? Math.max(0, parsed) : 1;
 };
 
@@ -105,28 +106,31 @@ function nodeResources(
     });
   }
 
-  const deviceKey = selectDeviceResourceKey(capacity, allocatable);
-  const deviceTotal = deviceKey
-    ? quantity(capacity[deviceKey] ?? allocatable[deviceKey])
-    : 0;
-  if (deviceKey && deviceTotal > 0) {
-    const deviceModel = getNodeDeviceModel(fullNode);
+  const deviceKeys = Array.from(
+    new Set([...Object.keys(capacity), ...Object.keys(allocatable)]),
+  )
+    .filter(
+      (key) =>
+        (key === "rlinf.io/device" || key.startsWith("rlinf.io/device-")) &&
+        quantity(capacity[key] ?? allocatable[key]) > 0,
+    )
+    .sort();
+  for (const deviceKey of deviceKeys) {
     resources.push({
       node,
       kind: "device",
-      model: deviceModel || "__unset_device_model__",
-      resourceKey: deviceModel ? deviceKey : "",
-      total: deviceModel ? deviceTotal : 0,
-      free: deviceModel
-        ? availableResource(
-            allocatable[deviceKey],
-            used[deviceKey],
-            reclaimable[deviceKey],
-          )
-        : 0,
-      configured: Boolean(deviceModel),
+      model: deviceKey,
+      resourceKey: deviceKey,
+      total: quantity(capacity[deviceKey] ?? allocatable[deviceKey]),
+      free: availableResource(
+        allocatable[deviceKey],
+        used[deviceKey],
+        reclaimable[deviceKey],
+      ),
+      configured: true,
     });
-  } else if (resources.length === 0) {
+  }
+  if (resources.length === 0) {
     resources.push({
       node,
       kind: "device",
@@ -189,6 +193,7 @@ export function ResourcePlacementPicker({
   replicas,
   gpu,
   devices,
+  usingDevices = devices.length > 0,
   onChange,
   onPlacementModeChange,
 }: {
@@ -202,12 +207,16 @@ export function ResourcePlacementPicker({
   replicas: number;
   gpu: string;
   devices: Array<{ name: string; quantity: string }>;
-  onChange: (next: {
-    nodeSelector: string;
-    replicas: number;
-    gpu: string;
-    devices: Array<{ name: string; quantity: string }>;
-  }) => void;
+  usingDevices?: boolean;
+  onChange: (
+    next: {
+      nodeSelector: string;
+      replicas: number;
+      gpu: string;
+      devices: Array<{ name: string; quantity: string }>;
+    },
+    mode: Mode,
+  ) => void;
   onPlacementModeChange?: (mode: Mode) => void;
 }) {
   const pickerId = useId();
@@ -238,9 +247,13 @@ export function ResourcePlacementPicker({
   const externalDeviceAmount = devices[0]?.quantity;
 
   useEffect(() => {
-    const nextAmount = requestedResourceAmount(gpu, externalDeviceAmount);
+    const nextAmount = selectedOptionId.startsWith("device:")
+      ? selectedOptionId === "device:__undiscovered_device__"
+        ? 0
+        : 1
+      : requestedResourceAmount(gpu);
     setResourceAmount(nextAmount);
-  }, [externalDeviceAmount, gpu]);
+  }, [externalDeviceAmount, gpu, selectedOptionId]);
 
   const resources = useMemo(
     () =>
@@ -306,6 +319,7 @@ export function ResourcePlacementPicker({
     const requestedDevice = devices[0]?.name;
     const requestedGpu = quantity(gpu) > 0;
     const matchingOption =
+      resourceOptions.find((option) => requestedGpu && option.kind === "gpu") ??
       resourceOptions.find(
         (option) =>
           requestedDevice &&
@@ -314,7 +328,6 @@ export function ResourcePlacementPicker({
             (resource) => resource.resourceKey === requestedDevice,
           ),
       ) ??
-      resourceOptions.find((option) => requestedGpu && option.kind === "gpu") ??
       resourceOptions.find((option) =>
         option.resources.some((resource) =>
           selectedNames.has(resource.node.metadata.name),
@@ -372,14 +385,12 @@ export function ResourcePlacementPicker({
   const displayModel =
     model === UNLABELED_GPU
       ? unlabeledGPULabel(zh)
-      : model === "__unset_device_model__"
+      : model === "__undiscovered_device__"
         ? zh
-          ? "未设置设备型号"
-          : "Device model not set"
-        : model === "__undiscovered_device__"
-          ? zh
-            ? "未发现设备"
-            : "No device discovered"
+          ? "未发现设备"
+          : "No device discovered"
+        : kind === "device"
+          ? deviceResourceLabel(model, zh)
           : model;
   const isUnconfiguredDevice =
     kind === "device" &&
@@ -411,9 +422,23 @@ export function ResourcePlacementPicker({
   const unavailableCount = candidates.filter(
     (resource) => !isSelectable(resource),
   ).length;
-  const free = selectedOption?.freeDevices ?? 0;
+  const placementNames = (
+    parseNodeSelectorStr(nodeSelector)["kubernetes.io/hostname"] ?? ""
+  )
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const summaryCandidates =
+    mode === "model" && placementNames.length > 0
+      ? candidates.filter((resource) =>
+          placementNames.includes(resource.node.metadata.name),
+        )
+      : candidates;
+  const free = summaryCandidates
+    .filter(isAvailable)
+    .reduce((sum, resource) => sum + resource.free, 0);
   const requested = replicas * resourceAmount;
-  const eligibleNames = candidates
+  const eligibleNames = summaryCandidates
     .filter(
       (resource) =>
         isAvailable(resource) &&
@@ -429,22 +454,25 @@ export function ResourcePlacementPicker({
           (!resource.configured || resource.free >= nextPerWorker),
       )
       .map((resource) => resource.node.metadata.name);
-    onChange({
-      nodeSelector: names.length
-        ? selectorToStr({ "kubernetes.io/hostname": names.join(",") })
-        : "",
-      replicas: nextReplicas,
-      gpu: kind === "gpu" ? String(nextPerWorker) : "0",
-      devices:
-        kind === "device" && candidates[0]?.resourceKey
-          ? [
-              {
-                name: candidates[0].resourceKey,
-                quantity: String(nextPerWorker),
-              },
-            ]
-          : [],
-    });
+    onChange(
+      {
+        nodeSelector: names.length
+          ? selectorToStr({ "kubernetes.io/hostname": names.join(",") })
+          : "",
+        replicas: nextReplicas,
+        gpu: kind === "gpu" ? String(nextPerWorker) : "0",
+        devices:
+          kind === "device" && candidates[0]?.resourceKey
+            ? [
+                {
+                  name: candidates[0].resourceKey,
+                  quantity: "1",
+                },
+              ]
+            : [],
+      },
+      "model",
+    );
   };
 
   useEffect(() => {
@@ -456,20 +484,23 @@ export function ResourcePlacementPicker({
     if (mode === "model") {
       commitModel(Math.max(1, replicas), resourceAmount);
     } else {
-      onChange({
-        nodeSelector: "",
-        replicas: 0,
-        gpu: kind === "gpu" ? String(resourceAmount) : "0",
-        devices:
-          kind === "device" && candidates[0]?.resourceKey
-            ? [
-                {
-                  name: candidates[0].resourceKey,
-                  quantity: String(resourceAmount),
-                },
-              ]
-            : [],
-      });
+      onChange(
+        {
+          nodeSelector: "",
+          replicas: 0,
+          gpu: kind === "gpu" ? String(resourceAmount) : "0",
+          devices:
+            kind === "device" && candidates[0]?.resourceKey
+              ? [
+                  {
+                    name: candidates[0].resourceKey,
+                    quantity: "1",
+                  },
+                ]
+              : [],
+        },
+        mode,
+      );
     }
     // Rebuild the hostname selector whenever the chosen resource pool changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -481,7 +512,9 @@ export function ResourcePlacementPicker({
       (resource) => !resource.configured,
     )
       ? 0
-      : Math.max(1, resourceAmount);
+      : option?.kind === "device"
+        ? 1
+        : Math.max(1, resourceAmount);
     setResourceAmount(nextAmount);
     setSelectedOptionId(optionId);
     setSelected(new Set());
@@ -494,19 +527,22 @@ export function ResourcePlacementPicker({
     );
     const resourceKey =
       selectedResources[0]?.resourceKey ?? candidates[0]?.resourceKey;
-    onChange({
-      nodeSelector: next.size
-        ? selectorToStr({
-            "kubernetes.io/hostname": Array.from(next).join(","),
-          })
-        : "",
-      replicas: next.size,
-      gpu: kind === "gpu" ? String(amount) : "0",
-      devices:
-        kind === "device" && resourceKey
-          ? [{ name: resourceKey, quantity: String(amount) }]
-          : [],
-    });
+    onChange(
+      {
+        nodeSelector: next.size
+          ? selectorToStr({
+              "kubernetes.io/hostname": Array.from(next).join(","),
+            })
+          : "",
+        replicas: next.size,
+        gpu: kind === "gpu" ? String(amount) : "0",
+        devices:
+          kind === "device" && resourceKey
+            ? [{ name: resourceKey, quantity: "1" }]
+            : [],
+      },
+      "manual",
+    );
   };
 
   // 改规格不是重新选节点：只剔除空闲量不再满足新规格的节点，其余选择保留。
@@ -677,10 +713,8 @@ export function ResourcePlacementPicker({
                           ? zh
                             ? "未发现设备"
                             : "No device discovered"
-                          : option.model === "__unset_device_model__"
-                            ? zh
-                              ? "未设置设备型号"
-                              : "Device model not set"
+                          : option.kind === "device"
+                            ? deviceResourceLabel(option.model, zh)
                             : option.model}
                     </strong>
                   </span>
@@ -698,12 +732,10 @@ export function ResourcePlacementPicker({
           </div>
 
           <div className="placement-plan-controls">
-            {kind !== "compute" && (
+            {kind === "gpu" && (
               <label className="placement-field">
                 <span className="placement-field-label">
-                  {zh
-                    ? `单 Worker ${kind === "gpu" ? "GPU" : "设备"}数量`
-                    : "Resources per worker"}
+                  {zh ? "单 Worker GPU 数量" : "GPUs per worker"}
                 </span>
                 <IntegerField
                   value={resourceAmount}
@@ -754,20 +786,23 @@ export function ResourcePlacementPicker({
                       setMode("manual");
                       onPlacementModeChange?.("manual");
                       setSelected(new Set());
-                      onChange({
-                        nodeSelector: "",
-                        replicas: 0,
-                        gpu: kind === "gpu" ? String(resourceAmount) : "0",
-                        devices:
-                          kind === "device" && candidates[0]?.resourceKey
-                            ? [
-                                {
-                                  name: candidates[0].resourceKey,
-                                  quantity: String(resourceAmount),
-                                },
-                              ]
-                            : [],
-                      });
+                      onChange(
+                        {
+                          nodeSelector: "",
+                          replicas: 0,
+                          gpu: kind === "gpu" ? String(resourceAmount) : "0",
+                          devices:
+                            kind === "device" && candidates[0]?.resourceKey
+                              ? [
+                                  {
+                                    name: candidates[0].resourceKey,
+                                    quantity: "1",
+                                  },
+                                ]
+                              : [],
+                        },
+                        "manual",
+                      );
                     }}
                   />
                   <span>{zh ? "指定节点" : "Select nodes"}</span>
@@ -822,14 +857,10 @@ export function ResourcePlacementPicker({
                 <p className="placement-manual-hint">
                   {zh
                     ? isUnconfiguredDevice
-                      ? model === "__unset_device_model__"
-                        ? "显示有设备资源但未设置设备型号的节点，不申请设备资源。点击单选，拖拽可批量选择或取消。"
-                        : "显示尚未发现 GPU 或端侧设备资源的未分类节点。点击单选，拖拽可批量选择或取消。"
+                      ? "显示尚未发现 GPU 或端侧设备资源的未分类节点。点击单选，拖拽可批量选择或取消。"
                       : `仅显示空闲数量不少于 ${resourceAmount} ${resourceUnit}${kind === "gpu" ? " " : ""}的节点。点击单选，拖拽可批量选择或取消。`
                     : isUnconfiguredDevice
-                      ? model === "__unset_device_model__"
-                        ? "Showing nodes with device resources but no configured device model; no device resource is requested. Click or drag to select."
-                        : "Showing unclassified nodes without discovered GPU or edge-device resources. Click or drag to select."
+                      ? "Showing unclassified nodes without discovered GPU or edge-device resources. Click or drag to select."
                       : `Showing nodes with at least ${resourceAmount} ${resourceUnit} available. Click or drag to select and deselect.`}
                 </p>
                 <label className="placement-node-grid-toggle">
@@ -944,15 +975,13 @@ export function ResourcePlacementPicker({
                         <span>
                           {resource.model === UNLABELED_GPU
                             ? unlabeledGPULabel(zh)
-                            : resource.model === "__unset_device_model__"
-                              ? zh
-                                ? "未设置设备型号"
-                                : "Device model not set"
-                              : resource.configured
-                                ? resource.model
-                                : zh
-                                  ? "未分类 · 未发现设备"
-                                  : "Unclassified · No device discovered"}
+                            : resource.configured
+                              ? resource.kind === "device"
+                                ? deviceResourceLabel(resource.model, zh)
+                                : resource.model
+                              : zh
+                                ? "未分类 · 未发现设备"
+                                : "Unclassified · No device discovered"}
                         </span>
                         <span>
                           <b>{resource.free}</b> / {resource.total}
@@ -971,41 +1000,47 @@ export function ResourcePlacementPicker({
                 {isUnconfiguredDevice
                   ? mode === "model"
                     ? zh
-                      ? `已配置 ${Math.max(1, replicas)} 个 Worker，调度到${model === "__unset_device_model__" ? "未设置设备型号" : "未发现设备"}的节点`
-                      : `${Math.max(1, replicas)} workers configured for nodes ${model === "__unset_device_model__" ? "without a configured device model" : "without discovered devices"}`
+                      ? `已配置 ${Math.max(1, replicas)} 个 Worker，调度到未发现设备的节点`
+                      : `${Math.max(1, replicas)} workers configured for nodes without discovered devices`
                     : zh
-                      ? `已选择 ${selected.size} 个${model === "__unset_device_model__" ? "未设置设备型号" : "未发现设备"}节点，将创建 ${selected.size} 个 Worker`
-                      : `${selected.size} nodes ${model === "__unset_device_model__" ? "without a configured device model" : "without discovered devices"} selected, ${selected.size} workers`
-                  : kind === "compute"
+                      ? `已选择 ${selected.size} 个未发现设备节点，将创建 ${selected.size} 个 Worker`
+                      : `${selected.size} nodes without discovered devices selected, ${selected.size} workers`
+                  : kind === "device"
                     ? mode === "model"
                       ? zh
-                        ? `已配置 ${Math.max(1, replicas)} 个 Worker`
-                        : `${Math.max(1, replicas)} workers configured`
+                        ? `已配置 ${Math.max(1, replicas)} 个 Worker，${usingDevices ? "使用设备" : "不使用设备"}`
+                        : `${Math.max(1, replicas)} workers configured, ${usingDevices ? "using devices" : "without devices"}`
                       : zh
-                        ? `已选择 ${selected.size} 个节点，将创建 ${selected.size} 个 Worker`
-                        : `${selected.size} nodes selected, ${selected.size} workers`
-                    : mode === "model"
-                      ? zh
-                        ? `已配置 ${Math.max(1, replicas)} 个 Worker，共申请 ${requested} 个${kind === "gpu" ? " GPU" : "设备"}`
-                        : `${Math.max(1, replicas)} workers configured, ${requested} resources requested`
-                      : zh
-                        ? `已选择 ${selected.size} 个节点，将创建 ${selected.size} 个 Worker，共申请 ${selected.size * resourceAmount} 个${kind === "gpu" ? " GPU" : "设备"}`
-                        : `${selected.size} nodes selected, ${selected.size} workers, ${selected.size * resourceAmount} resources requested`}
+                        ? `已选择 ${selected.size} 个节点，将创建 ${selected.size} 个 Worker，${usingDevices ? "使用设备" : "不使用设备"}`
+                        : `${selected.size} nodes selected, ${selected.size} workers, ${usingDevices ? "using devices" : "without devices"}`
+                    : kind === "compute"
+                      ? mode === "model"
+                        ? zh
+                          ? `已配置 ${Math.max(1, replicas)} 个 Worker`
+                          : `${Math.max(1, replicas)} workers configured`
+                        : zh
+                          ? `已选择 ${selected.size} 个节点，将创建 ${selected.size} 个 Worker`
+                          : `${selected.size} nodes selected, ${selected.size} workers`
+                      : mode === "model"
+                        ? zh
+                          ? `已配置 ${Math.max(1, replicas)} 个 Worker，共申请 ${requested} 个${kind === "gpu" ? " GPU" : "设备"}`
+                          : `${Math.max(1, replicas)} workers configured, ${requested} resources requested`
+                        : zh
+                          ? `已选择 ${selected.size} 个节点，将创建 ${selected.size} 个 Worker，共申请 ${selected.size * resourceAmount} 个${kind === "gpu" ? " GPU" : "设备"}`
+                          : `${selected.size} nodes selected, ${selected.size} workers, ${selected.size * resourceAmount} resources requested`}
               </strong>
               <small>
                 {isUnconfiguredDevice
                   ? zh
-                    ? model === "__unset_device_model__"
-                      ? "仅按未设置设备型号的节点调度，不申请设备资源"
-                      : "仅按未分类节点调度，不申请未发现的设备资源"
-                    : model === "__unset_device_model__"
-                      ? "Schedules nodes without a configured device model and does not request device resources"
-                      : "Schedules unclassified nodes without requesting undiscovered device resources"
-                  : kind === "compute"
-                    ? zh
-                      ? `通用计算 · ${model}`
-                      : `General compute · ${model}`
-                    : `${zh ? "单 Worker：" : "Per worker: "}${resourceAmount} × ${displayModel}`}
+                    ? "仅按未分类节点调度，设备申请以高级配置为准"
+                    : "Schedules unclassified nodes; device requests follow Advanced settings"
+                  : kind === "device"
+                    ? displayModel
+                    : kind === "compute"
+                      ? zh
+                        ? `通用计算 · ${model}`
+                        : `General compute · ${model}`
+                      : `${zh ? "单 Worker：" : "Per worker: "}${resourceAmount} × ${displayModel}`}
               </small>
             </div>
             {mode === "model" ? (
@@ -1040,12 +1075,15 @@ export function ResourcePlacementPicker({
                 type="button"
                 onClick={() => {
                   setSelected(new Set());
-                  onChange({
-                    nodeSelector: "",
-                    replicas: 0,
-                    gpu: "0",
-                    devices: [],
-                  });
+                  onChange(
+                    {
+                      nodeSelector: "",
+                      replicas: 0,
+                      gpu: "0",
+                      devices: [],
+                    },
+                    mode,
+                  );
                 }}
               >
                 {zh ? "清空选择" : "Clear"}

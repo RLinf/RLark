@@ -4,6 +4,36 @@ RLark supports batch upgrades of data-plane clusters. By creating an upgrade job
 
 This page covers the operator workflow. For the resource model and component boundaries, see [Cluster Upgrade](../architecture.md#34-cluster-upgrade). To upgrade a single Agent by hand instead of through an upgrade job, see [Agent Installation and Upgrade](agent.md#upgrade).
 
+## Upgrading tenant resources
+
+### Before the upgrade
+
+1. Record the management API, namespace and database targets. Back up both the core and Gateway databases, management resources and relevant Secrets. Verify the recovery procedure and retain the data volumes. As the existing `user`, record Job IDs, storage declarations and registry credential names for comparison. Omit passwords and key material.
+2. Compare the deployed values with the [Helm example](../examples/control-plane-values.yaml). Set `nodeAllocationDB` for allocation-based scheduling and `tenantNetwork` for automatic tenant domains. Both default to null. For external PostgreSQL or an existing volume, provision separate scheduling reader and domain writer roles in the Gateway database before enabling these features. Grant both CONNECT on the database and USAGE on schema public. See the role grants under control-plane storage and recovery below.
+3. Check the platform range and tenant pool against [existing networks](network-security.md). Reserve one free /24 per active tenant, including `default`. Pause affected submissions and writes and follow the shared namespace and volume procedure below.
+
+### Switching components and resuming scheduling
+
+1. Upgrade the Agents in each data cluster first. Verify that both cluster and node Agents are ready. Cluster Agents deliver workloads and credentials. Enable business tenants only once all affected clusters enforce tenant ownership when selecting credentials. For Server storage or bastion changes, also follow the core archive and security rollout procedures on this page.
+2. Upgrade Controller Manager, Gateway and then the UI. Gateway initializes tenants, memberships and credentials at startup without a separate migration Job. Keep scheduling paused until Gateway creates the scheduling view and the reader has access. For external PostgreSQL, have the database administrator grant SELECT on the view. Wait for every Gateway replica to become ready before switching the UI.
+3. Verify node assignments in the admin console. With tenant networking enabled, check that `dm-default-default` is ready for tenant `default`. Keep domains referenced by existing Jobs and verify connectivity between Workers of a new Job.
+4. Sign in to the [user workspace](../user-guide/tenant-accounts.md) as `user@default` with the existing password. Compare Jobs, storage declarations and registry credentials with the inventory. Business objects without a tenant label resolve to `default`. A Job with creator marker `user` maps to the built-in account `u-user`. Jobs without a recorded creator do not automatically grant that account edit rights. Verify SSH public keys separately by personal ownership.
+5. Run a small Job to verify image pulls, mounts, data reads and writes, logs and terminal access. Resume scheduling one tenant at a time. If verification fails, keep writes paused and check connection targets, initialization logs and ownership. Rolling back images leaves database changes in place. Reconcile writes since cutover before restoring backups.
+
+### Historical node assignments
+
+On first Gateway startup with the node allocation import, the built-in `default` tenant receives exclusive use and scheduling grants for its historical nodes. Check **Cluster Management → Node Management** for the resulting assignments. Both the Node and its registered Cluster must have existed when the default tenant was created. The Node must have a default or missing tenant label, a globally unique name, and an unambiguous agent namespace in a listed cluster. The import skips deleting objects, nodes with any existing binding, and objects whose timestamps cannot prove they predate the default tenant (including registration in the same second). An eligible node released before the import is included. Nodes released afterwards stay available for manual assignment, and later registrations require an operator allocation. A management API or database failure delays Gateway startup until a retry completes the import.
+
+### Shared namespaces and volumes
+
+Before switching the Agent, inventory the shared-namespace workload roots (including legacy DaemonSets), Pods, Services, Secrets, ConfigMaps, PVCs, their PVs and StorageClasses in each data cluster. Record the management Task UID and tenant, volume retention policy, and a verified backup. Block new scheduling for the affected workloads and stop the old writers while the old Agent is available. Wait for all old Pods to exit. Leave objects with uncertain ownership in place for operator review. After switching, resume one tenant at a time and verify placement, workload status and data. For rollback, stop the new writers, copy back and verify any new writes, and restore the old workload and Agent before reopening scheduling.
+
+For a registry credential in `rlark-system`, Delivery writes a tenant copy first. A Pod still referencing the old pull Secret blocks pruning its copy. Stop old workloads and wait for their Pods to exit before restarting them in the tenant namespace.
+
+For a CSI StorageClass that refers to `kube-system`, Delivery reports `TargetPlacementFailed`. StorageClass parameters and existing PV volume sources are immutable. Keep the original declaration and credential available while migrating. Create a separate tenant storage declaration for the same backend, pause writers, and back up and verify each volume. Recreate claims using the new class in the tenant namespace, restore or reattach the data using the storage provider’s supported procedure, then verify the application’s data, mount, and read/write operation. Keep a verified rollback path. Retire the old declaration only after every consumer has switched. Check all PV references, including released volumes with the Retain policy, before explicitly removing the legacy CSI credential. Delivery keeps that credential until an operator removes it after verification.
+
+The rclone provisioner needs `patch` on PersistentVolumes to reconcile its deletion finalizer. If a released volume remains Terminating and the provisioner reports a forbidden PV patch, apply the catalog RBAC and wait for reconciliation before retiring the CSI credential.
+
 ## Gateway application data migration
 
 The application database stores Gateway system settings and default login accounts, not Job/Task/Node/
@@ -32,7 +62,10 @@ do not reread old application data, except the separately loaded JWT signing key
 database-backed writes do not update them. Settings and login database outages return `503`, not Secret fallback.
 Historical log requests that cannot read log configuration also return `503`; an actual backend-query failure
 retains the documented Pod-log fallback. Even an empty existing table skips import; missing or malformed fixed-account
-password settings block startup/login and require operator correction, not automatic Secret merging.
+password settings block startup and require operator correction. Gateway copies each fixed account's stored application
+hash into a missing tenant credential row. Login then uses the tenant credential. Restarts and concurrent initializers
+preserve password changes and the existing requirement to change a password. Both the versioned `bcrypt-sha256:`
+format, including long passwords, and existing raw bcrypt tenant credentials support login.
 Implementation details are in the
 [application data package](https://github.com/RLinf/RLark/blob/main/apps/rlark-gateway/pkg/appdata/README.md).
 
@@ -41,6 +74,10 @@ Implementation details are in the
     database writes. Stop all Gateway replicas and reconcile settings/accounts into the selected authority before
     rollback. Database password hashes are not reversible; retain a secure pre-migration backup or reset account
     passwords explicitly. Reusing old Secrets alone does not preserve post-migration changes.
+
+## WebTerminal rollout
+
+Upgrade all Gateway replicas before publishing the console. For rollback, restore the console first. Use HTTPS/WSS and configure proxies to forward the WebSocket upgrade, query parameters and `Sec-WebSocket-Protocol` without logging its value. See the [Pod terminal handshake](../api/reference.md). Verify that a Worker owner can open a terminal while another tab is signed in to the admin console.
 
 ## Create an Upgrade Job
 
@@ -68,6 +105,12 @@ authoritative and subsequent Secret changes are not merged. Lost changes can inc
 password updates and settings edits; repeat and verify required changes through the new services after rollout.
 Missing legacy data produces fresh state; read failures or conflicting
 data fail startup and can be retried after correction. Successful phases persist across retries.
+
+**Tenant node allocations** use `node-allocation-db` (`nodeAllocationDB` in Helm) from the [configuration reference](../reference/configuration.md#managed-control-plane-storage). Keep it in upgrade inputs because a deployment can replace manually patched arguments.
+
+1. A fresh installer-owned PostgreSQL instance creates the dedicated login. An existing volume skips bootstrap SQL. Provision the role first with CONNECT on the Gateway database and USAGE on schema public. Gateway grants SELECT on the scheduling view through its initialization connection at each startup. If the role is missing, create it and restart Gateway.
+2. For external PostgreSQL, have the administrator provision the same login and connection privileges. Start Gateway to create the view, then have the administrator run `GRANT SELECT ON public.rlark_node_scheduling_v1 TO rlark_node_reader` with the configured role name. Keep base tables private.
+3. As the reader in the Gateway database, run `SELECT 1 FROM public.rlark_node_scheduling_v1 LIMIT 1`. An empty result is valid. If Jobs wait with zero Workers, check the Controller Manager argument, read-only mount and view privileges. Reconciliation retries after access is restored. Restart Pods using a changed credential file. Have the administrator revoke obsolete grants when retiring or replacing the reader.
 
 Keep existing core endpoint/database names. External PostgreSQL must have available databases and owner/runtime grants;
 installer bootstrap only provisions fresh data directories. Owner accounts need permission on existing objects, and
@@ -97,23 +140,17 @@ the file; Gateway `--enable-secret-backend` is rejected. No new history is manuf
 Keep application-database configuration separate. Core database outages report unavailable, not an active-only
 list. Archived starts return the created Job directly. After an uncertain response, inspect the active target
 before retrying; no restore worker or operation record is maintained.
+When upgrading a Gateway that sends the preview `restoreCreatorId` field, roll out the Gateway that sends only the snapshot preconditions first. The Server strictly decodes restore requests and returns `400` for unknown fields.
 See [snapshot and restore contracts](../api/reference.md).
 
 ### Core security storage rollout
 
-Securely back up the core database and `rlark-ssh-keys`. An existing `ssh_user_keys` table is used unchanged,
-without reading or merging Secret data. Only a missing table is created and populated from the legacy Secret
-in one transaction. Duplicate key content or malformed data rolls back creation; correct the source and restart.
-Do not edit the legacy Secret during this import. Successful restarts do not reload it, even if the table is empty.
+1. Back up the core database, `rlark-ssh-keys` and the business tenant key Secrets in the management namespace. Pause registration changes. Drain every old Server/bastion replica before enabling business tenant keys. An old SSH listener can authenticate keys without checking their tenant.
+2. Start the tenant-aware Server. Existing rows keep their IDs, tenants, comments and registration times. Unscoped rows belong to `default`. If the key table is missing, the Server also imports the old default Secret. It imports business registration Secrets once, using their purpose label, canonical name and matching tenant label. Duplicate or malformed keys, conflicting ownership and read failures roll back the transaction. Correct the source and restart. A successful restart preserves subsequent deletions.
+3. After Server initialization succeeds, deploy all Gateways with `--core-security=true`. Verify list and authentication using the intended tenant and SSH registration name before resuming writes. Database-backed deletion uses a stable `sk-...` ID. A database-free Server supports a limited set of security services. Certificate revocation through Gateway requires core storage.
+4. Before rolling back, stop SSH listeners and registration writers, back up current registrations and reconcile changes into the intended data source. The schema downgrade requires an empty registry. Restore the pre-upgrade backup after reconciling changes. Route traffic to an unscoped Server only after verifying its data contains default-tenant keys exclusively.
 
-Deploy all Gateways with `--core-security=true` only after Server initialization succeeds. The updated UI uses
-stable `sk-...` IDs; the core-backed API requires stable IDs for deletion and does not accept numeric indices.
-Legacy Secret writes follow the maintenance-window constraint above. Rolling back requires reviewing database changes and
-reconciling them into the chosen authority. Database-free Server and Secret-backed Gateway remain compatibility
-modes, not equivalent durable security services. Gateway revocation forwards to Server and requires core storage.
-
-Deleting a bastion key or revoking a certificate affects subsequent authentication checks, not existing
-connections or workload-injected authorized keys. Core database outages deny certificate/key authentication;
+Deleting a bastion key blocks new authentication and new Pod channels on an existing connection. Open streams and injected keys remain. Certificate revocation applies on subsequent authentication checks. Core database outages deny certificate/key authentication;
 HTTP credential checks report `503` and SSH authentication fails. Restore database service to recover.
 See the [security package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/security/README.md).
 
@@ -184,7 +221,7 @@ kubernetes:
 - `control-plane-address` is required
 - `cert` fields are not required (certificates already exist in the cluster during upgrade)
 - Leave empty if no configuration changes are needed (uses current configuration)
-- Batch upgrades support only Kubernetes data planes and a `kubernetes` DeployConfig. Docker/Raw workload runtimes and upgrade drivers are not implemented. The control-plane deployment environment does not expand this support boundary.
+- Batch upgrades support only Kubernetes data planes and a `kubernetes` DeployConfig. Batch upgrades are unavailable for Docker and Raw nodes. The control-plane deployment environment does not expand this support boundary.
 
 ## View Upgrade Jobs
 
@@ -306,3 +343,11 @@ control-plane-address: https://new-server:8443
 ### Q: What if multiple clusters fail simultaneously?
 
 Each cluster executes upgrade and rollback independently. Failed clusters will decide whether to rollback based on configuration. Check the detail page for specific status of each cluster.
+
+### Assigning legacy SSH registrations to personal accounts
+
+Stop key writes and drain old bastions. Back up the database and all registration Secrets. Remove Server’s `--ssh-membership-url`, Gateway’s `--ssh-membership-addr` and internal Service port 8091. Start Server first, then roll out Gateway and the UI. Avoid mixed-version writers. For rollback, stop listeners and writers, reconcile new changes and restore the pre-upgrade database, Secrets and deployment configuration.
+
+Compare stable IDs and SHA256 fingerprints per tenant. Bound devices use manager configuration and the full login supplied by the console. Their old aliases are unavailable. Historical authentication times and source IPs remain empty. In the Core list, unbound `managedBy=legacy-unverified` records have no Pod grants. Verify the directory and device inventory independently. Aliases and comments cannot prove ownership. For a database catalog belonging entirely to one verified account, run the [binding script](https://github.com/RLinf/RLark/blob/main/hack/bind-ssh-key-owners.sql) with `psql -X` on the core database. Supply `tenant_id`, `owner_id` and `approved_keys` using `-v`. The JSON array includes every `id`, `alias`, `fingerprint` and optional unique `name`. A mismatch rolls back. For mixed catalogs or Secrets, verify each key and use conditional [Core updates](../api/reference.md), keeping the deny policy until Gateway verifies membership.
+
+Gateway reconciles personal policies at startup, on membership or tenant changes and every 30 seconds. Directory errors trigger an attempt to deny access. During Gateway or write outages Server retains the last applied policy, so revocation may lag. Inspect Gateway synchronization errors and the effective policy in Core. Before reopening traffic verify that owners of selected keys can log in and that unselected devices and ordinary forwarding are denied. For emergency revocation delete the registration and drain open sessions if needed.

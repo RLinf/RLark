@@ -24,6 +24,8 @@ func (s *Server) authorizeSecurity(c *gin.Context) bool {
 func securityError(c *gin.Context, err error) {
 	status, message := http.StatusServiceUnavailable, "core security storage unavailable"
 	switch {
+	case errors.Is(err, security.ErrCatalog):
+		status, message = http.StatusServiceUnavailable, "core security storage unavailable"
 	case errors.Is(err, security.ErrInvalid):
 		status, message = http.StatusBadRequest, "invalid SSH key request"
 	case errors.Is(err, security.ErrConflict):

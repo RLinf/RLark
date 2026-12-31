@@ -33,6 +33,9 @@ const (
 	// AgentCertSecretPrefix is the prefix for per-cluster agent cert secrets.
 	AgentCertSecretPrefix = "rlark-agent-cert-"
 
+	StorageClassDeliveryLabel      = "rlark.io/storageclass-delivery"
+	CSINodePublishSecretNamespace  = "csi.storage.k8s.io/node-publish-secret-namespace"
+	CSINodePublishSecretName       = "csi.storage.k8s.io/node-publish-secret-name"
 	ImageRegistryReplicationLabel  = "rlark.io/image-registry-replication"
 	ImageRegistryDeliveryLabel     = "rlark.io/image-registry-delivery"
 	ImageRegistryCredentialLabel   = "rlark.io/image-registry-credential"

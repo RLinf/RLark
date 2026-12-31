@@ -2,9 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  canOpenWorkerTerminal,
   buildNodeWorkloads,
   nodeWorkloadKey,
 } from "../dist/test/utils/nodeWorkloads.js";
+
+test("node terminals require a matching creator on the business console", () => {
+  const pod = { crName: "pod-1", creatorID: "u-owner" };
+  assert.equal(canOpenWorkerTerminal(pod, "u-owner", false), true);
+  assert.equal(canOpenWorkerTerminal(pod, "u-other", false), false);
+  assert.equal(canOpenWorkerTerminal(pod, undefined, false), false);
+  assert.equal(canOpenWorkerTerminal({ crName: "pod-1" }, "u-owner", false), false);
+  assert.equal(canOpenWorkerTerminal(pod, undefined, true), true);
+  assert.equal(canOpenWorkerTerminal({ crName: "" }, "u-owner", true), false);
+});
 
 function task(name, job) {
   return { metadata: { name, labels: job ? { "rlinf.io/job": job } : {} } };

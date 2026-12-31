@@ -16,6 +16,8 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
+	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 )
 
 func TestExtractInstanceIndex(t *testing.T) {
@@ -120,7 +122,7 @@ func TestReconcileManagementPodInstanceIndex(t *testing.T) {
 			scheme := testScheme(t)
 			task := &rlarkv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "agent-a", UID: "task-uid"}}
 			localPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-				Name: tt.podName, Namespace: "work", UID: "pod-uid",
+				Name: tt.podName, Namespace: apis.Namespace, UID: "pod-uid",
 				Labels: map[string]string{},
 				Annotations: map[string]string{
 					"rlark.io/management-task-name":      task.Name,
@@ -130,7 +132,12 @@ func TestReconcileManagementPodInstanceIndex(t *testing.T) {
 				},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: tt.apiVersion, Kind: tt.kind, Name: "task", UID: "workload-uid", Controller: ptr.To(true)}},
 			}}
-			local := fake.NewClientBuilder().WithScheme(scheme).WithObjects(localPod).Build()
+			rootMeta := metav1.ObjectMeta{Name: task.Name, Namespace: localPod.Namespace, UID: "workload-uid", Annotations: kubernetesobjects.WorkloadAnnotations(task)}
+			var root client.Object = &appsv1.StatefulSet{ObjectMeta: rootMeta}
+			if tt.kind == "Job" {
+				root = &batchv1.Job{ObjectMeta: rootMeta}
+			}
+			local := fake.NewClientBuilder().WithScheme(scheme).WithObjects(localPod, root).Build()
 			management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Pod{}).WithObjects(task).Build()
 			r := &pushPodReconciler{c: NewPodController(base.Controller{LocalKubeClient: local, ManagementClient: management, ManagementNamespace: "agent-a"})}
 			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(localPod)}

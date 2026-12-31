@@ -4,6 +4,8 @@
 
 本页帮助中文读者判断这一主题是否与自己相关：如果你要新增 Workload 类型、接入新的 Runtime、修改 Task 认领与清理逻辑，或排查 Task 在数据面不落地的问题，就应当继续阅读英文页。
 
+Kubernetes 装配按管理面 Task 的租户身份定位数据面负载。运行和清理使用同一租户作用域。
+
 ## 主题范围
 
 这是 RLark **内部执行边界**的说明：管理面 Task 生命周期、Workload 语义、Environment 需求与 Runtime 对象操作之间如何分工。它是实现指南，不是公开 API，也不能作为某个 Runtime 已被支持的证据。
@@ -12,10 +14,10 @@
 
 ## 关键结论
 
-- **Kubernetes 是唯一受支持的 workload 执行 runtime。** Docker 具有控制面 UniversalPod 编译与持久化预览，但 Docker 与 Raw 均无法执行 workload。启动参数能识别某个枚举值，不等于该 Runtime 被支持。
+- **Kubernetes 保留既有 Agent 执行路径。** Docker 具有显式启用的 UniversalPod 本机节点执行 preview，字段支持受限；Raw 无法执行 workload。本机 Driver 与 Host 检查不等于完整 Task/Job 用户管理验收。启动参数能识别某个枚举值，不等于该 Runtime 被支持。
 - **分布式执行核心与外围 shim 是内部显式装配能力。** 不注册生产 Agent Runtime，不提供真实 Docker/Raw；核心不反向导入存储或 Provider shim。范围见[包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/execution/distributed/README.md)。
 - **节点执行访问按作用域与当前 session 绑定。** 内部适配提供目标读取、观察发布及独立启动/清理授权，真实认证传输仍需对接，见[访问包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/execution/nodeaccessshim/README.md)。
-- **没有 Runtime 注册表、热切换或 Docker/Raw Driver。** Agent 启动契约把环境变量、配置文件和 CLI 输入一次性解析为类型化配置；各启动角色如何构建 Task 装配，见英文页索引的 `pkg/agent` 包文档。
+- **没有热切换或 Raw Driver。** Docker Driver 要求显式启用 preview；Agent 启动契约把环境变量、配置文件和 CLI 输入一次性解析为类型化配置；各启动角色如何构建装配，见英文页索引的 `pkg/agent` 包文档。
 - **Runtime、Workload 与 carrier 选择器在 Task 被认领时冻结。** 在已认领的 Task 上修改 `spec.runtime.kind`、`spec.runtime.name` 或任一 workload 选择器会被拒绝且不产生 Runtime 副作用，Task 报告 `WaitingForChange`，避免一次误改选择器演变为隐式的破坏性迁移。拒绝语义、遗留 finalizer 接管规则与清理顺序，见英文页索引的 `pkg/agent/execution` 包文档。
 - **存储遵循原生 PodTemplate 语义。** `persistentVolumeClaim.claimName` 引用已存在的外部 PVC，RLark 不拥有它；由 `ephemeral.volumeClaimTemplate` 创建的 PVC 由 Kubernetes 拥有。
 
@@ -48,4 +50,4 @@
 - [API 约定](api-conventions.md)
 ## UniversalPod 控制面范围
 
-共享执行核心位于 `pkg/execution`，不依赖 Agent 私有实现。Docker Task 的控制面 Host 编译并持久化 UniversalPod 期望资源；这不代表 Docker 执行支持。节点分发、后端执行、真实观测与清理闭环未实现。Kubernetes Task 保留 Agent Host 执行路径。完整能力边界以[英文页面](../../developer-guide/runtime-provider.md)及 [API 参考](../api/reference.md)为准。
+共享执行核心位于 `pkg/execution`，不依赖 Agent 私有实现。Docker Task 的控制面 Host 编译并持久化 UniversalPod；Server 提供限域访问，启用的节点 Driver 负责本机执行、观察和停止清理。完整 Task/Job 用户管理验收仍待完成。Kubernetes Task 保留 Agent Host 执行路径。完整能力边界以[英文页面](../../developer-guide/runtime-provider.md)及 [API 参考](../api/reference.md)为准。

@@ -60,3 +60,5 @@ replace (
 	github.com/rlinf/rlark/api => ../../api
 	github.com/rlinf/rlark/apps/rlark => ../../apps/rlark
 )
+
+replace github.com/rlinf/rlark/apps/embodied-runtime/charts => ../../apps/embodied-runtime/charts

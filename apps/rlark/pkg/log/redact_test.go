@@ -186,7 +186,7 @@ func TestIsSensitiveKey(t *testing.T) {
 		"password", "Password", "db_password", "passwd", "pwd", "passphrase",
 		"access_token", "refreshToken", "client-secret", "apiKey", "API_KEY",
 		"private_key", "Authorization", "proxy-authorization", "credentials",
-		"sessionCookie", "accessKeyId", "accessKeySecret",
+		"sessionCookie", "Sec-WebSocket-Protocol", "accessKeyId", "accessKeySecret",
 	}
 	for _, key := range sensitive {
 		if !isSensitiveKey(key) {

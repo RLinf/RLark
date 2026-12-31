@@ -116,7 +116,9 @@ Stable releases also publish `latest`; prerelease tags containing a hyphen do no
 Core, Gateway, administration, and upgrade-worker Docker builds inject `VERSION`, `COMMIT`, and
 `BUILD_TIME`; tag releases use the tag, commit SHA, and one shared release timestamp.
 Local Docker builds pass the corresponding Makefile variables; direct Dockerfile defaults are
-`dev`, `unknown`, and `unknown`. GitHub releases retain existing hand-written titles, use the matching
+`dev`, `unknown`, and `unknown`. Image builds download Go modules through the `GOPROXY` and `GOSUMDB`
+build arguments (`https://proxy.golang.org,direct` and `sum.golang.org` by default in the Dockerfiles);
+the Gateway, core, and administration Makefiles forward `GOPROXY=... GOSUMDB=...` overrides to the build. GitHub releases retain existing hand-written titles, use the matching
 `CHANGELOG.md` section with best-effort fallbacks, and attach only binary archives and checksums.
 Binary releases build each application module and package
 Server, Controller Manager, Gateway, Agent, network sidecar, rlarkadm, and rlark-tools

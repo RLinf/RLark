@@ -1,7 +1,7 @@
 services:
   # kcp - Kubernetes-like control plane
   kcp:
-    image: ghcr.io/kcp-dev/kcp:v0.30.0
+    image: ${KCP_IMAGE:-ghcr.io/kcp-dev/kcp:v0.30.0}
     container_name: kcp
     ports:
       - "6443:6443"
@@ -20,7 +20,7 @@ services:
 
   # PostgreSQL - Database
   postgresql:
-    image: postgres:15
+    image: ${POSTGRES_IMAGE:-postgres:15}
     container_name: postgresql
     ports:
       - "5432:5432"
@@ -57,7 +57,7 @@ services:
       - "2222:2222"
     volumes:
       - ${KCP_KUBECONFIG:-./kcp-kubeconfig.yaml}:/etc/rlark/kubeconfig.yaml:ro
-      - ${DB_CONFIG:-./db-config.yaml}:/etc/rlark/db-config.yaml:ro
+      - ${DB_CONFIG:-./compose-db-config.yaml}:/etc/rlark/db-config.yaml:ro
     depends_on:
       kcp:
         condition: service_healthy
@@ -70,18 +70,25 @@ services:
   rlark-gateway:
     image: ${GATEWAY_IMAGE:-rlinf/rlark-gateway:latest}
     container_name: rlark-gateway
+    environment:
+      RLARK_TENANT_DOMAIN_WRITER: ${TENANT_DOMAIN_WRITER:-rlark_domain_writer}
+      RLARK_TENANT_DOMAIN_POOL_CIDR: ${TENANT_DOMAIN_POOL_CIDR:-10.241.0.0/16}
+      RLARK_NODE_ALLOCATION_READER: ${NODE_ALLOCATION_READER-rlark_node_reader}
     restart: on-failure
     entrypoint: ["/usr/local/bin/gateway"]
     command:
       - "--kubeconfig=/etc/rlark/kubeconfig.yaml"
       - "--addr=:8080"
       - "--server-address=https://rlark-server:8443"
-      - "--db-config=/etc/rlark/db-config.yaml"
+      - "--core-security"
+      - "--core-archive"
+      - "--application-db-config=/etc/rlark/app-db-config.yaml"
+      - "--use-database-user-system"
     ports:
       - "9000:8080"
     volumes:
       - ${KCP_KUBECONFIG:-./kcp-kubeconfig.yaml}:/etc/rlark/kubeconfig.yaml:ro
-      - ${DB_CONFIG:-./db-config.yaml}:/etc/rlark/db-config.yaml:ro
+      - ${APP_DB_CONFIG:-./app-db-config.yaml}:/etc/rlark/app-db-config.yaml:ro
     depends_on:
       - rlark-server
     networks:
@@ -91,6 +98,10 @@ services:
   rlark-controller-manager:
     image: ${CORE_IMAGE:-rlinf/rlark:latest}
     container_name: rlark-controller-manager
+    environment:
+      RLARK_GLOBAL_DOMAIN_CIDR: ${GLOBAL_DOMAIN_CIDR:-10.240.0.0/24}
+      RLARK_TENANT_DOMAIN_DB_CONFIG: /etc/rlark/tenant-domain-db.yaml
+      RLARK_NODE_ALLOCATION_DB_CONFIG: /etc/rlark/node-allocation-db.yaml
     # The control-plane components depend on kcp, its CRDs, and each other, so
     # retry instead of staying exited when a dependency is not ready yet.
     restart: on-failure
@@ -104,9 +115,11 @@ services:
       - "--db-config=/etc/rlark/db-config.yaml"
     volumes:
       - ${KCP_KUBECONFIG:-./kcp-kubeconfig.yaml}:/etc/rlark/kubeconfig.yaml:ro
-      - ${DB_CONFIG:-./db-config.yaml}:/etc/rlark/db-config.yaml:ro
+      - ${DB_CONFIG:-./compose-db-config.yaml}:/etc/rlark/db-config.yaml:ro
+      - ${TENANT_DOMAIN_DB_CONFIG:-./tenant-domain-db.yaml}:/etc/rlark/tenant-domain-db.yaml:ro
+      - ${NODE_ALLOCATION_DB_CONFIG:-./node-allocation-db.yaml}:/etc/rlark/node-allocation-db.yaml:ro
     depends_on:
-      - rlark-server
+      - rlark-gateway
     networks:
       - rlark-network
 

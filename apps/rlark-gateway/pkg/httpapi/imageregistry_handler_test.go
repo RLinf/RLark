@@ -5,22 +5,28 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/configs"
 	"github.com/rlinf/rlark/apps/rlark/pkg/distribution"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 func TestBuildImageRegistryReplicationSecret(t *testing.T) {
@@ -37,11 +43,12 @@ func TestBuildImageRegistryReplicationSecret(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			credential, err := normalizeImageRegistryCredential("Harbor", "https://harbor.example.com/v2/", "robot", "secret", tt.selection)
 			require.NoError(t, err)
-			secret, err := buildImageRegistryReplicationSecret("management", "ir-0123456789abcdef", credential)
+			secret, err := buildImageRegistryReplicationSecret("management", "ir-0123456789abcdef", testTenantA, credential, credential.ClusterSelection)
 			require.NoError(t, err)
 
 			assert.Equal(t, "ir-0123456789abcdef-replication", secret.Name)
 			assert.Equal(t, "management", secret.Namespace)
+			assert.Equal(t, testTenantA, secret.Labels["rlark.io/tenant-id"])
 			assert.Equal(t, distribution.ReplicationSecretType, secret.Type)
 			assert.Equal(t, "true", secret.Labels[common.ImageRegistryReplicationLabel])
 			assert.NotContains(t, string(secret.Data[common.ImageRegistryCredentialDataKey]), `"password":""`)
@@ -67,7 +74,8 @@ func TestBuildImageRegistryReplicationSecret(t *testing.T) {
 			require.Len(t, deliveryDefinition.Objects, 1)
 			dockerSecret := deliveryDefinition.Objects[0]
 			assert.Equal(t, "ir-0123456789abcdef", dockerSecret.GetName())
-			assert.Equal(t, "rlark-system", dockerSecret.GetNamespace())
+			assert.Equal(t, "ns-"+testTenantA, dockerSecret.GetNamespace())
+			assert.Equal(t, testTenantA, dockerSecret.GetLabels()["rlark.io/tenant-id"])
 			assert.Equal(t, string(corev1.SecretTypeDockerConfigJson), nestedString(t, dockerSecret.Object, "type"))
 			assert.Equal(t, "harbor.example.com", dockerSecret.GetAnnotations()[common.ImageRegistryAnnotationRegistry])
 
@@ -104,12 +112,19 @@ func TestNormalizeClusterSelection(t *testing.T) {
 
 func TestImageRegistryHandlers(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	client := fake.NewSimpleClientset()
+	// Simulate the API server assigning the creation timestamp.
+	client.PrependReactor("create", "secrets", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		secret := action.(clienttesting.CreateAction).GetObject().(*corev1.Secret)
+		secret.CreationTimestamp = metav1.NewTime(time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC))
+		return false, nil, nil
+	})
 	gateway := &Gateway{
 		config:        Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
-		rawClient:     fake.NewSimpleClientset(),
+		rawClient:     client,
 		jwtSigningKey: []byte("01234567890123456789012345678901"),
 	}
-	token, _, err := gateway.issueJWT("admin", "admin")
+	token, _, err := gateway.issueJWT("u-admin", "admin", "admin")
 	require.NoError(t, err)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
@@ -127,11 +142,13 @@ func TestImageRegistryHandlers(t *testing.T) {
 	assert.Regexp(t, `^ir-[0-9a-f]{16}$`, item.ID)
 	assert.Equal(t, []string{"cluster-a", "cluster-b"}, item.ClusterSelection.Clusters)
 	assert.NotContains(t, created.Body.String(), "secret")
+	assert.Contains(t, created.Body.String(), `"createdAt":"2026-12-03T08:00:00Z"`)
 
 	secret, err := gateway.rawClient.CoreV1().Secrets("management").Get(context.Background(), imageRegistryReplicationName(item.ID), metav1.GetOptions{})
 	require.NoError(t, err)
 	secret.Finalizers = []string{"example.com/finalizer"}
 	secret.Annotations = map[string]string{distribution.InventoryAnnotation: "inventory"}
+	tenant.SetIdentity(secret, tenant.DefaultID, "subject-1", "creator")
 	_, err = gateway.rawClient.CoreV1().Secrets("management").Update(context.Background(), secret, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
@@ -140,7 +157,20 @@ func TestImageRegistryHandlers(t *testing.T) {
 		"clusterSelection": map[string]any{"mode": "All", "clusters": []string{}},
 	})
 	assert.Equal(t, http.StatusOK, updated.Code)
-	assert.NotContains(t, updated.Body.String(), "secret")
+	for _, response := range []*httptest.ResponseRecorder{
+		updated,
+		performJSONRequest(t, router, http.MethodGet, "/api/v1/image-registries/"+item.ID, nil),
+		performJSONRequest(t, router, http.MethodGet, "/api/v1/image-registries", nil),
+	} {
+		require.Equal(t, http.StatusOK, response.Code)
+		body := response.Body.String()
+		assert.Contains(t, body, `"tenantID":"default"`)
+		assert.Contains(t, body, `"createdBy":"subject-1"`)
+		assert.Contains(t, body, `"createdByUsername":"creator"`)
+		assert.Contains(t, body, `"createdAt":"2026-12-03T08:00:00Z"`)
+		assert.NotContains(t, body, "secret")
+		assert.NotContains(t, body, "password")
+	}
 	secret, err = gateway.rawClient.CoreV1().Secrets("management").Get(context.Background(), imageRegistryReplicationName(item.ID), metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"example.com/finalizer"}, secret.Finalizers)
@@ -150,17 +180,26 @@ func TestImageRegistryHandlers(t *testing.T) {
 	assert.Equal(t, "secret", stored.Password)
 	assert.Equal(t, "Renamed Harbor", stored.Name)
 
-	badPassword := performJSONRequest(t, router, http.MethodPut, "/api/v1/image-registries/"+item.ID, map[string]any{
+	unchangedPassword := performJSONRequest(t, router, http.MethodPut, "/api/v1/image-registries/"+item.ID, map[string]any{
 		"name": "Harbor", "registry": "harbor.example.com", "username": "robot", "password": "",
 		"clusterSelection": map[string]any{"mode": "None", "clusters": []string{}},
 	})
-	assert.Equal(t, http.StatusBadRequest, badPassword.Code)
+	assert.Equal(t, http.StatusOK, unchangedPassword.Code)
 
 	invalidID := performJSONRequest(t, router, http.MethodGet, "/api/v1/image-registries/not-an-id", nil)
 	assert.Equal(t, http.StatusBadRequest, invalidID.Code)
 
+	deleteAttempts := 0
+	gateway.rawClient.(*fake.Clientset).PrependReactor("delete", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		deleteAttempts++
+		if deleteAttempts == 1 {
+			return true, nil, apierrors.NewConflict(corev1.Resource("secrets"), secret.Name, errors.New("delivery updated the same declaration"))
+		}
+		return false, nil, nil
+	})
 	deleted := performJSONRequest(t, router, http.MethodDelete, "/api/v1/image-registries/"+item.ID, nil)
 	assert.Equal(t, http.StatusAccepted, deleted.Code)
+	require.Equal(t, 2, deleteAttempts)
 }
 
 func nestedString(t *testing.T, object map[string]any, fields ...string) string {

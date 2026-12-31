@@ -8,7 +8,7 @@ import (
 )
 
 func toWireTask(task agentruntime.TaskIdentity) *commonv1.TaskIdentity {
-	return &commonv1.TaskIdentity{
+	return &commonv1.TaskIdentity{TenantId: task.TenantID,
 		LogicalId:  toWireLogicalTaskID(task.Logical),
 		ObjectUid:  task.ObjectUID,
 		Generation: task.Generation,
@@ -23,7 +23,7 @@ func fromWireTask(task *commonv1.TaskIdentity) (agentruntime.TaskIdentity, error
 	if err != nil {
 		return agentruntime.TaskIdentity{}, err
 	}
-	return agentruntime.TaskIdentity{Logical: logical, ObjectUID: task.GetObjectUid(), Generation: task.GetGeneration()}, nil
+	return agentruntime.TaskIdentity{TenantID: task.GetTenantId(), Logical: logical, ObjectUID: task.GetObjectUid(), Generation: task.GetGeneration()}, nil
 }
 
 func toWireLogicalTaskID(id agentruntime.LogicalTaskID) *commonv1.LogicalTaskId {

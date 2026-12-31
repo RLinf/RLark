@@ -18,6 +18,18 @@ This package tree implements the data-plane side of RLark's cross-cluster Pod ne
 - The SSH dialer provides healthy, authorized transports bound to one Domain; authorization is carried by the Domain's SSH certificate, and the Server forwards relayed traffic to the target cluster's NodeServer.
 - The relay removes the need for direct inbound reachability between data-plane clusters; it is not a general-purpose NAT traversal mechanism.
 
+## Key mechanisms
+
+### Pod aliases in `/etc/hosts`
+
+A Pod can carry extra hostnames through the `rlark.io/aliases` Pod annotation. The Agent reports them to the management plane as `spec.aliases` on the Pod, the Domain controller publishes each alias with its domain IP in `DomainPeer.spec.pods`, and the Agent expands every published alias into a `<alias>.<domain-suffix>` hosts entry alongside `<pod-name>.<domain-suffix>`.
+
+Publication and consumption are split across two endpoints served by NodeServer on the local Unix socket. `GET /get_hosts` returns the full host map and its version; `GET /watch_hosts?version=` blocks until the version differs. A matching version answers `204 No Content`, a changed map answers `200` with an `ETag` holding the new version, and a watch timeout also answers `204` so the caller re-arms. The version is a digest of the JSON host map, so it changes only when the map content changes.
+
+The sidecar owns only a delimited region of `/etc/hosts`, between `# BEGIN rlark sidecar` and `# END rlark sidecar`. It replaces that region on each update, leaves the rest of the file untouched, and repairs the region on a one-second ticker if something else overwrites it. A hosts file that is empty or lacks `localhost` is treated as invalid and left unmodified, which keeps a broken base file from being replaced with only managed entries. When the NodeServer does not serve `watch_hosts` (404 or 405), the sidecar falls back to polling `get_hosts`.
+
+Alias values are not validated for syntax or collisions, and a later entry for the same host name wins in the host map. Only trusted Pod-template authors should set the annotation, and the management Pod and DomainPeer fields are controller-reported data rather than a routing override.
+
 ## Design choices
 
 **SSH transports instead of a VPN.** VPN solutions require opening and configuring the underlying network, which is complex across heterogeneous clusters. SSH transports are plain TCP and need no network infrastructure changes; SSH certificates give fine-grained, per-Domain authorization; connection multiplexing amortizes handshake cost; and the same mechanism natively supports user authentication through SSH public keys.

@@ -2,16 +2,17 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
 
 	"github.com/charmbracelet/ssh"
-	"github.com/gorilla/websocket"
-	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/jumper"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 )
 
@@ -42,72 +43,70 @@ func NewJumperStub(s *Server, sess ssh.Session, user string, meta map[string]str
 	}
 }
 
-// JumperAvailable reports whether the bastion host is available for the caller.
-// It always returns true; future versions may check SSH certificate metadata.
+// JumperAvailable permits an interactive terminal for authenticated guests.
 func (j *JumperStub) JumperAvailable() bool {
-	return true
+	_, err := guestTenant(j.Meta)
+	return err == nil
 }
 
-// Resolve implements jumper.TargetResolver. It returns all running pods sorted
-// by name that the caller may connect to via the bastion host.
-//
-// TODO: filter pods based on the caller's permissions.
 func (j *JumperStub) Resolve(ctx context.Context) ([]jumper.Target, error) {
-	logger := log.GetLogger()
-	pods, err := j.s.podLister.List(labels.Everything())
+	id, err := guestTenant(j.Meta)
 	if err != nil {
-		logger.Error(err, "failed to list pods")
+		return nil, err
+	}
+	pods, err := j.s.podLister.List(labels.SelectorFromSet(labels.Set{tenant.IDLabel: id}))
+	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
 	targets := make([]jumper.Target, 0, len(pods))
 	for _, pod := range pods {
-		if pod.Status.Phase != "Running" || pod.Status.IP == "" {
+		agentID, err := j.s.guestPodOwner(ctx, id, pod, j.Meta, "")
+		if errors.Is(err, errGuestPodUnavailable) {
 			continue
 		}
-		agentId := strings.TrimPrefix(pod.Namespace, apis.RLarkAgentNamespacePrefix)
+		if err != nil {
+			return nil, err
+		}
 		targets = append(targets, jumper.Target{
-			ID:   pod.Namespace + "/" + pod.Name,
-			Name: pod.Spec.TaskNamespace + "/" + pod.Spec.TaskName,
-			Info: fmt.Sprintf("Pod(%s/%s) in %s", pod.Spec.PodNamespace, pod.Spec.PodName, agentId),
+			ID: pod.Namespace + "/" + pod.Name, Name: pod.Spec.TaskNamespace + "/" + pod.Spec.TaskName,
+			Info: fmt.Sprintf("Pod(%s/%s) in %s", pod.Spec.PodNamespace, pod.Spec.PodName, agentID),
 		})
 	}
-	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].Name < targets[j].Name
+	sort.Slice(targets, func(i, k int) bool {
+		if targets[i].Name == targets[k].Name {
+			return targets[i].ID < targets[k].ID
+		}
+		return targets[i].Name < targets[k].Name
 	})
 	return targets, nil
 }
 
-// Dial implements jumper.TerminalDialer. It establishes a WebSocket terminal
-// session to the given target through the agent tunnel and returns a
-// jumper.Terminal backed by the WebSocket connection.
-//
-// TODO: enforce permission control for the caller against the target.
 func (j *JumperStub) Dial(ctx context.Context, target jumper.Target) (jumper.Terminal, error) {
-	ns, name, _ := strings.Cut(target.ID, "/")
-	if ns == "" || name == "" {
-		return nil, fmt.Errorf("invalid target ID: %s", target.ID)
-	}
-	pod, err := j.s.podLister.Pods(ns).Get(name)
+	id, err := guestTenant(j.Meta)
 	if err != nil {
-		return nil, fmt.Errorf("get pod: %w", err)
+		return nil, err
 	}
-	if pod.Status.Phase != "Running" || pod.Status.IP == "" {
-		return nil, fmt.Errorf("pod is not running")
+	ns, name, ok := strings.Cut(target.ID, "/")
+	if !ok || !validPodLocator(ns, name) {
+		return nil, errGuestPodUnavailable
 	}
-	agentId := strings.TrimPrefix(pod.Namespace, apis.RLarkAgentNamespacePrefix)
-	dialer, host, err := j.s.GetDial(ctx, "default", agentId+":80", j.Meta)
+	// The menu can be stale. Re-read the Pod and its owning Task on selection.
+	pod, err := j.s.rlarkClient.RlinfV1alpha1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("get dial: %w", err)
+		return nil, err
 	}
-	wsDialer := websocket.Dialer{
-		NetDialContext: dialer,
-	}
-	targetURL := "ws://" + host + "/api/terminal/" + pod.Spec.PodNamespace + "/" + pod.Spec.PodName
-	wsConn, _, err := wsDialer.DialContext(ctx, targetURL, nil)
+	agentID, err := j.s.guestPodOwner(ctx, id, pod, j.Meta, "")
 	if err != nil {
-		return nil, fmt.Errorf("dial websocket: %w", err)
+		return nil, err
 	}
-	return jumper.NewWSTerminalFromConn(wsConn), nil
+	route, err := j.s.guestRoute(ctx, agentID, pod)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = j.s.guestPodOwner(ctx, id, pod, j.Meta, ""); err != nil {
+		return nil, err
+	}
+	return route.terminal(ctx, id)
 }
 
 // Serve handles the SSH bastion host session. It bridges the SSH pty resize

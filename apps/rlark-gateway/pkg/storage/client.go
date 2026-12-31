@@ -19,8 +19,12 @@ type Client struct {
 
 // NewClient creates a new Client.
 func NewClient(config *Config) (*Client, error) {
+	region := config.Region
+	if region == "" {
+		region = DefaultConfig().Region
+	}
 	cfg, err := awsconfig.LoadDefaultConfig(context.Background(),
-		awsconfig.WithRegion(config.Region),
+		awsconfig.WithRegion(region),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			config.AccessKeyId,
 			config.SecretAccessKey,

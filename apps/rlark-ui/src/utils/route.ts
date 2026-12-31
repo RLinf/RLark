@@ -18,6 +18,7 @@ const adminPages = new Set([
   "image-registries",
   "ssh-keys",
   "upgrades",
+  "tenants",
 ]);
 
 export function isAdminPath(pathname: string) {
@@ -38,6 +39,8 @@ export function parseAdminRoute(
       ? "clusters-nodes"
       : "dashboard";
   const subParts = adminPages.has(parts[0]) ? parts.slice(1) : parts;
+  if (page === "create-cluster")
+    return { page: "clusters-list", sub: "_create" };
   return {
     page,
     sub: subParts.length > 0 ? decodeURIComponent(subParts.join("/")) : "",
@@ -68,8 +71,8 @@ export function useIsAdminPath() {
   return isAdmin;
 }
 
-export function parseRoute() {
-  const parts = window.location.pathname
+export function parseRoute(pathname = window.location.pathname) {
+  const parts = pathname
     .replace(/^\/+/, "")
     .replace(/\/+$/, "")
     .split("/")
@@ -79,11 +82,20 @@ export function parseRoute() {
     "clusters-management",
     "clusters-nodes",
     "jobs",
-    "domains",
+    "image-registries",
     "storageClass",
     "files",
     "ssh-keys",
+    "users",
+    "no-tenant",
   ];
+  // Keep bookmarked user-console URLs working alongside the grouped pages.
+  if (parts[0] === "tenant" || (parts[0] === "users" && parts.length === 1))
+    return { page: "users" as const, sub: "account" };
+  if (parts[0] === "tenant-members")
+    return { page: "users" as const, sub: "access" };
+  if (parts[0] === "account" || parts[0] === "tenant-settings")
+    return { page: "users" as const, sub: "account" };
   const top = (parts[0] as Page) ?? "overview";
   if ((top as string) === "nodes") {
     const nodeName = parts.slice(1).join("/");

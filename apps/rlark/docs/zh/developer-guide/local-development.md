@@ -104,6 +104,9 @@ PR 只构建不发布；标签发布向 `ghcr.io/<小写仓库所有者>/<镜像
 稳定发布同时更新 `latest`，含连字符的预发布标签不更新它。核心、Gateway、管理与升级工作进程的 Docker 构建注入
 `VERSION`、`COMMIT` 和 `BUILD_TIME`；标签发布使用标签、提交 SHA 和统一的发布时间戳。
 本地 Docker 构建传入对应 Makefile 变量，直接构建 Dockerfile 的默认值为 `dev`、`unknown` 和 `unknown`。
+镜像构建通过 `GOPROXY` 与 `GOSUMDB` 构建参数下载 Go 模块（Dockerfile 默认值为
+`https://proxy.golang.org,direct` 与 `sum.golang.org`）；Gateway、核心与管理 Makefile 会把
+`GOPROXY=... GOSUMDB=...` 覆盖值传入构建。
 GitHub Release 保留已有手写标题，优先使用 `CHANGELOG.md` 对应版本章节并提供尽力回退，仅附加二进制归档与校验和。
 二进制发布分别构建各应用模块，归档包含 Server、Controller Manager、Gateway、Agent、
 网络 sidecar、rlarkadm、rlark-tools，并保留其可执行文件名。Go 单测与 lint 矩阵包含两个独立应用模块。

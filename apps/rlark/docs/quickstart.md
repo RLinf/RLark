@@ -14,7 +14,7 @@ Choose one of two approaches to complete the minimum RLark lifecycle:
 | Approach | Description | Best for |
 |----------|-------------|----------|
 | [**A: One-Click Deployment (CLI)**](#a-one-click-deployment-cli) | One script deploys everything: control plane, data plane, cross-cluster test | Quick evaluation, CI/CD |
-| [**B: UI-based (Interactive)**](#b-ui-based-interactive) | Start control plane + UI, then use the admin console to onboard clusters and create jobs | Understanding the workflow, demos |
+| [**B: UI-based (Interactive)**](#b-ui-based-interactive) | Start control plane + UI, then onboard clusters in the Admin Console and submit Jobs in the Platform Console | Understanding the workflow, demos |
 
 ---
 
@@ -27,7 +27,7 @@ Choose one of two approaches to complete the minimum RLark lifecycle:
 | kubectl | >= 1.28 | Interact with clusters |
 | jq | >= 1.6 | Parse JSON |
 | curl | >= 7.68 | Call the Gateway REST API |
-| python3 | >= 3.8 | Process kubeconfig |
+| python3 | >= 3.8 + PyYAML | Process kubeconfig |
 | node + npm | >= 18 | UI dev server (Method B only) |
 
 Root access is not required. Your user must be able to access the Docker daemon (for example, through membership in the platform's Docker group or Docker Desktop). Verify access before starting:
@@ -40,14 +40,14 @@ If this fails with a permission error, fix Docker access according to your opera
 
 ### Recover from a Failed Run
 
-The scripts clean resources left by a previous run when started again. After fixing the reported problem, rerun the same script. If automatic cleanup cannot proceed, clean the local environment first:
+Use an absolute path to an empty directory for the first run. Both control-plane scripts mark it with `.rlark-quickstart`. Reruns can overwrite generated files and recreate the local Compose volumes, but keep unrelated files. If the directory is unmarked, contains symlinks or belongs to another user, choose a new empty directory. Back up any credentials you need before manually removing old files. After fixing the reported problem, rerun the same script. If automatic cleanup cannot proceed, clean the local environment first:
 
 ```bash
 docker compose -f apps/rlark/docs/examples/docker-compose.yml down -v
 kind delete cluster --name rlark-data-1
 kind delete cluster --name rlark-data-2
 docker rm -f local-registry
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-*
+# Inspect the runtime directory and remove only unneeded Quick Start files.
 ```
 
 Cleanup commands can report that absent resources were not found; that is safe to ignore. These commands remove Quick Start state, including the local PostgreSQL volume, so do not use them for an environment whose data you need to retain.
@@ -56,7 +56,7 @@ Cleanup commands can report that absent resources were not found; that is safe t
 
 ## A: One-Click Deployment (CLI)
 
-One script builds images, starts the control plane, creates kind clusters, deploys agents, and runs a cross-cluster connectivity test.
+One script builds images, starts the control plane, creates kind clusters, deploys agents, and runs a cross-cluster connectivity test. Clone the RLark repository and run the script from inside that clone: it builds the binaries and container images from the repository at the path where the script lives.
 
 ### 1. Run the Script
 
@@ -69,7 +69,7 @@ The script completes these steps:
 | Step | Description |
 |------|-------------|
 | 0 | Check prerequisites |
-| 1 | Create runtime directory `/tmp/rlark` |
+| 1 | Create the runtime directory `~/.rlark/quickstart` (or `$RLARK_RUNTIME_DIR`) |
 | 2 | Start local Docker registry |
 | 3 | Build 5 binaries, create Docker image, push to local registry |
 | 4 | Ensure kind node image |
@@ -78,7 +78,7 @@ The script completes these steps:
 | 7 | Start control plane (server, gateway, controller-manager) |
 | 8 | Create kind clusters (`rlark-data-1`, `rlark-data-2`) |
 | 9 | Deploy agents (certificates, RBAC, cluster Agent Deployment and node Agent DaemonSet) |
-| 10 | Verify node registration |
+| 10 | Verify kind Node identities and confirm exclusive scheduling grants for the default tenant |
 | 11 | Create cross-cluster test resources (Workspace, Domain, Job) |
 | 12 | Verify cross-cluster network connectivity |
 
@@ -99,9 +99,22 @@ CLUSTER_COUNT=3 KIND_IMAGE=kindest/node:v1.32.0 \
 
 # Use a different Ray version for the sample workload image (default: 2.9.0)
 RAY_VERSION=2.9.3 bash apps/rlark/docs/examples/quickstart.sh
+
+# Store generated files and kubeconfigs in another directory (default: ~/.rlark/quickstart)
+RLARK_RUNTIME_DIR="$HOME/rlark-quickstart" bash apps/rlark/docs/examples/quickstart.sh
+
+# Pull kcp or PostgreSQL from another registry (Compose defaults: ghcr.io/kcp-dev/kcp:v0.30.0, postgres:15)
+KCP_IMAGE=registry.example.com/kcp:v0.30.0 POSTGRES_IMAGE=registry.example.com/postgres:15 \
+  bash apps/rlark/docs/examples/quickstart.sh
 ```
 
-`CLUSTER_COUNT` controls how many `rlark-data-N` clusters are created. `KIND_IMAGE` must name a kind-compatible node image; the script first checks the local Docker image cache, then tries Docker Hub and its configured mirror. `RAY_VERSION` selects the `rayproject/ray` tag used by the sample cross-cluster workloads; the script appends `-py310` (or `-py310-aarch64` on ARM hosts) and pushes it to the local registry as `localhost:5555/ray:quickstart`. This image is several GB, so the first run needs free disk space and time to pull it.
+`CLUSTER_COUNT` controls how many `rlark-data-N` clusters are created. `KIND_IMAGE` must name a kind-compatible node image; the script first checks the local Docker image cache, then tries Docker Hub and its configured mirror. `RLARK_RUNTIME_DIR` places every generated file (kubeconfigs, kind config, database and application config files, certificates) under one directory; the default stays below `$HOME` because Docker Desktop only shares `$HOME` with containers, so files in `/tmp` cannot be bind-mounted. `APP_DB_CONFIG` points Compose at the Gateway application database config file, defaulting to the `app-db-config.yaml` beside `docker-compose.yml`. `KCP_IMAGE` and `POSTGRES_IMAGE` override the Compose images for restricted networks where the default registries are unreachable. `RAY_VERSION` selects the `rayproject/ray` tag used by the sample cross-cluster workloads; the script appends `-py310` (or `-py310-aarch64` on ARM hosts) and pushes it to the local registry as `localhost:5555/ray:quickstart`. This image is several GB, so the first run needs free disk space and time to pull it.
+
+Both control-plane startup scripts copy the scheduling reader file to `$RLARK_RUNTIME_DIR/node-allocation-db.yaml` (under `$HOME/.rlark/quickstart` by default). With matching images that support node allocations, Controller Manager uses this account to read the Gateway scheduling view. For standalone Compose or an existing volume, see [control-plane deployment](admin-guide/control-plane.md).
+
+The example reserves `10.240.0.0/24` for the platform and `10.241.0.0/16` for tenant /24 networks. When reusing a PostgreSQL volume, create the dedicated domain writer with database CONNECT and schema USAGE before starting the tenant-enabled images. See [Configuration](reference/configuration.md).
+
+Go modules are downloaded during image builds through the `GOPROXY` and `GOSUMDB` build arguments. The quickstart scripts pass `GOPROXY=https://goproxy.cn,direct` and `GOSUMDB=sum.golang.org` by default. For restricted networks, set those environment variables to override them. For direct `make docker-build` / `make docker-push` runs in the application Makefiles, the same values can be passed as `GOPROXY=... GOSUMDB=...`.
 
 ### 2. Sign in to the UI
 
@@ -128,7 +141,7 @@ docker compose -f apps/rlark/docs/examples/docker-compose.yml down
 kind delete cluster --name rlark-data-1
 kind delete cluster --name rlark-data-2
 docker rm -f local-registry
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-*
+# Inspect the runtime directory and remove only unneeded Quick Start files.
 ```
 
 ---
@@ -183,9 +196,9 @@ Next steps:
 ### 2. Create a Cluster in the Admin Console
 
 1. Open `http://localhost:5173/admin` and sign in as `admin`
-2. Navigate to **Cluster Management** → **Create Cluster**
-3. Enter a cluster name (e.g. `my-cluster`)
-4. Click **Sign Certificate** — the UI shows the Server address and complete `DeployConfig` YAML
+2. Open the cluster list in **Cluster Management** and choose **Create Cluster**
+3. In the floating dialog, select **Cluster-wide access (Kubernetes)** and enter a cluster ID (e.g. `my-cluster`)
+4. Click **Create cluster** — only the empty cluster is created; no credentials are issued. For manual deployment, open **Access management → Add credential** to explicitly issue and securely copy deployment text; the script below obtains its own credential
 5. Keep the entered cluster name for the next step (e.g. `my-cluster`)
 
 ### 3. Deploy the Data Plane
@@ -228,11 +241,13 @@ KIND_IMAGE=kindest/node:v1.32.0 \
   bash apps/rlark/docs/examples/quickstart-dp.sh --cluster-id my-cluster
 ```
 
+The control-plane and data-plane scripts must use the same `RLARK_RUNTIME_DIR`. The control-plane script creates `kcp-kubeconfig.yaml` at the root of that directory for the data-plane Agent.
+
 `CLUSTER_COUNT` is not an input for `quickstart-dp.sh`; it is calculated internally from the supplied cluster IDs. Set `CLUSTER_COUNT` only when running the one-click `quickstart.sh` script.
 
 ### 4. Verify the Cluster and Nodes
 
-**Using the UI:** Admin Console → Clusters and Nodes. Verify both clusters are online and their nodes are synchronized.
+**Using the UI:** Admin Console → Clusters and Nodes. Verify both clusters are online and their nodes are synchronized. In **Node Management**, assign the example nodes to the default tenant before submitting Jobs. The one-click script performs this step automatically and stops if the allocation cannot be confirmed.
 
 **Using the API:** Every `/api/v1` route except `/api/v1/auth/login` requires a JWT, so log in first and send the returned token as a bearer token. The `admin` password is printed by the quickstart script and also stored in the `rlark-ui-auth` secret.
 
@@ -303,14 +318,14 @@ by creating a Domain and a multi-cluster Job.
 
 #### 6.3 Verify Cross-Cluster Connectivity
 
-After the job is running, check the client pod logs to verify it can reach the server:
+The example uses the default tenant. Once both workloads are running, open the client Pod in `ns-default` and send a request to the server. For a business tenant, use `ns-<tenant-id>` on both data planes.
 
 ```bash
 # Find the client pod
-kubectl --kubeconfig /tmp/kind-kubeconfig-2 get pods -n rlark-system
+kubectl --kubeconfig ~/.rlark/quickstart/kind-kubeconfig-2 get pods -n ns-default
 
 # Test connectivity from the client pod
-kubectl --kubeconfig /tmp/kind-kubeconfig-2 exec -n rlark-system \
+kubectl --kubeconfig ~/.rlark/quickstart/kind-kubeconfig-2 exec -n ns-default \
   <client-pod-name> -c main -- \
   python -c "import urllib.request; print(urllib.request.urlopen('http://<server-pod-name>.rlark-domain:8000').status)"
 ```
@@ -341,8 +356,7 @@ kind delete cluster --name rlark-data-2
 # Remove local registry
 docker rm -f local-registry
 
-# Clean up runtime files
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-*
+# Inspect the runtime directory and remove only unneeded Quick Start files.
 ```
 
 ---

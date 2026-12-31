@@ -14,6 +14,7 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
@@ -40,6 +41,11 @@ type Reconciler struct {
 	// interval and records the result. The zero value is silent, so a test may
 	// leave it unset.
 	Shell controller.Shell
+	// WorkloadGate reports whether the owning tenant forbids new workloads, so
+	// a suspended tenant stops deriving Jobs. A nil gate disables the check
+	// entirely, which keeps callers without tenant administration (and existing
+	// tests) working unchanged.
+	WorkloadGate tenant.WorkloadGate
 }
 
 // +kubebuilder:rbac:groups=rlinf.io,resources=workflows,verbs=get;list;watch;create;update;patch;delete

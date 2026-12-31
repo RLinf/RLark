@@ -241,6 +241,10 @@ export function nodeReasonLabel(
   if (!reason) return undefined;
   const labels: Record<string, [string, string]> = {
     LeaseValid: ["心跳租约有效", "Heartbeat lease valid"],
+    ExecutionProviderAvailable: [
+      "已启用执行能力",
+      "Execution provider enabled",
+    ],
     ExecutionProviderNotConfigured: [
       "未配置任务执行能力",
       "Task execution is not configured",

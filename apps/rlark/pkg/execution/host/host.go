@@ -22,6 +22,7 @@ import (
 	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/workload"
 	"github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 const (
@@ -40,7 +41,9 @@ const (
 	TaskClaimedCarrierTypeAnnotation = "execution.rlark.io/claimed-carrier-type"
 	// TaskClaimedCarrierVersionAnnotation freezes the carrier contract selected at claim time.
 	TaskClaimedCarrierVersionAnnotation = "execution.rlark.io/claimed-carrier-version"
-	legacyTaskClaimedDomainAnnotation   = "rlark.io/management-task-claimed-domain"
+	// TaskClaimedTenantAnnotation freezes placement for identity-only cleanup.
+	TaskClaimedTenantAnnotation       = "execution.rlark.io/claimed-tenant"
+	legacyTaskClaimedDomainAnnotation = "rlark.io/management-task-claimed-domain"
 )
 
 // TaskDecoderFunc adapts a function to TaskDecoder.
@@ -229,6 +232,13 @@ func (h *Host) Reconcile(ctx context.Context, key types.NamespacedName) (result 
 	}
 	// A claimed Runtime selector is immutable. Wait without cleaning
 	// the old Runtime or partially applying other Spec changes from this generation.
+	if owner := task.Annotations[TaskClaimedTenantAnnotation]; isClaimant && owner != "" && owner != tenant.IDOf(&task) && task.DeletionTimestamp == nil {
+		intent := IntentForTask(&task, task.Status.Phase, "Task tenant changed after claim; restore its original tenant before resuming", nil, StatusPriorityInvalid)
+		if err := h.Status.WriteStatus(ctx, &task, intent); err != nil {
+			return retryResult(err), err
+		}
+		return Result{Outcome: OutcomeBlocked, Retry: RetryDirective{Class: RetryOnChange}, Reason: "ClaimedTenantChanged", Status: &intent}, nil
+	}
 	if selectorChanged && task.DeletionTimestamp == nil {
 		reason := "RuntimeSelectorChanged"
 		message := "Task Runtime selector changed after claim; restore the original Runtime or delete and recreate the Task"
@@ -308,6 +318,11 @@ func (h *Host) Reconcile(ctx context.Context, key types.NamespacedName) (result 
 		return Result{Outcome: OutcomeWaitingForChange, Retry: RetryDirective{Class: RetryOnChange}, Reason: "ClaimedByOtherHost"}, nil
 	}
 	if claimed {
+		if task.Annotations[TaskClaimedTenantAnnotation] == "" {
+			if err := h.persistClaim(ctx, &task, snapshot.WorkloadSelector, snapshot.CarrierSelector, false); err != nil {
+				return retryResult(err), err
+			}
+		}
 		claimedSelector, err := validatedClaimedWorkloadSelector(&task)
 		if err != nil {
 			return Result{Outcome: OutcomeBlocked, Retry: RetryDirective{Class: RetryOnChange}, Reason: "ClaimedWorkloadSelectorIncomplete"}, err
@@ -528,7 +543,11 @@ func (h *Host) decodeRegisteredTask(task *rlarkv1alpha1.Task) (coordination.Task
 }
 
 func (h *Host) cleanup(ctx context.Context, task *rlarkv1alpha1.Task, release bool) (Result, error) {
-	identity := agentruntime.TaskIdentity{
+	owner := task.Annotations[TaskClaimedTenantAnnotation]
+	if owner == "" {
+		owner = tenant.IDOf(task)
+	}
+	identity := agentruntime.TaskIdentity{TenantID: owner,
 		Logical: agentruntime.LogicalTaskID{
 			Namespace: task.Namespace,
 			Name:      task.Name,
@@ -680,6 +699,9 @@ func persistClaimPatch(task *rlarkv1alpha1.Task, claimant string, workloadSelect
 		Path:      "/metadata/annotations/" + escapeJSONPointer(TaskClaimantAnnotation),
 		Value:     claimant,
 	})
+	if task.Annotations[TaskClaimedTenantAnnotation] == "" {
+		operations = append(operations, jsonPatchOperation{Operation: "add", Path: "/metadata/annotations/" + escapeJSONPointer(TaskClaimedTenantAnnotation), Value: tenant.IDOf(task)})
+	}
 	claimedWorkloadType := task.Annotations[TaskClaimedWorkloadTypeAnnotation]
 	claimedWorkloadVersion := task.Annotations[TaskClaimedWorkloadVersionAnnotation]
 	if claimedWorkloadType == "" && claimedWorkloadVersion == "" && workloadSelector.Type != "" && workloadSelector.Version != "" {
@@ -720,6 +742,9 @@ func releaseClaimPatch(task *rlarkv1alpha1.Task) (client.Patch, error) {
 	}
 	if _, found := task.Annotations[TaskClaimantAnnotation]; found {
 		operations = append(operations, jsonPatchOperation{Operation: "remove", Path: "/metadata/annotations/" + escapeJSONPointer(TaskClaimantAnnotation)})
+	}
+	if _, found := task.Annotations[TaskClaimedTenantAnnotation]; found {
+		operations = append(operations, jsonPatchOperation{Operation: "remove", Path: "/metadata/annotations/" + escapeJSONPointer(TaskClaimedTenantAnnotation)})
 	}
 	if _, found := task.Annotations[legacyTaskClaimedDomainAnnotation]; found {
 		operations = append(operations, jsonPatchOperation{Operation: "remove", Path: "/metadata/annotations/" + escapeJSONPointer(legacyTaskClaimedDomainAnnotation)})

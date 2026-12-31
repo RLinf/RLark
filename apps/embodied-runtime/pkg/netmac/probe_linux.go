@@ -3,14 +3,11 @@
 package netmac
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
-	"os"
 	"runtime"
-	"strconv"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -19,21 +16,8 @@ import (
 // ---------------------------------------------------------------------------
 // Active ARP probe (dependency-free)
 //
-// pkg/netmac used to pick an unused robot-subnet IP by reading the host's
-// *passive* ARP cache. That is stale and TOCTOU-prone: the cache does not
-// update synchronously when a macvlan is created or (crucially) when the pod
-// holding it dies, so back-to-back selections could hand out the same IP and
-// a dead pod's IP never gets reclaimed. An in-process registry would have
-// the opposite problem — it leaks (there is no pod-death callback; the only
-// RPC is Setup).
-//
-// Instead we *actively* ARP-probe each candidate from the host netns: an IP
-// is free iff nothing on the host's L2 segment replies. This is live and
-// self-cleaning — a dead pod's macvlan vanishes with its netns, so its IP
-// stops replying and is reclaimable, with no table to leak. The probe is
-// implemented with raw AF_PACKET sockets + an in-process netns switch
-// (setns), so it needs no external binary (no arping, no nsenter here).
-//
+// Active probing complements local namespace observation. No reply is not
+// proof of absence: the parent NIC may not see local macvlan peers.
 // The device plugin runs hostPID:true + privileged but NOT hostNetwork, so
 // its own netns is the pod's; the macvlan lives on the host's physical NIC,
 // hence the probe must run in the host netns. We enter it on a locked OS
@@ -41,7 +25,7 @@ import (
 // read the NIC's index + MAC; the socket is pinned to the host netns it was
 // created in, so it keeps talking to the host's physical NIC afterwards from
 // any goroutine. If anything in that setup fails (no CAP_NET_RAW, host netns
-// unreachable, bad interface) the caller falls back to the passive cache.
+// unreachable, bad interface) device setup fails.
 // ---------------------------------------------------------------------------
 
 const (
@@ -109,21 +93,25 @@ type arpProbe struct {
 // newARPProbe resolves the host NIC's index + MAC and opens a raw ARP socket,
 // all inside the host netns. Returns an error if the host netns cannot be
 // entered or the raw socket cannot be opened (e.g. insufficient privilege);
-// the caller falls back to passive ARP-cache selection in that case.
+// only standalone controllers allow a passive fallback.
 func newARPProbe(nic string, srcIP net.IP) (*arpProbe, error) {
 	p := &arpProbe{srcIP: srcIP.To4()}
 	err := runInHostNetns(func() error {
-		idx, err := readHostIfindex(nic)
+		iface, err := net.InterfaceByName(nic)
 		if err != nil {
-			return fmt.Errorf("ifindex %s: %w", nic, err)
+			return err
 		}
-		mac, err := readHostMAC(nic)
-		if err != nil {
-			return fmt.Errorf("mac %s: %w", nic, err)
+		if len(iface.HardwareAddr) != 6 || iface.Flags&net.FlagUp == 0 {
+			return fmt.Errorf("%s is not an active Ethernet interface", nic)
 		}
+		idx, mac := iface.Index, iface.HardwareAddr
 		fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_ARP)))
 		if err != nil {
 			return fmt.Errorf("socket AF_PACKET: %w", err)
+		}
+		if err := unix.Bind(fd, &unix.SockaddrLinklayer{Ifindex: idx, Protocol: htons(unix.ETH_P_ARP)}); err != nil {
+			_ = unix.Close(fd)
+			return fmt.Errorf("bind ARP to %s: %w", nic, err)
 		}
 		// Bound the per-call receive wait so the read loop stays responsive
 		// to the batch's wall-clock deadline (see probeBatchFree).
@@ -162,10 +150,8 @@ func (p *arpProbe) Close() {
 // send burst are held in the socket's receive buffer.
 //
 // Best-effort, like all ARP-based conflict detection: a host that silently
-// ignores ARP could be misreported as free. The Setup self-test (probing the
-// host's own IP, which the host always answers) validates that the probe
-// mechanism itself is working, not that every host replies.
-func (p *arpProbe) probeBatchFree(candidates []net.IP) map[string]bool {
+// ignores ARP could be misreported as free.
+func (p *arpProbe) probeBatchFree(ctx context.Context, candidates []net.IP) (map[string]bool, error) {
 	free := make(map[string]bool, len(candidates))
 	want := make(map[string]bool, len(candidates))
 	for _, c := range candidates {
@@ -180,9 +166,12 @@ func (p *arpProbe) probeBatchFree(candidates []net.IP) map[string]bool {
 		Addr:     [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
 	}
 	for _, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		buildARPRequestInto(pkt, p.srcMAC, p.srcIP, c)
-		if err := unix.Sendto(p.fd, pkt, 0, dst); err != nil {
-			log.Printf("[netmac] arp send to %s: %v", c, err)
+		if err := unix.Sendto(p.fd, pkt, unix.MSG_DONTWAIT, dst); err != nil {
+			return nil, fmt.Errorf("arp send to %s: %w", c, err)
 		}
 	}
 
@@ -190,16 +179,18 @@ func (p *arpProbe) probeBatchFree(candidates []net.IP) map[string]bool {
 	deadline := time.Now().Add(arpProbeWindow)
 	replied := make(map[string]bool, len(candidates))
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(replied) >= len(want) {
 			break // every candidate replied → none free in this batch
 		}
 		n, _, err := unix.Recvfrom(p.fd, buf, 0)
 		if err != nil {
-			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-				continue // SO_RCVTIMEO hit — keep going until the batch deadline
+			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				continue // Interrupted or receive timeout: keep the original batch deadline.
 			}
-			log.Printf("[netmac] arp recv: %v", err)
-			break
+			return nil, fmt.Errorf("arp recv: %w", err)
 		}
 		if spa, ok := parseARPReply(buf[:n]); ok && want[spa] {
 			replied[spa] = true
@@ -211,7 +202,7 @@ func (p *arpProbe) probeBatchFree(candidates []net.IP) map[string]bool {
 			free[c.To4().String()] = true
 		}
 	}
-	return free
+	return free, ctx.Err()
 }
 
 // buildARPRequestInto fills pkt (≥60 bytes) with a broadcast ARP request:
@@ -269,27 +260,3 @@ func parseARPReply(frame []byte) (spa string, ok bool) {
 // protocol field is a __be16 stored raw in the sockaddr, so the value must
 // be in network order regardless of CPU endianness.
 func htons(v uint16) uint16 { return (v<<8)&0xff00 | (v>>8)&0xff }
-
-// readHostIfindex reads the interface index from /sys/class/net/<nic>/ifindex.
-// Called inside the host netns so the value reflects the host's interface.
-func readHostIfindex(nic string) (int, error) {
-	b, err := os.ReadFile("/sys/class/net/" + nic + "/ifindex")
-	if err != nil {
-		return 0, err
-	}
-	idx, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || idx <= 0 {
-		return 0, fmt.Errorf("bad ifindex %q", strings.TrimSpace(string(b)))
-	}
-	return idx, nil
-}
-
-// readHostMAC reads the interface MAC from /sys/class/net/<nic>/address.
-// Called inside the host netns so the value reflects the host's interface.
-func readHostMAC(nic string) (net.HardwareAddr, error) {
-	b, err := os.ReadFile("/sys/class/net/" + nic + "/address")
-	if err != nil {
-		return nil, err
-	}
-	return net.ParseMAC(strings.TrimSpace(string(b)))
-}

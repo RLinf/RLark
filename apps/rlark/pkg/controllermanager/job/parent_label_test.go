@@ -32,7 +32,7 @@ func TestReconcileTaskLabelsFitLabelValue(t *testing.T) {
 			r, _ := reconcilerWithDefaultPlacement(t, nil)
 
 			task, err := r.reconcileTaskInNamespace(
-				context.Background(), job, validJobTaskTemplate("worker"), "default", logr.Discard())
+				context.Background(), job, validJobTaskTemplate("worker"), "default", logr.Discard(), nil)
 			if err != nil {
 				t.Fatalf("dispatch Task for Job %q: %v", jobName, err)
 			}

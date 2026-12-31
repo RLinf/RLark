@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes/fake"
 
-	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/storage"
 	"github.com/rlinf/rlark/apps/rlark/pkg/configs"
 	"github.com/rlinf/rlark/apps/rlark/pkg/distribution"
 )
@@ -29,7 +28,7 @@ func TestBuildStorageClassReplicationSecret(t *testing.T) {
 	}
 	stored, err := normalizeStorageClass(req)
 	require.NoError(t, err)
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", stored)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", stored)
 	require.NoError(t, err)
 
 	assert.Equal(t, "sc-0123456789abcdef-replication", secret.Name)
@@ -67,7 +66,7 @@ func TestBuildStorageClassReplicationSecret(t *testing.T) {
 	require.NotNil(t, storageSecret)
 	require.NotNil(t, storageClass)
 	assert.Equal(t, "sc-0123456789abcdef-secret", storageSecret.GetName())
-	assert.Equal(t, "kube-system", storageSecret.GetNamespace())
+	assert.Equal(t, "ns-default", storageSecret.GetNamespace())
 	assert.Equal(t, "sc-0123456789abcdef", storageClass.GetName())
 	assert.Equal(t, "object-storage", storageClass.GetAnnotations()[annoStorageClassName])
 	assert.Empty(t, storageClass.GetNamespace())
@@ -76,7 +75,7 @@ func TestBuildStorageClassReplicationSecret(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "sc-0123456789abcdef-secret", parameters["csi.storage.k8s.io/node-publish-secret-name"])
-	assert.Equal(t, "kube-system", parameters["csi.storage.k8s.io/node-publish-secret-namespace"])
+	assert.Equal(t, "ns-default", parameters["csi.storage.k8s.io/node-publish-secret-namespace"])
 	// FUSE 挂载由 root CSI 插件建立, 没有 allow-other 时非 root 容器无法访问挂载点.
 	mountOptions, found, err := unstructured.NestedStringSlice(storageClass.Object, "mountOptions")
 	require.NoError(t, err)
@@ -92,7 +91,7 @@ func TestBuildStorageClassReplicationSecretSkipsInvalidNameAnnotation(t *testing
 	}
 	stored, err := normalizeStorageClass(req)
 	require.NoError(t, err)
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", stored)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", stored)
 	require.NoError(t, err)
 
 	replication, err := distribution.Parse(secret.Data)
@@ -120,7 +119,7 @@ func TestListStorageClassReadsReplicationDeclarations(t *testing.T) {
 	}
 	stored, err := normalizeStorageClass(req)
 	require.NoError(t, err)
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", stored)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", stored)
 	require.NoError(t, err)
 	gateway := &Gateway{
 		config:    Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
@@ -167,12 +166,11 @@ func TestUpdateStorageClassTreatsMaskedAccessKeyIDAsUnchanged(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { validateStorageClassCredentials = originalValidate })
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", initial)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", initial)
 	require.NoError(t, err)
 	gateway := &Gateway{
-		config:         Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
-		rawClient:      fake.NewSimpleClientset(secret),
-		storageClients: map[string]*storage.Client{},
+		config:    Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
+		rawClient: fake.NewSimpleClientset(secret),
 	}
 	router := gin.New()
 	router.PUT("/storage/:name", gateway.updateStorageClass)
@@ -208,12 +206,11 @@ func TestUpdateStorageClassRetainsStoredAccessSecret(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { validateStorageClassCredentials = originalValidate })
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", initial)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", initial)
 	require.NoError(t, err)
 	gateway := &Gateway{
-		config:         Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
-		rawClient:      fake.NewSimpleClientset(secret),
-		storageClients: map[string]*storage.Client{},
+		config:    Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
+		rawClient: fake.NewSimpleClientset(secret),
 	}
 	router := gin.New()
 	router.PUT("/storage/:name", gateway.updateStorageClass)
@@ -299,7 +296,7 @@ func TestUpdateStorageClassRejectsInvalidCredentials(t *testing.T) {
 		Endpoint: "https://minio.example.com", AccessKeyId: "access", AccessKeySecret: "stored-secret", Bucket: "bucket",
 	})
 	require.NoError(t, err)
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", initial)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", initial)
 	require.NoError(t, err)
 	originalValidate := validateStorageClassCredentials
 	validateStorageClassCredentials = func(context.Context, storedStorageClass) error {
@@ -308,9 +305,8 @@ func TestUpdateStorageClassRejectsInvalidCredentials(t *testing.T) {
 	t.Cleanup(func() { validateStorageClassCredentials = originalValidate })
 
 	gateway := &Gateway{
-		config:         Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
-		rawClient:      fake.NewSimpleClientset(secret),
-		storageClients: map[string]*storage.Client{},
+		config:    Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
+		rawClient: fake.NewSimpleClientset(secret),
 	}
 	router := gin.New()
 	router.PUT("/storage/:name", gateway.updateStorageClass)
@@ -339,12 +335,11 @@ func TestUpdateStorageClassReportsStructuredRequiredFieldErrors(t *testing.T) {
 		Endpoint: "https://minio.example.com", AccessKeyId: "access", AccessKeySecret: "stored-secret", Bucket: "bucket",
 	})
 	require.NoError(t, err)
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", initial)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", initial)
 	require.NoError(t, err)
 	gateway := &Gateway{
-		config:         Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
-		rawClient:      fake.NewSimpleClientset(secret),
-		storageClients: map[string]*storage.Client{},
+		config:    Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
+		rawClient: fake.NewSimpleClientset(secret),
 	}
 	router := gin.New()
 	router.PUT("/storage/:name", gateway.updateStorageClass)
@@ -470,15 +465,9 @@ func TestGetStorageClientDoesNotRequireConfiguredCluster(t *testing.T) {
 		Endpoint: "https://minio.example.com", AccessKeyId: "access", AccessKeySecret: "secret", Bucket: "bucket",
 	})
 	require.NoError(t, err)
-	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", stored)
+	secret, err := buildStorageClassReplicationSecret("management", "sc-0123456789abcdef", "default", stored)
 	require.NoError(t, err)
-	gateway := &Gateway{
-		config:         Config{KubeClientConfig: configs.KubernetesClientConfig{Namespace: "management"}},
-		rawClient:      fake.NewSimpleClientset(secret),
-		storageClients: map[string]*storage.Client{},
-	}
-
-	client, err := gateway.getStorageClient(context.Background(), "object-storage")
+	client, err := storageClientFor(secret)
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 }

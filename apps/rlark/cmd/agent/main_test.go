@@ -2,9 +2,40 @@ package main
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestHealthCheckCommand(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	cmd := newAgentCommand()
+	cmd.SetArgs([]string{"healthcheck", "--url", server.URL + "/readyz"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("healthy endpoint failed: %v", err)
+	}
+
+	cmd = newAgentCommand()
+	cmd.SetArgs([]string{"healthcheck", "--url", server.URL + "/not-ready"})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("unready endpoint accepted")
+	}
+
+	cmd = newAgentCommand()
+	cmd.SetArgs([]string{"healthcheck", "--url", "file:///tmp/ready"})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("unsupported healthcheck URL accepted")
+	}
+}
 
 func TestLocalDiagnosticsDoNotConnect(t *testing.T) {
 	for _, diagnostic := range []string{"check-config", "print-config"} {

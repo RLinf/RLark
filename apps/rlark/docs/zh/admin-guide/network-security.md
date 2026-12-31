@@ -168,3 +168,29 @@ kubectl exec <pod> -c <app> -- wget -qO- http://127.0.0.1:5790/metrics
 - 检查 DomainPeer 资源是否有意外的跨集群连接
 - Worker 访问的 SSH 密钥应通过平台管理，不直接在节点上操作
 - 控制面证书自动生成，但应监控过期时间
+
+## 业务租户默认网络
+
+若用户提交任务时收到租户网络域尚未就绪的提示，请检查租户的就绪状态和下方 Controller Manager 配置。待网络域就绪后请用户重新提交。网络域已就绪并不能证明 Worker 之间已连通。
+
+创建租户后接口先返回。获得领导权的 Controller Manager 每 15 秒检查活跃租户，也会为缺少默认域的存量活跃租户补建。管理员在「网络域」选择对应租户，待调和后刷新即可查看。租户 API 的 `DefaultDomainReady` 表示就绪状态，`settings.defaultDomain` 保存稳定的域 ID。
+
+使用 rlarkadm 在 Kubernetes 安装时设置 `tenant-network`，使用 Helm 时设置 `tenantNetwork`。控制面示例为平台预留 `10.240.0.0/24`，从 `10.241.0.0/16` 切分租户 /24 网段。启用前为实际部署预留独立地址空间，选择网络地址对齐、彼此以及与基础设施不重叠的 IPv4 网段。租户池支持 /16 至 /24，重启和扩容都会保留已有分配。
+
+Gateway 根据 `--tenant-domain-pool-cidr` 初始化地址池，向 `--tenant-domain-writer` 指定的现有角色授权。Controller Manager 通过 `--tenant-domain-db-config` 使用该账号，通过 `--global-domain-cidr` 指定平台网段。若使用外部数据库或已有 PostgreSQL 卷，先创建专用登录角色，授予 Gateway 数据库的 CONNECT 和 schema 的 USAGE，并将其连接信息填入租户网络配置。托管安装会在新卷上创建该角色。建域写账号与节点调度只读账号各自独立。运营也可用其他已预留的网段扩容：
+
+```sql
+INSERT INTO domain_cidr_pool(cidr)
+VALUES ('10.241.1.0/24'), ('10.241.2.0/24')
+ON CONFLICT (cidr) DO NOTHING;
+```
+
+平台保留域的 ID 是 `default`，业务租户默认域的 ID 是 `dm-default-<tenant-id>`，规范对象名均与 ID 相同。池耗尽时原因为 `PoolExhausted`。删除租户后仍需保留网段分配记录。如果已有对象归属或网段冲突，运营应修正冲突配置并等待调和重试。
+
+CIDR 无效的网络域会报告 `InvalidCIDR`。请检查该域的配置及已分配 IP。其他租户仍可获得不重叠的网段。控制器会避开平台预留网段、有效网段以及异常域仍记录的 IP。目标域自身的 CIDR 无效时，控制器保留该对象。请按预留网段修正 CIDR，等待下一轮调和。
+
+每个活跃租户都需要一个 /24 网段，包括内置租户 `default`。该租户的工作负载网络是 `dm-default-default`。升级 Controller Manager 前请确认有空闲 /24 网段，待该域就绪后再通过 Gateway 提交多角色 Ray 任务。独立的平台域 `default` 供运维使用。租户标签归一为 `default` 的旧资源不会自动加入该网络。重复初始化会核对现有域的归属、ID 和 CIDR，冲突时保留现有域。
+
+各 Agent 命名空间中的 DomainPeer 继承父域的租户与创建者。控制器修正已存 Peer 的租户时，产生 `DomainPeerTenantCorrected` Warning 事件。
+
+没有稳定 ID 的存量 Domain 保留按名引用，状态出现 `IDMigrationRequired`。在维护窗口创建替代网络、迁移负载，确认原网络的负载和 Peer 已排空后再移除旧对象。

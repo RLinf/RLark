@@ -1,75 +1,57 @@
+import { NodeDetailAllocation } from "./NodeAllocation";
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
-  AlertTriangle,
   Ban,
   CloudCog,
   MapPin,
   Network,
   Pencil,
-  Plus,
   RefreshCw,
   Save,
   Server,
   Settings,
-  X,
 } from "lucide-react";
 import { type Phase } from "../data";
 import { type Copy } from "../i18n";
 import { type CRDNode, type NodeCategory } from "../types";
 import {
-  NODE_CATEGORY_LABEL,
   categoryLabels,
-  getNodeAllLabels,
   getNodeCategories,
   getNodeDeviceModel,
   getNodeGPUModel,
   getNodeLocation,
+  getNodeRegion,
 } from "../utils/nodes";
 import { buildNodeWorkloads } from "../utils/nodeWorkloads";
-import {
-  nodeConditionStatusLabel,
-  nodeOverviewCounts,
-  nodeReasonLabel,
-} from "../utils/nodeState";
-import {
-  NODE_CATEGORY_KEYS,
-  getRemovedLabelKeys,
-  nodeBatchError,
-} from "../utils/nodeBatchMetadata";
+import { nodeOverviewCounts } from "../utils/nodeState";
+import { nodeBatchError } from "../utils/nodeBatchMetadata";
 import { useAutoRefresh } from "../hooks";
 import { MetricCard, RefreshOverlay, StatusBadge } from "../components/shared";
 import { NodeResourceBrowser } from "../components/NodeResourceBrowser";
 import { ClusterDetailReal, NodeDetailReal } from "../pages/Clusters";
+import {
+  NodeManagementProperties,
+  NodeDataPlaneMetadata,
+} from "../components/NodeMetadata";
+import { NodeEditorDialog } from "../components/NodeEditorDialog";
+import { canLeaveEnrollment } from "../utils/enrollmentNavigation";
+import {
+  assertSameNode,
+  managementValue,
+  resolveNodeCategories,
+} from "../utils/nodeMetadata";
+import { useConfirm } from "../components/ConfirmDialog";
 
-// Administrator-managed Node metadata lives on the management Node CR as
-// annotations. It is not derived from the data-plane Kubernetes Node, so these
-// fields are edited and saved through the management API rather than the label
-// relay.
-const NODE_FREE_TEXT_ANNOTATION_KEYS = [
-  "rlark.io/city",
-  "rlark.io/gpu-model",
-  "rlark.io/device-model",
-] as const;
-
-const NODE_MANAGED_ANNOTATION_KEYS = [
-  ...NODE_FREE_TEXT_ANNOTATION_KEYS,
-  "rlark.io/node-category-cloud",
-  "rlark.io/node-category-edge",
-  "rlark.io/node-category-robot",
-] as const;
-
-const NODE_MANAGED_KEYS = new Set<string>([
-  ...NODE_MANAGED_ANNOTATION_KEYS,
-  ...NODE_CATEGORY_KEYS,
-]);
-
-type BatchMetadataField = "location" | "categories" | "gpu" | "device";
+type BatchMetadataField =
+  "location" | "region" | "categories" | "gpu" | "device";
 
 // Node names are only unique within a namespace, and the admin list spans
 // namespaces, so drafts and saves must be keyed by namespace/name.
 const nodeKey = (node: CRDNode) =>
   `${node.metadata.namespace ?? ""}/${node.metadata.name}`;
+const errorText = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
 
 export function ClustersOverviewAdminPage({ copy: c }: { copy: Copy }) {
   const zh = c.nav.overview === "总览";
@@ -87,7 +69,7 @@ export function ClustersOverviewAdminPage({ copy: c }: { copy: Copy }) {
     try {
       setNodes(await nodesApi.list());
     } catch (e) {
-      setNodes([]);
+      if (isInitial) setNodes([]);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
@@ -354,679 +336,6 @@ export function ClustersOverviewAdminPage({ copy: c }: { copy: Copy }) {
   );
 }
 
-export function NodeCategoryColumn({
-  cat,
-  catNodes,
-  selectedNode,
-  onSelectNode,
-  ...ctx
-}: {
-  cat: NodeCategory;
-  catNodes: CRDNode[];
-  selectedNode: string | null;
-  onSelectNode: (name: string) => void;
-  zh: boolean;
-  c: Copy;
-  editingNode: string | null;
-  labelDraft: Record<string, string>;
-  newLabelKey: string;
-  newLabelValue: string;
-  saving: boolean;
-  cordoning: boolean;
-  onStartEdit: (node: CRDNode) => void;
-  onToggleCordon: (node: CRDNode) => void;
-  onCancelEdit: () => void;
-  onSaveLabels: (nodeName: string, namespace: string) => void;
-  onAddLabel: () => void;
-  onRemoveLabel: (key: string) => void;
-  onUpdateLabel: (key: string, value: string) => void;
-  onNewLabelKey: (v: string) => void;
-  onNewLabelValue: (v: string) => void;
-}) {
-  const { zh, c } = ctx;
-  const info = categoryLabels[cat];
-  const Icon = info.icon;
-  const onlineCount = catNodes.filter(
-    (n) => n.status?.phase === "Online",
-  ).length;
-
-  return (
-    <div className={"panel node-category-column cat-" + cat}>
-      <div className="node-category-header">
-        <span className="node-category-icon">
-          <Icon size={18} />
-        </span>
-        <div>
-          <strong>{zh ? info.zh : info.en}</strong>
-          <small>
-            {catNodes.length} {zh ? "节点" : "nodes"} · {onlineCount}{" "}
-            {zh ? "在线" : "online"}
-          </small>
-        </div>
-      </div>
-      {catNodes.length === 0 ? (
-        <div className="node-category-empty">
-          <small className="muted">{zh ? "暂无节点" : "No nodes"}</small>
-        </div>
-      ) : (
-        <div className="node-category-list">
-          {catNodes.map((node) => {
-            const phase = (node.status?.phase ?? "Offline") as Phase;
-            const isSelected = selectedNode === node.metadata.name;
-            return (
-              <div
-                className={"node-row" + (isSelected ? " selected" : "")}
-                key={node.metadata.name}
-                onClick={() => onSelectNode(node.metadata.name)}
-              >
-                <span className={"node-status-ring " + phase.toLowerCase()} />
-                <span className="node-row-name">{node.metadata.name}</span>
-                <StatusBadge phase={phase} copy={c} />
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function NodeDetailPanel({
-  node,
-  ...ctx
-}: {
-  node: CRDNode;
-  zh: boolean;
-  c: Copy;
-  editingNode: string | null;
-  labelDraft: Record<string, string>;
-  annotationDraft: Record<string, string>;
-  newLabelKey: string;
-  newLabelValue: string;
-  saving: boolean;
-  cordoning: boolean;
-  onStartEdit: (node: CRDNode) => void;
-  onToggleCordon: (node: CRDNode) => void;
-  onCancelEdit: () => void;
-  onSaveLabels: (nodeName: string, namespace: string) => void;
-  onAddLabel: () => void;
-  onRemoveLabel: (key: string) => void;
-  onUpdateLabel: (key: string, value: string) => void;
-  onUpdateAnnotation: (key: string, value: string) => void;
-  onNewLabelKey: (v: string) => void;
-  onNewLabelValue: (v: string) => void;
-}) {
-  const { zh, c } = ctx;
-  const isEditing = ctx.editingNode === nodeKey(node);
-  const serviceOnly =
-    node.spec.runtime?.type === "Docker" || node.spec.runtime?.type === "Raw";
-  const serviceCondition = node.status?.conditions?.find(
-    (condition) => condition.type === "AgentServiceReady",
-  );
-  const backendCondition = node.status?.conditions?.find(
-    (condition) => condition.type === "BackendAvailable",
-  );
-  const executionCondition = node.status?.conditions?.find(
-    (condition) => condition.type === "RuntimeReady",
-  );
-  // Display labels come from status.observedNodeLabels (Agent-observed truth on
-  // the K8s Node). Editing drafts use the same source so the user sees exactly
-  // what will be changed.
-  const allLabels = getNodeAllLabels(node);
-  // Administrator metadata is stored on the management Node CR as annotations,
-  // so show it alongside the observed labels without treating it as a label.
-  const managedAnnotations = Object.fromEntries(
-    NODE_MANAGED_ANNOTATION_KEYS.flatMap((key) => {
-      const value = node.metadata.annotations?.[key];
-      return value ? [[key, value] as [string, string]] : [];
-    }),
-  );
-  const visibleLabels = { ...allLabels, ...managedAnnotations };
-  const adminInsight = (
-    <div className="admin-node-insight">
-      <div className="admin-node-actionbar">
-        <div>
-          <span className="eyebrow">{zh ? "节点运维" : "Node operations"}</span>
-          <strong>{zh ? "调度与标签管理" : "Scheduling and labels"}</strong>
-          {serviceOnly && (
-            <small>
-              {zh ? "管理服务" : "Management service"}:{" "}
-              {nodeConditionStatusLabel(
-                serviceCondition?.status ?? "Unknown",
-                zh,
-              )}
-              {" · "}
-              {zh ? "后端可用性" : "Backend availability"}:{" "}
-              {nodeConditionStatusLabel(
-                backendCondition?.status ?? "Unknown",
-                zh,
-              )}
-              {" · "}
-              {nodeReasonLabel(
-                executionCondition?.reason ?? "ExecutionObservationMissing",
-                zh,
-              )}
-            </small>
-          )}
-          <small>
-            {serviceOnly
-              ? zh
-                ? "仅保存调度意图；当前未配置任务执行能力"
-                : "Scheduling intent only; task execution is not configured"
-              : node.spec.unschedulable
-                ? zh
-                  ? "该节点当前已停止接收新任务"
-                  : "This node is not accepting new workloads"
-                : zh
-                  ? "该节点当前允许任务调度"
-                  : "This node is accepting workloads"}
-          </small>
-        </div>
-        <div className="row-actions">
-          {!isEditing && (
-            <button
-              className="primary-button"
-              onClick={() => ctx.onStartEdit(node)}
-            >
-              <Pencil size={15} />
-              {zh ? "管理标签" : "Manage labels"}
-            </button>
-          )}
-          <button
-            className={
-              node.spec.unschedulable
-                ? "primary-button"
-                : "secondary-button admin-cordon-button"
-            }
-            disabled={ctx.cordoning}
-            onClick={() => ctx.onToggleCordon(node)}
-          >
-            <Ban size={14} />
-            {ctx.cordoning
-              ? zh
-                ? "处理中…"
-                : "Updating…"
-              : node.spec.unschedulable
-                ? zh
-                  ? "恢复调度"
-                  : "Resume Schedule"
-                : zh
-                  ? "暂停调度"
-                  : "Pause Schedule"}
-          </button>
-        </div>
-      </div>
-
-      <section className="admin-node-labels node-insight-section">
-        <div className="node-insight-section-head">
-          <div>
-            <span>{zh ? "调度标签" : "Scheduling labels"}</span>
-            <small>
-              {zh
-                ? "标签会直接影响任务的节点选择与调度"
-                : "Labels affect node selection and workload scheduling"}
-            </small>
-          </div>
-          {!isEditing && (
-            <b>
-              {Object.keys(visibleLabels).length} {zh ? "项" : "items"}
-            </b>
-          )}
-        </div>
-        {isEditing ? (
-          <div className="label-editor admin-label-editor">
-            <div className="admin-node-managed-fields">
-              <div className="admin-node-managed-field admin-node-managed-categories">
-                <label>{zh ? "节点分类" : "Node categories"}</label>
-                <div className="admin-node-category-chips">
-                  {(["cloud", "edge", "robot"] as NodeCategory[]).map(
-                    (category) => {
-                      const key = `rlark.io/node-category-${category}`;
-                      const selected = ctx.annotationDraft[key] === "true";
-                      return (
-                        <button
-                          type="button"
-                          key={category}
-                          className={selected ? "selected" : ""}
-                          aria-pressed={selected}
-                          onClick={() =>
-                            ctx.onUpdateAnnotation(key, selected ? "" : "true")
-                          }
-                        >
-                          {zh
-                            ? category === "robot"
-                              ? "端真机"
-                              : categoryLabels[category].zh
-                            : categoryLabels[category].en}
-                        </button>
-                      );
-                    },
-                  )}
-                </div>
-              </div>
-              {NODE_FREE_TEXT_ANNOTATION_KEYS.map((key) => (
-                <div className="admin-node-managed-field" key={key}>
-                  <label>
-                    {key === "rlark.io/city"
-                      ? zh
-                        ? "物理位置"
-                        : "Location"
-                      : key === "rlark.io/gpu-model"
-                        ? zh
-                          ? "GPU 型号"
-                          : "GPU model"
-                        : zh
-                          ? "端侧设备型号"
-                          : "Device model"}
-                  </label>
-                  <input
-                    value={ctx.annotationDraft[key] ?? ""}
-                    onChange={(event) =>
-                      ctx.onUpdateAnnotation(key, event.target.value)
-                    }
-                    placeholder={
-                      key === "rlark.io/city"
-                        ? zh
-                          ? "例如：上海市"
-                          : "e.g. Shanghai"
-                        : zh
-                          ? "留空可移除"
-                          : "Leave blank to remove"
-                    }
-                  />
-                </div>
-              ))}
-            </div>
-            <div className="admin-node-extension-head">
-              <div>
-                <strong>
-                  {zh ? "扩展调度标签" : "Extended scheduling labels"}
-                </strong>
-                <small>
-                  {zh
-                    ? "用于自定义亲和性、拓扑与业务调度约束"
-                    : "Custom affinity, topology, and workload constraints"}
-                </small>
-              </div>
-            </div>
-            {Object.entries(ctx.labelDraft)
-              .filter(([key]) => !NODE_MANAGED_KEYS.has(key))
-              .map(([key, value]) => {
-                const warning = key.includes("kubernetes.io")
-                  ? {
-                      level: "danger",
-                      text: zh
-                        ? "修改该标签可能影响 Kubernetes 基础功能"
-                        : "Modifying this label may affect core Kubernetes functionality",
-                    }
-                  : key.includes("rlark.io")
-                    ? {
-                        level: "warn",
-                        text: zh
-                          ? "修改该标签可能影响 RLark 平台任务"
-                          : "Modifying this label may affect RLark platform tasks",
-                      }
-                    : null;
-                return (
-                  <div className="label-edit-row" key={key}>
-                    <div className="label-key-cell">
-                      <code>{key}</code>
-                      {warning && (
-                        <span
-                          className={`label-key-tooltip label-key-tooltip-${warning.level}`}
-                          data-tooltip={warning.text}
-                          tabIndex={0}
-                          role="img"
-                          aria-label={warning.text}
-                        >
-                          <AlertTriangle size={13} />
-                        </span>
-                      )}
-                    </div>
-                    <input
-                      value={value}
-                      disabled={serviceOnly}
-                      onChange={(event) =>
-                        ctx.onUpdateLabel(key, event.target.value)
-                      }
-                      placeholder="value"
-                    />
-                    <button
-                      type="button"
-                      className="icon-button danger"
-                      disabled={serviceOnly}
-                      onClick={() => ctx.onRemoveLabel(key)}
-                      aria-label={`${zh ? "删除标签" : "Remove label"} ${key}`}
-                    >
-                      <X size={14} />
-                    </button>
-                  </div>
-                );
-              })}
-            <div className="label-add-row">
-              <input
-                value={ctx.newLabelKey}
-                disabled={serviceOnly}
-                onChange={(event) => ctx.onNewLabelKey(event.target.value)}
-                placeholder={
-                  zh ? "标签键，例如 team/zone" : "Label key, e.g. team/zone"
-                }
-                onKeyDown={(event) => event.key === "Enter" && ctx.onAddLabel()}
-              />
-              <input
-                value={ctx.newLabelValue}
-                disabled={serviceOnly}
-                onChange={(event) => ctx.onNewLabelValue(event.target.value)}
-                placeholder={zh ? "标签值" : "Label value"}
-                onKeyDown={(event) => event.key === "Enter" && ctx.onAddLabel()}
-              />
-              <button
-                className="secondary-button"
-                disabled={serviceOnly}
-                onClick={ctx.onAddLabel}
-              >
-                <Plus size={14} />
-                {zh ? "添加" : "Add"}
-              </button>
-            </div>
-            <div className="admin-label-actions">
-              <button
-                className="primary-button"
-                disabled={ctx.saving}
-                onClick={() =>
-                  ctx.onSaveLabels(
-                    node.metadata.name,
-                    node.metadata.namespace ?? "",
-                  )
-                }
-              >
-                <Save size={15} />
-                {ctx.saving
-                  ? zh
-                    ? "保存中…"
-                    : "Saving…"
-                  : zh
-                    ? "保存标签"
-                    : "Save labels"}
-              </button>
-              <button className="secondary-button" onClick={ctx.onCancelEdit}>
-                {zh ? "取消" : "Cancel"}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="label-list">
-            {Object.entries(visibleLabels).length === 0 ? (
-              <div className="admin-label-empty">
-                <small>
-                  {zh
-                    ? "该节点暂无调度标签"
-                    : "This node has no scheduling labels"}
-                </small>
-                <button
-                  className="secondary-button"
-                  onClick={() => ctx.onStartEdit(node)}
-                >
-                  <Plus size={14} />
-                  {zh ? "添加标签" : "Add label"}
-                </button>
-              </div>
-            ) : (
-              Object.entries(visibleLabels).map(([key, value]) => (
-                <span
-                  key={key}
-                  className="label-chip"
-                  title={`${key}=${value}`}
-                >
-                  <code>{key}</code>
-                  <i>{value}</i>
-                </span>
-              ))
-            )}
-          </div>
-        )}
-      </section>
-
-      <NodeDetailReal node={node} copy={c} showConditions />
-    </div>
-  );
-
-  return adminInsight;
-  /* Legacy compact detail markup retained temporarily for diff continuity.
-  const cat = getNodeCategory(node);
-  const catInfo = categoryLabels[cat];
-  const CatIcon = catInfo.icon;
-
-  const resKeys = (obj?: Record<string, string>) =>
-    obj ? Object.keys(obj) : [];
-  const capKeys = resKeys(node.status?.capacity);
-  const allocKeys = resKeys(node.status?.allocatable);
-  const usedKeys = resKeys(node.status?.used);
-  const allResKeys = Array.from(
-    new Set([...capKeys, ...allocKeys, ...usedKeys]),
-  );
-
-  return (
-    <div className="panel node-detail-panel">
-      <div className="node-detail-header">
-        <span className={"node-status-ring " + phase.toLowerCase()}>
-          <CatIcon size={18} />
-        </span>
-        <div>
-          <h3>{node.metadata.name}</h3>
-          <small>
-            <StatusBadge phase={phase} copy={c} />
-            {" · "}
-            {node.spec.agentType ?? "—"}
-            {" · "}
-            {node.status?.nodeInfo?.architecture ?? "—"}
-            {" · "}
-            {node.status?.nodeInfo?.operatingSystem ?? "—"}
-          </small>
-        </div>
-        <div className="row-actions" style={{ gap: 4 }}>
-          <button
-            className={
-              node.spec.unschedulable ? "primary-button" : "secondary-button"
-            }
-            disabled={ctx.cordoning}
-            onClick={() => ctx.onToggleCordon(node)}
-            title={
-              node.spec.unschedulable
-                ? zh
-                  ? "取消调度限制"
-                  : "Uncordon"
-                : zh
-                  ? "调度限制"
-                  : "Cordon"
-            }
-          >
-            <Ban size={14} />
-            {node.spec.unschedulable
-              ? zh
-                ? "Uncordon"
-                : "Uncordon"
-              : zh
-                ? "Cordon"
-                : "Cordon"}
-          </button>
-          <button
-            className="icon-button"
-            onClick={() => ctx.onStartEdit(node)}
-            title={zh ? "编辑标签" : "Edit Labels"}
-          >
-            <Pencil size={15} />
-          </button>
-        </div>
-      </div>
-
-      <div className="node-detail-body">
-        {node.status?.addresses && node.status.addresses.length > 0 && (
-          <div className="node-detail-section">
-            <span className="node-detail-label">
-              {zh ? "地址" : "Addresses"}
-            </span>
-            <div className="node-detail-value">
-              {node.status.addresses.map((addr, i) => (
-                <span key={i} className="label-chip">
-                  <code>{addr.type}</code>
-                  <i>{addr.address}</i>
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="node-detail-section">
-          <span className="node-detail-label">
-            {zh ? "系统信息" : "System Info"}
-          </span>
-          <div className="node-detail-grid">
-            <div>
-              <span className="muted">{zh ? "架构" : "Arch"}</span>
-              <strong>{node.status?.nodeInfo?.architecture ?? "—"}</strong>
-            </div>
-            <div>
-              <span className="muted">{zh ? "内核" : "Kernel"}</span>
-              <strong>{node.status?.nodeInfo?.kernelVersion ?? "—"}</strong>
-            </div>
-            <div>
-              <span className="muted">{zh ? "系统" : "OS"}</span>
-              <strong>{node.status?.nodeInfo?.operatingSystem ?? "—"}</strong>
-            </div>
-            <div>
-              <span className="muted">{zh ? "Agent" : "Agent"}</span>
-              <strong>{node.status?.nodeInfo?.agentVersion ?? "—"}</strong>
-            </div>
-          </div>
-        </div>
-
-        {allResKeys.length > 0 && (
-          <div className="node-detail-section">
-            <span className="node-detail-label">
-              {zh ? "资源" : "Resources"}
-            </span>
-            <div className="node-detail-scroll">
-            <table className="node-resource-table">
-              <thead>
-                <tr>
-                  <th>{zh ? "资源类型" : "Resource Type"}</th>
-                  <th>{zh ? "总量" : "Capacity"}</th>
-                  <th>{zh ? "可分配" : "Allocatable"}</th>
-                  <th>{zh ? "已用" : "Used"}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {allResKeys.map((k) => (
-                  <tr key={k}>
-                    <td>
-                      <code>{k}</code>
-                    </td>
-                    <td>{node.status?.capacity?.[k] ?? "—"}</td>
-                    <td>{node.status?.allocatable?.[k] ?? "—"}</td>
-                    <td>{node.status?.used?.[k] ?? "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            </div>
-          </div>
-        )}
-
-        <div className="node-detail-section">
-          <span className="node-detail-label">{zh ? "标签" : "Labels"}</span>
-          <div className="node-detail-scroll">
-          {isEditing ? (
-            <div className="label-editor">
-              {Object.entries(ctx.labelDraft).map(([k, v]) => (
-                <div className="label-edit-row" key={k}>
-                  <code>{k}</code>
-                  <input
-                    value={v}
-                    disabled={serviceOnly}
-                    onChange={(e) => ctx.onUpdateLabel(k, e.target.value)}
-                    placeholder="value"
-                  />
-                  <button
-                    className="icon-button danger"
-                    disabled={serviceOnly}
-                    onClick={() => ctx.onRemoveLabel(k)}
-                  >
-                    <X size={14} />
-                  </button>
-                </div>
-              ))}
-              <div className="label-add-row">
-                <input
-                  value={ctx.newLabelKey}
-                  disabled={serviceOnly}
-                  onChange={(e) => ctx.onNewLabelKey(e.target.value)}
-                  placeholder={
-                    zh
-                      ? "标签键（请以 rlark.io/ 开头）"
-                      : "label key (prefix with rlark.io/)"
-                  }
-                  onKeyDown={(e) => e.key === "Enter" && ctx.onAddLabel()}
-                />
-                <input
-                  value={ctx.newLabelValue}
-                  disabled={serviceOnly}
-                  onChange={(e) => ctx.onNewLabelValue(e.target.value)}
-                  placeholder={zh ? "标签值" : "label value"}
-                  onKeyDown={(e) => e.key === "Enter" && ctx.onAddLabel()}
-                />
-                <button className="secondary-button" disabled={serviceOnly} onClick={ctx.onAddLabel}>
-                  <Plus size={14} />
-                  {zh ? "添加" : "Add"}
-                </button>
-              </div>
-              <div className="row-actions">
-                <button
-                  className="primary-button"
-                  disabled={ctx.saving}
-                  onClick={() =>
-                    ctx.onSaveLabels(
-                      node.metadata.name,
-                      node.metadata.namespace ?? "",
-                    )
-                  }
-                >
-                  <Save size={15} />
-                  {ctx.saving
-                    ? zh
-                      ? "保存中..."
-                      : "Saving..."
-                    : zh
-                      ? "保存"
-                      : "Save"}
-                </button>
-                <button className="secondary-button" onClick={ctx.onCancelEdit}>
-                  {zh ? "取消" : "Cancel"}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="label-list">
-              {Object.entries(labels).length === 0 ? (
-                <small className="muted">{zh ? "无标签" : "No labels"}</small>
-              ) : (
-                Object.entries(labels).map(([k, v]) => (
-                  <span key={k} className="label-chip" title={`${k}=${v}`}>
-                    <code>{k}</code>
-                    <i>{v}</i>
-                  </span>
-                ))
-              )}
-            </div>
-          )}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-  */
-}
-
 export function AdminPage({
   copy: c,
   selectedNode,
@@ -1037,6 +346,7 @@ export function AdminPage({
   onNavigate: (sub?: string) => void;
 }) {
   const zh = c.nav.overview === "总览";
+  const { confirm: ask, confirmDialog } = useConfirm(zh);
   const [nodes, setNodes] = useState<CRDNode[]>([]);
   const [nodeWorkloads, setNodeWorkloads] = useState<
     Record<string, { jobs: string[]; workers: number }>
@@ -1044,14 +354,6 @@ export function AdminPage({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
-  const [editingNode, setEditingNode] = useState<string | null>(null);
-  const [labelDraft, setLabelDraft] = useState<Record<string, string>>({});
-  const [annotationDraft, setAnnotationDraft] = useState<
-    Record<string, string>
-  >({});
-  const [newLabelKey, setNewLabelKey] = useState("");
-  const [newLabelValue, setNewLabelValue] = useState("");
-  const [saving, setSaving] = useState(false);
   const [cordoningNode, setCordoningNode] = useState<string | null>(null);
   const [selectedNodeKeys, setSelectedNodeKeys] = useState<Set<string>>(
     new Set(),
@@ -1059,6 +361,7 @@ export function AdminPage({
   const [batchScheduling, setBatchScheduling] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchLocation, setBatchLocation] = useState("");
+  const [batchRegion, setBatchRegion] = useState("");
   const [batchGPUModel, setBatchGPUModel] = useState("");
   const [batchDeviceModel, setBatchDeviceModel] = useState("");
   const [batchCategories, setBatchCategories] = useState<NodeCategory[]>([]);
@@ -1069,8 +372,47 @@ export function AdminPage({
     Set<BatchMetadataField>
   >(new Set());
   const [batchSaving, setBatchSaving] = useState(false);
+  const [batchTargets, setBatchTargets] = useState<CRDNode[]>([]);
+  const [batchResults, setBatchResults] = useState<
+    { key: string; ok: boolean; message: string }[]
+  >([]);
+  const [batchPreview, setBatchPreview] = useState(false);
+  const batchComplete =
+    batchResults.length > 0 && batchResults.every((result) => result.ok);
+  const closeBatchEditor = async () => {
+    if (batchSaving) return;
+    const partialFailure =
+      batchResults.length > 0 && batchResults.some((result) => !result.ok);
+    if (
+      !batchComplete &&
+      ((batchFields.size > 0 && !batchResults.length) || partialFailure) &&
+      !(await ask({
+        message: partialFailure
+          ? zh
+            ? "已成功的节点修改会保留，未重试的失败项不会自动重试。确认关闭？"
+            : "Successful node changes stay saved; failed items are not retried automatically. Close anyway?"
+          : zh
+            ? "放弃批量编辑？"
+            : "Discard batch changes?",
+        confirmLabel: zh
+          ? partialFailure
+            ? "关闭"
+            : "放弃修改"
+          : partialFailure
+            ? "Close"
+            : "Discard",
+        danger: !partialFailure,
+      }))
+    )
+      return;
+    setBatchOpen(false);
+  };
   const [removingNode, setRemovingNode] = useState<string | null>(null);
   const [drainingNode, setDrainingNode] = useState<string | null>(null);
+  const [nodeTab, setNodeTab] = useState<
+    "overview" | "management" | "metadata"
+  >("overview");
+  useEffect(() => setNodeTab("overview"), [selectedNode]);
 
   const fetchNodes = async (isInitial = true) => {
     if (isInitial) setLoading(true);
@@ -1078,7 +420,7 @@ export function AdminPage({
     try {
       setNodes(await nodesApi.list());
     } catch (e) {
-      setNodes([]);
+      if (isInitial) setNodes([]);
       setError(e instanceof Error ? e.message : String(e));
     }
     // The Pod and Task mirrors only enrich the display; their failure must not
@@ -1109,166 +451,23 @@ export function AdminPage({
     }
   };
 
-  const startEdit = (node: CRDNode) => {
-    // 草稿基于 observedNodeLabels，确保用户看到的是 K8s Node 上实际存在的标签。
-    const observedLabels = getNodeAllLabels(node);
-    const annotations = node.metadata.annotations ?? {};
-    const annotationValues: Record<string, string> = {};
-    // Managed fields live in annotations only; keep a legacy label out of the
-    // label draft so saving never writes these keys back to the data plane.
-    const labelValues = { ...observedLabels };
-    for (const key of NODE_MANAGED_ANNOTATION_KEYS) {
-      // The annotation is canonical; fall back to a legacy label so an existing
-      // value stays visible until it is saved back as an annotation.
-      const value = annotations[key] ?? observedLabels[key] ?? "";
-      if (value) annotationValues[key] = value;
-      delete labelValues[key];
-    }
-    // Surface the legacy comma-separated category value as boolean annotations;
-    // the legacy label itself is left untouched on the data plane.
-    const legacyCategories =
-      annotations[NODE_CATEGORY_LABEL] ??
-      observedLabels[NODE_CATEGORY_LABEL] ??
-      "";
-    for (const rawCategory of legacyCategories.split(",")) {
-      const category = rawCategory.trim();
-      if (category === "cloud" || category === "edge" || category === "robot") {
-        annotationValues[`rlark.io/node-category-${category}`] = "true";
-      }
-    }
-    delete labelValues[NODE_CATEGORY_LABEL];
-    setEditingNode(nodeKey(node));
-    setLabelDraft(labelValues);
-    setAnnotationDraft(annotationValues);
-    setNewLabelKey("");
-    setNewLabelValue("");
-  };
-
-  const cancelEdit = () => {
-    setEditingNode(null);
-    setLabelDraft({});
-    setAnnotationDraft({});
-    setNewLabelKey("");
-    setNewLabelValue("");
-  };
-
-  const saveLabels = async (nodeName: string, namespace: string) => {
-    setSaving(true);
-    setError("");
-    try {
-      // 删除键必须基于与草稿相同的来源（observedNodeLabels），否则会把
-      // metadata.labels 里的系统标签误判为需要删除。
-      const originalNode = nodes.find(
-        (node) =>
-          node.metadata.name === nodeName &&
-          (node.metadata.namespace ?? "") === namespace,
-      );
-      const originalLabels = originalNode ? getNodeAllLabels(originalNode) : {};
-      const originalAnnotations = originalNode?.metadata.annotations ?? {};
-
-      // 管理元数据写入管理面 Node CR 的 Annotation。它与数据面无关，因此先写，
-      // 避免数据面 relay 失败时丢失管理员配置。
-      const annotationPatch: Record<string, string | null> = {};
-      for (const key of NODE_MANAGED_ANNOTATION_KEYS) {
-        const value = (annotationDraft[key] ?? "").trim();
-        if (value) {
-          if (originalAnnotations[key] !== value) annotationPatch[key] = value;
-        } else if (originalAnnotations[key] !== undefined) {
-          annotationPatch[key] = null;
-        }
-      }
-      // 旧版逗号分隔分类已迁移为布尔 Annotation，保存时移除旧注解。
-      if (originalAnnotations[NODE_CATEGORY_LABEL] !== undefined) {
-        annotationPatch[NODE_CATEGORY_LABEL] = null;
-      }
-      if (Object.keys(annotationPatch).length > 0) {
-        await nodesApi.patch(
-          nodeName,
-          { metadata: { annotations: annotationPatch } },
-          namespace,
-        );
-      }
-
-      // 调度标签写入数据面 K8s Node；只发送真正的变更，空补丁会被 Gateway 拒绝。
-      // 管理字段只写 CR Annotation：即使数据面存在同名的历史 Label，也不在这里
-      // 写入或删除，避免管理操作改动数据面标签。
-      const labelPatch: Record<string, string | null> = {};
-      for (const [key, value] of Object.entries(labelDraft)) {
-        if (originalLabels[key] !== value) labelPatch[key] = value;
-      }
-      getRemovedLabelKeys(originalLabels, labelDraft)
-        .filter((key) => !NODE_MANAGED_KEYS.has(key))
-        .forEach((key) => {
-          labelPatch[key] = null;
-        });
-      const serviceOnly =
-        originalNode?.spec.runtime?.type === "Docker" ||
-        originalNode?.spec.runtime?.type === "Raw";
-      if (!serviceOnly && Object.keys(labelPatch).length > 0) {
-        await nodesApi.patchLabels(nodeName, labelPatch, namespace);
-      }
-
-      // 乐观本地更新 — Gateway patch 成功后刷新本地 observedNodeLabels。
-      try {
-        setNodes(await nodesApi.list());
-      } catch {
-        // Non-fatal; the next auto-refresh will pick it up.
-      }
-      cancelEdit();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const addLabel = () => {
-    const key = newLabelKey.trim();
-    if (!key) return;
-    if (NODE_MANAGED_KEYS.has(key)) {
-      setError(
-        zh
-          ? `${key} 是管理元数据，请使用上方对应字段编辑。`
-          : `${key} is administrator metadata; edit it with the fields above.`,
-      );
-      return;
-    }
-    setLabelDraft((prev) => ({ ...prev, [key]: newLabelValue }));
-    setNewLabelKey("");
-    setNewLabelValue("");
-  };
-
-  const removeLabel = (key: string) => {
-    setLabelDraft((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-  };
-
-  const updateLabel = (key: string, value: string) => {
-    setLabelDraft((prev) => ({ ...prev, [key]: value }));
-  };
-
-  const updateAnnotation = (key: string, value: string) => {
-    setAnnotationDraft((prev) => ({ ...prev, [key]: value }));
-  };
-
   const toggleCordon = async (node: CRDNode) => {
     const willCordon = !node.spec.unschedulable;
     if (
-      !confirm(
-        willCordon
+      !(await ask({
+        message: willCordon
           ? zh
             ? `确认对节点“${node.metadata.name}”执行暂停调度吗？执行后将停止把新的 RLark 任务调度到该节点，节点上的其他工作负载不受影响，已运行任务也不会被终止。`
             : `Pause scheduling on node "${node.metadata.name}"? New RLark tasks will stop being scheduled to it. Other workloads on the node are unaffected and running tasks remain active.`
           : zh
-            ? `确认对节点“${node.metadata.name}”执行恢复调度吗？仅恢复向该节点调度新任务；被排空停止的任务需先取消驱逐才会恢复。`
-            : `Resume scheduling on node "${node.metadata.name}"? This only allows new tasks to be scheduled to it; tasks stopped by a drain resume only after you cancel the drain.`,
-      )
+            ? `确认对节点“${node.metadata.name}”执行恢复调度吗？仅允许调度新任务；被排空停止的任务仍需显式启动其 Job。`
+            : `Resume scheduling on node "${node.metadata.name}"? This only allows new tasks; drained workloads still require explicitly starting their Job.`,
+        confirmLabel: zh ? "确认" : "Confirm",
+        danger: willCordon,
+      }))
     )
       return;
-    setCordoningNode(node.metadata.name);
+    setCordoningNode(nodeKey(node));
     setError("");
     try {
       if (willCordon) {
@@ -1288,7 +487,7 @@ export function AdminPage({
       }
       setNodes((prev) =>
         prev.map((n) =>
-          n.metadata.name === node.metadata.name
+          nodeKey(n) === nodeKey(node) && n.metadata.uid === node.metadata.uid
             ? {
                 ...n,
                 spec: {
@@ -1308,19 +507,25 @@ export function AdminPage({
 
   const unmanageNode = async (node: CRDNode) => {
     if (
-      !confirm(
-        zh
+      !(await ask({
+        message: zh
           ? `确认取消纳管节点"${node.metadata.name}"？该节点的 RLark Node 资源将被删除，agent 不再为其上报状态。此操作不会删除 K8s 节点或其中的运行任务。`
           : `Unmanage node "${node.metadata.name}"? The RLark Node resource will be removed and the agent will stop reporting status. This will not delete the K8s node or running tasks.`,
-      )
+        confirmLabel: zh ? "取消纳管" : "Unmanage",
+        danger: true,
+      }))
     )
       return;
-    setRemovingNode(node.metadata.name);
+    setRemovingNode(nodeKey(node));
     setError("");
     try {
       await nodesApi.remove(node.metadata.name, node.metadata.namespace);
       setNodes((prev) =>
-        prev.filter((n) => n.metadata.name !== node.metadata.name),
+        prev.filter(
+          (n) =>
+            nodeKey(n) !== nodeKey(node) ||
+            n.metadata.uid !== node.metadata.uid,
+        ),
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1331,14 +536,16 @@ export function AdminPage({
 
   const drainNode = async (node: CRDNode) => {
     if (
-      !confirm(
-        zh
-          ? `确认对节点"${node.metadata.name}"执行排空？将停止该节点接收新任务，并尝试将现有任务重调度到其他节点。该操作会同时暂停节点调度（Cordon）。`
-          : `Drain node "${node.metadata.name}"? This will stop the node from accepting new tasks and attempt to reschedule running tasks. It will also cordon the node.`,
-      )
+      !(await ask({
+        message: zh
+          ? `确认对节点"${node.metadata.name}"执行排空？将暂停节点调度并停止已证明归属的 RLark 任务；不会自动迁移任务，后续需显式启动其 Job。`
+          : `Drain node "${node.metadata.name}"? This pauses scheduling and stops proven-owned RLark workloads. It does not automatically migrate them; explicitly start their Job afterwards.`,
+        confirmLabel: zh ? "排空" : "Drain",
+        danger: true,
+      }))
     )
       return;
-    setDrainingNode(node.metadata.name);
+    setDrainingNode(nodeKey(node));
     setError("");
     try {
       const resp = await nodesApi.drain(
@@ -1349,31 +556,13 @@ export function AdminPage({
       if (updated) {
         setNodes((prev) =>
           prev.map((n) =>
-            n.metadata.name === node.metadata.name ? updated : n,
-          ),
-        );
-      } else {
-        // 保守更新本地缓存，让 UI 立即响应
-        setNodes((prev) =>
-          prev.map((n) =>
-            n.metadata.name === node.metadata.name
-              ? {
-                  ...n,
-                  spec: {
-                    ...n.spec,
-                    unschedulable: true,
-                    operations: [
-                      ...(n.spec.operations ?? []),
-                      {
-                        id: `drain-local-${Date.now()}`,
-                        type: "Drain" as const,
-                      },
-                    ],
-                  },
-                }
+            nodeKey(n) === nodeKey(node) && n.metadata.uid === node.metadata.uid
+              ? updated
               : n,
           ),
         );
+      } else {
+        await fetchNodes(false);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1384,14 +573,15 @@ export function AdminPage({
 
   const undrainNode = async (node: CRDNode) => {
     if (
-      !confirm(
-        zh
+      !(await ask({
+        message: zh
           ? `确认取消节点"${node.metadata.name}"的排空请求？`
           : `Cancel the drain request for node "${node.metadata.name}"?`,
-      )
+        confirmLabel: zh ? "取消排空" : "Undrain",
+      }))
     )
       return;
-    setDrainingNode(node.metadata.name);
+    setDrainingNode(nodeKey(node));
     setError("");
     try {
       const resp = await nodesApi.undrain(
@@ -1402,25 +592,13 @@ export function AdminPage({
       if (updated) {
         setNodes((prev) =>
           prev.map((n) =>
-            n.metadata.name === node.metadata.name ? updated : n,
-          ),
-        );
-      } else {
-        setNodes((prev) =>
-          prev.map((n) =>
-            n.metadata.name === node.metadata.name
-              ? {
-                  ...n,
-                  spec: {
-                    ...n.spec,
-                    operations: (n.spec.operations ?? []).filter(
-                      (op) => op.type !== "Drain",
-                    ),
-                  },
-                }
+            nodeKey(n) === nodeKey(node) && n.metadata.uid === node.metadata.uid
+              ? updated
               : n,
           ),
         );
+      } else {
+        await fetchNodes(false);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1430,10 +608,12 @@ export function AdminPage({
   };
 
   const saveBatchMetadata = async () => {
-    const selectedNodes = nodes.filter((node) =>
-      selectedNodeKeys.has(
-        `${node.metadata.namespace ?? ""}/${node.metadata.name}`,
-      ),
+    if (batchSaving) return;
+    const failed = new Set(
+      batchResults.filter((result) => !result.ok).map((result) => result.key),
+    );
+    const selectedNodes = batchTargets.filter(
+      (node) => !batchResults.length || failed.has(nodeKey(node)),
     );
     if (selectedNodes.length === 0) return;
     if (batchFields.size === 0) {
@@ -1445,10 +625,17 @@ export function AdminPage({
     try {
       const results = await Promise.allSettled(
         selectedNodes.map(async (node) => {
-          const original = node.metadata.annotations ?? {};
+          const current = await nodesApi.get(node.metadata.name, {
+            namespace: node.metadata.namespace,
+          });
+          assertSameNode(node, current);
+          const original = current.metadata.annotations ?? {};
           const annotations: Record<string, string | null> = {};
           if (batchFields.has("location")) {
-            annotations["rlark.io/city"] = batchLocation.trim() || null;
+            annotations["rlark.io/city"] = batchLocation.trim();
+          }
+          if (batchFields.has("region")) {
+            annotations["rlark.io/region"] = batchRegion.trim();
           }
           if (batchFields.has("categories")) {
             const categories = new Set(batchCategories);
@@ -1458,22 +645,24 @@ export function AdminPage({
               "robot",
             ] as NodeCategory[]) {
               annotations[`rlark.io/node-category-${category}`] =
-                categories.has(category) ? "true" : null;
+                categories.has(category) ? "true" : "false";
             }
-            // 旧版逗号分隔分类注解统一迁移为布尔注解。
-            annotations[NODE_CATEGORY_LABEL] = null;
           }
           if (batchFields.has("gpu")) {
-            annotations["rlark.io/gpu-model"] = batchGPUModel.trim() || null;
+            annotations["rlark.io/gpu-model"] = batchGPUModel.trim();
           }
           if (batchFields.has("device")) {
-            annotations["rlark.io/device-model"] =
-              batchDeviceModel.trim() || null;
+            annotations["rlark.io/device-model"] = batchDeviceModel.trim();
           }
-          // 未启用字段保持原值；仅当原有值存在时才发送删除标记。管理字段只写
-          // 管理面 Node CR 的 Annotation，不触碰数据面标签。
+          // Only enabled management fields change; preserve explicit emptiness
+          // and leave data-plane metadata untouched.
           const patch: Record<string, string | null> = {};
           for (const [key, value] of Object.entries(annotations)) {
+            if (original[key] === value) continue; // Also recover an uncertain successful write.
+            if (original[key] !== node.metadata.annotations?.[key])
+              throw new Error(
+                `${node.metadata.name}: management property changed; reopen the editor`,
+              );
             if (value !== null || original[key] !== undefined) {
               patch[key] = value;
             }
@@ -1482,13 +671,42 @@ export function AdminPage({
           try {
             await nodesApi.patch(
               node.metadata.name,
-              { metadata: { annotations: patch } },
+              {
+                metadata: {
+                  uid: current.metadata.uid,
+                  resourceVersion: current.metadata.resourceVersion,
+                  annotations: patch,
+                },
+              },
               node.metadata.namespace ?? "",
             );
           } catch (error) {
-            throw new Error(`${node.metadata.name}: ${String(error)}`);
+            throw new Error(`${node.metadata.name}: ${errorText(error)}`);
           }
         }),
+      );
+      const nextResults = selectedNodes.map((node, index) => ({
+        key: nodeKey(node),
+        ok: results[index].status === "fulfilled",
+        message:
+          results[index].status === "rejected"
+            ? errorText((results[index] as PromiseRejectedResult).reason)
+            : zh
+              ? "已保存"
+              : "Saved",
+      }));
+      setBatchResults((previous) => [
+        ...previous.filter(
+          (item) => !nextResults.some((result) => result.key === item.key),
+        ),
+        ...nextResults,
+      ]);
+      setSelectedNodeKeys(
+        new Set(
+          nextResults
+            .filter((result) => !result.ok)
+            .map((result) => result.key),
+        ),
       );
       await fetchNodes(false);
       const partialError = nodeBatchError(results, zh);
@@ -1496,14 +714,6 @@ export function AdminPage({
         setError(partialError);
         return;
       }
-      setSelectedNodeKeys(new Set());
-      setBatchOpen(false);
-      setBatchLocation("");
-      setBatchGPUModel("");
-      setBatchDeviceModel("");
-      setBatchCategories([]);
-      setBatchFields(new Set());
-      setBatchMixedFields(new Set());
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1517,6 +727,15 @@ export function AdminPage({
         `${node.metadata.namespace ?? ""}/${node.metadata.name}`,
       ),
     );
+    if (selected.length === 0) {
+      setSelectedNodeKeys(new Set());
+      setError(
+        zh
+          ? "所选节点已不在当前列表中，请重新选择。"
+          : "Selected nodes are no longer in the current list; select them again.",
+      );
+      return;
+    }
     const mixed = new Set<BatchMetadataField>();
     const commonValue = (field: BatchMetadataField, values: string[]) => {
       if (values.length > 0 && values.every((value) => value === values[0])) {
@@ -1526,14 +745,20 @@ export function AdminPage({
       return "";
     };
     setBatchLocation(commonValue("location", selected.map(getNodeLocation)));
+    setBatchRegion(commonValue("region", selected.map(getNodeRegion)));
     setBatchGPUModel(commonValue("gpu", selected.map(getNodeGPUModel)));
     setBatchDeviceModel(
       commonValue("device", selected.map(getNodeDeviceModel)),
     );
-    const categorySets = selected.map((node) =>
-      getNodeCategories(node).filter((category) => category !== "unknown"),
+    const categoryResolutions = selected.map(resolveNodeCategories);
+    const invalidCategories = categoryResolutions.some(
+      (resolution) => resolution.error,
+    );
+    const categorySets = categoryResolutions.map(
+      (resolution) => resolution.categories,
     );
     const sameCategories =
+      !invalidCategories &&
       categorySets.length > 0 &&
       categorySets.every(
         (categories) => categories.join(",") === categorySets[0].join(","),
@@ -1542,6 +767,9 @@ export function AdminPage({
     setBatchCategories(sameCategories ? categorySets[0] : []);
     setBatchMixedFields(mixed);
     setBatchFields(new Set());
+    setBatchTargets(selected);
+    setBatchResults([]);
+    setBatchPreview(false);
     setBatchOpen(true);
   };
 
@@ -1569,11 +797,13 @@ export function AdminPage({
         ? "恢复调度"
         : "resume scheduling";
     if (
-      !confirm(
-        zh
+      !(await ask({
+        message: zh
           ? `确认批量${action} ${selectedNodes.length} 个节点吗？`
           : `Confirm ${action} for ${selectedNodes.length} nodes?`,
-      )
+        confirmLabel: zh ? "确认" : "Confirm",
+        danger: unschedulable,
+      }))
     )
       return;
     setBatchScheduling(true);
@@ -1588,7 +818,7 @@ export function AdminPage({
               node.metadata.namespace ?? "",
             );
           } catch (error) {
-            throw new Error(`${node.metadata.name}: ${String(error)}`);
+            throw new Error(`${node.metadata.name}: ${errorText(error)}`);
           }
         }),
       );
@@ -1614,30 +844,15 @@ export function AdminPage({
     }
   };
 
-  const sharedProps = {
-    zh,
-    c,
-    editingNode,
-    labelDraft,
-    annotationDraft,
-    newLabelKey,
-    newLabelValue,
-    saving,
-    cordoning: cordoningNode !== null,
-    onStartEdit: startEdit,
-    onToggleCordon: toggleCordon,
-    onCancelEdit: cancelEdit,
-    onSaveLabels: saveLabels,
-    onAddLabel: addLabel,
-    onRemoveLabel: removeLabel,
-    onUpdateLabel: updateLabel,
-    onUpdateAnnotation: updateAnnotation,
-    onNewLabelKey: setNewLabelKey,
-    onNewLabelValue: setNewLabelValue,
-  };
-
+  // Canonical links include namespace. Legacy name-only links resolve only
+  // when unambiguous; never silently select a different scope.
+  const selectedMatches = nodes.filter((n) =>
+    selectedNode.includes("/")
+      ? nodeKey(n) === selectedNode
+      : n.metadata.name === selectedNode,
+  );
   const selectedNodeObj =
-    nodes.find((n) => n.metadata.name === selectedNode) ?? null;
+    selectedMatches.length === 1 ? selectedMatches[0] : null;
 
   // Reset the detail-page container's scrollTop only when the selected node
   // changes. The node detail view is rendered inside an
@@ -1658,6 +873,47 @@ export function AdminPage({
       .size,
   };
 
+  if (selectedNode && !selectedNodeObj) {
+    return (
+      <div className="page-content resource-page node-detail-page">
+        <button
+          className="plain-button back-button"
+          onClick={() => onNavigate()}
+        >
+          {zh ? "返回节点列表" : "Back to nodes"}
+        </button>
+        <section className="panel node-properties-panel">
+          <h2>
+            {loading
+              ? zh
+                ? "正在加载节点…"
+                : "Loading node…"
+              : selectedMatches.length > 1
+                ? zh
+                  ? "节点名称不唯一"
+                  : "Ambiguous node name"
+                : zh
+                  ? "节点不可用"
+                  : "Node unavailable"}
+          </h2>
+          <p>
+            {error ||
+              (zh
+                ? "请从节点列表选择带有明确集群范围的节点。"
+                : "Select a node with an explicit cluster scope from the list.")}
+          </p>
+          <button
+            className="secondary-button"
+            disabled={refreshing}
+            onClick={() => void handleRefresh()}
+          >
+            {zh ? "刷新" : "Refresh"}
+          </button>
+        </section>
+        {confirmDialog}
+      </div>
+    );
+  }
   if (selectedNodeObj) {
     return (
       <div className="page-content resource-page node-detail-page">
@@ -1673,9 +929,93 @@ export function AdminPage({
               <Settings size={13} />
               {zh ? "节点详情" : "Node Detail"}
             </span>
+            <h2>
+              {selectedNodeObj.spec.identity?.id ||
+                selectedNodeObj.metadata.name}
+            </h2>
           </div>
+          <button
+            className="secondary-button"
+            disabled={[cordoningNode, drainingNode, removingNode].some(
+              (pending) => pending === nodeKey(selectedNodeObj),
+            )}
+            onClick={() => void toggleCordon(selectedNodeObj)}
+          >
+            {selectedNodeObj.spec.unschedulable
+              ? zh
+                ? "恢复调度"
+                : "Resume scheduling"
+              : zh
+                ? "暂停调度"
+                : "Pause scheduling"}
+          </button>
         </div>
-        <NodeDetailPanel node={selectedNodeObj} {...sharedProps} />
+        {error && (
+          <p role="alert" className="cert-error">
+            {error}
+          </p>
+        )}
+        <div
+          className="sub-tabs resource-section-tabs"
+          role="tablist"
+          aria-label={zh ? "节点详情分区" : "Node sections"}
+        >
+          {(
+            [
+              ["overview", zh ? "概览" : "Overview"],
+              ["management", zh ? "管理属性" : "Management properties"],
+              ["metadata", zh ? "数据面元数据" : "Data-plane metadata"],
+            ] as [typeof nodeTab, string][]
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              role="tab"
+              id={`node-tab-${id}`}
+              className={nodeTab === id ? "active" : ""}
+              aria-selected={nodeTab === id}
+              aria-controls={`node-panel-${id}`}
+              onClick={() => {
+                if (canLeaveEnrollment()) setNodeTab(id);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div
+          role="tabpanel"
+          id={`node-panel-${nodeTab}`}
+          aria-labelledby={`node-tab-${nodeTab}`}
+        >
+          {nodeTab === "overview" && (
+            <>
+              <NodeDetailAllocation node={selectedNodeObj} zh={zh} />
+              <NodeDetailReal
+                adminMode
+                node={selectedNodeObj}
+                copy={c}
+                showConditions
+              />
+            </>
+          )}
+          {nodeTab === "management" && (
+            <NodeManagementProperties
+              key={nodeKey(selectedNodeObj)}
+              node={selectedNodeObj}
+              zh={zh}
+              onSaved={() => void handleRefresh()}
+            />
+          )}
+          {nodeTab === "metadata" && (
+            <NodeDataPlaneMetadata
+              key={nodeKey(selectedNodeObj)}
+              node={selectedNodeObj}
+              zh={zh}
+              onSaved={() => void handleRefresh()}
+            />
+          )}
+        </div>
+        {confirmDialog}
       </div>
     );
   }
@@ -1714,16 +1054,18 @@ export function AdminPage({
           >
             {zh ? "批量恢复调度" : "Resume Schedule"}
           </button>
-          <button
-            className="primary-button"
-            disabled={selectedNodeKeys.size === 0 || batchSaving}
-            onClick={openBatchEditor}
-          >
-            <Pencil size={15} />
-            {zh
-              ? `批量设置 (${selectedNodeKeys.size})`
-              : `Batch edit (${selectedNodeKeys.size})`}
-          </button>
+          {selectedNodeKeys.size > 0 && (
+            <button
+              className="primary-button"
+              disabled={selectedNodeKeys.size === 0 || batchSaving}
+              onClick={openBatchEditor}
+            >
+              <Pencil size={15} />
+              {zh
+                ? `批量设置 (${selectedNodeKeys.size})`
+                : `Batch edit (${selectedNodeKeys.size})`}
+            </button>
+          )}
           <button
             className="secondary-button"
             onClick={handleRefresh}
@@ -1784,328 +1126,541 @@ export function AdminPage({
       )}
 
       {batchOpen && (
-        <section className="panel admin-node-batch-panel">
-          <div className="admin-node-batch-head">
-            <div>
-              <span className="eyebrow">
-                {zh ? "批量标注" : "Batch metadata"}
+        <NodeEditorDialog
+          title={zh ? "批量编辑管理属性" : "Batch edit properties"}
+          closeLabel={zh ? "关闭" : "Close"}
+          pending={batchSaving}
+          dirty={!batchComplete && batchFields.size > 0}
+          onClose={() => void closeBatchEditor()}
+          actions={
+            <div className="admin-node-batch-actions">
+              <span>
+                {zh
+                  ? batchResults.length
+                    ? `成功 ${batchResults.filter((result) => result.ok).length} · 失败 ${batchResults.filter((result) => !result.ok).length}`
+                    : `将修改 ${batchFields.size} 项属性 · ${batchTargets.length} 个节点`
+                  : batchResults.length
+                    ? `Succeeded ${batchResults.filter((result) => result.ok).length} · Failed ${batchResults.filter((result) => !result.ok).length}`
+                    : `${batchFields.size} properties · ${batchTargets.length} nodes`}
               </span>
-              <strong>
-                {zh
-                  ? `已选择 ${selectedNodeKeys.size} 个节点`
-                  : `${selectedNodeKeys.size} nodes selected`}
-              </strong>
-              <small>
-                {zh
-                  ? "先启用需要修改的字段；未启用字段保持原值。清空已启用字段可删除原值，保存后写入节点 CR 的 Annotation。"
-                  : "Enable only the fields to change. Disabled fields stay unchanged; clear an enabled field to remove it. Values are saved as Node CR annotations."}
-              </small>
-            </div>
-            <button
-              className="icon-button"
-              onClick={() => setBatchOpen(false)}
-              aria-label={zh ? "关闭" : "Close"}
-            >
-              <X size={17} />
-            </button>
-          </div>
-          <div className="admin-node-batch-fields">
-            <div
-              className={`admin-node-batch-field${batchFields.has("location") ? " active" : ""}`}
-            >
               <button
-                type="button"
-                className="admin-node-batch-field-toggle"
-                aria-pressed={batchFields.has("location")}
-                onClick={() => toggleBatchField("location")}
+                className="secondary-button"
+                disabled={batchSaving}
+                onClick={() => void closeBatchEditor()}
               >
-                <span className="admin-node-batch-field-icon">
-                  <MapPin size={16} />
-                </span>
-                <span>
-                  <strong>{zh ? "地理位置" : "Location"}</strong>
-                  <small>
-                    {batchMixedFields.has("location")
-                      ? zh
-                        ? "当前存在多个值"
-                        : "Multiple current values"
-                      : batchLocation || (zh ? "当前未设置" : "Not set")}
-                  </small>
-                </span>
-                <i>
-                  {batchFields.has("location")
-                    ? zh
-                      ? "将修改"
-                      : "Changing"
-                    : zh
-                      ? "保持原值"
-                      : "Keep"}
-                </i>
+                {batchResults.length
+                  ? zh
+                    ? "关闭"
+                    : "Close"
+                  : zh
+                    ? "取消"
+                    : "Cancel"}
               </button>
-              <input
-                hidden={!batchFields.has("location")}
-                value={batchLocation}
-                onChange={(event) => setBatchLocation(event.target.value)}
-                placeholder={
-                  batchMixedFields.has("location")
-                    ? zh
-                      ? "多个不同值"
-                      : "Multiple values"
-                    : zh
-                      ? "例如：杭州市"
-                      : "e.g. Hangzhou"
-                }
-              />
-              {batchFields.has("location") && (
-                <div className="admin-node-batch-examples">
-                  <span>{zh ? "示例" : "Examples"}</span>
-                  {["杭州市", "北京市", "上海市"].map((value) => (
-                    <button
-                      type="button"
-                      key={value}
-                      onClick={() => setBatchLocation(value)}
-                    >
-                      {value}
-                    </button>
-                  ))}
-                </div>
+              {batchPreview && !batchResults.length && (
+                <button
+                  className="secondary-button"
+                  disabled={batchSaving}
+                  onClick={() => setBatchPreview(false)}
+                >
+                  {zh ? "返回编辑" : "Back to edit"}
+                </button>
               )}
-            </div>
-            <div
-              className={`admin-node-batch-field${batchFields.has("categories") ? " active" : ""}`}
-            >
               <button
-                type="button"
-                className="admin-node-batch-field-toggle"
-                aria-pressed={batchFields.has("categories")}
-                onClick={() => toggleBatchField("categories")}
+                className="primary-button"
+                hidden={
+                  batchResults.length > 0 &&
+                  batchResults.every((result) => result.ok)
+                }
+                disabled={
+                  batchSaving ||
+                  batchFields.size === 0 ||
+                  (batchResults.length > 0 &&
+                    batchResults.every((result) => result.ok))
+                }
+                onClick={() => {
+                  if (!batchPreview) setBatchPreview(true);
+                  else void saveBatchMetadata();
+                }}
               >
-                <span className="admin-node-batch-field-icon">
-                  <Network size={16} />
-                </span>
-                <span>
-                  <strong>{zh ? "节点分类" : "Node categories"}</strong>
-                  <small>
-                    {batchMixedFields.has("categories")
-                      ? zh
-                        ? "当前存在多个值"
-                        : "Multiple current values"
-                      : batchCategories.length
-                        ? batchCategories
-                            .map(
-                              (category) =>
-                                categoryLabels[category][zh ? "zh" : "en"],
-                            )
-                            .join(zh ? "、" : ", ")
-                        : zh
-                          ? "当前未设置"
-                          : "Not set"}
-                  </small>
-                </span>
-                <i>
-                  {batchFields.has("categories")
+                <Save size={15} />
+                {batchSaving
+                  ? zh
+                    ? "保存中…"
+                    : "Saving…"
+                  : batchResults.length
                     ? zh
-                      ? "将修改"
-                      : "Changing"
-                    : zh
-                      ? "保持原值"
-                      : "Keep"}
-                </i>
+                      ? "仅重试失败项"
+                      : "Retry failed only"
+                    : batchPreview
+                      ? zh
+                        ? "确认应用"
+                        : "Confirm apply"
+                      : zh
+                        ? "预览变更"
+                        : "Preview changes"}
               </button>
-              {batchFields.has("categories") && (
-                <>
-                  <div
-                    className="admin-node-category-chips"
-                    role="group"
-                    aria-label={zh ? "节点分类" : "Node category"}
+            </div>
+          }
+        >
+          <section className="admin-node-batch-panel">
+            <div className="admin-node-batch-head">
+              <div>
+                <span className="eyebrow">
+                  {zh ? "批量标注" : "Batch metadata"}
+                </span>
+                <strong>
+                  {zh
+                    ? `已选择 ${batchTargets.length} 个节点`
+                    : `${batchTargets.length} nodes selected`}
+                </strong>
+                <small>
+                  {zh
+                    ? "仅修改已启用字段；清空保存显式空值。管理属性写入管理面 Annotation，不清理历史数据。失败时仅重试失败节点。"
+                    : "Only enabled fields change; clearing saves an explicit empty value. Management annotations do not clean legacy data. Retry targets failed nodes only."}
+                </small>
+              </div>
+            </div>
+            {!batchPreview && (
+              <fieldset
+                disabled={batchSaving || batchResults.length > 0}
+                className="admin-node-batch-fields"
+              >
+                <div
+                  className={`admin-node-batch-field${batchFields.has("location") ? " active" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="admin-node-batch-field-toggle"
+                    aria-pressed={batchFields.has("location")}
+                    onClick={() => toggleBatchField("location")}
                   >
-                    {(["cloud", "edge", "robot"] as NodeCategory[]).map(
-                      (category) => (
+                    <span className="admin-node-batch-field-icon">
+                      <MapPin size={16} />
+                    </span>
+                    <span>
+                      <strong>{zh ? "地理位置" : "Location"}</strong>
+                      <small>
+                        {batchMixedFields.has("location")
+                          ? zh
+                            ? "当前存在多个值"
+                            : "Multiple current values"
+                          : batchLocation || (zh ? "当前未设置" : "Not set")}
+                      </small>
+                    </span>
+                    <i>
+                      {batchFields.has("location")
+                        ? zh
+                          ? "将修改"
+                          : "Changing"
+                        : zh
+                          ? "保持原值"
+                          : "Keep"}
+                    </i>
+                  </button>
+                  <input
+                    hidden={!batchFields.has("location")}
+                    value={batchLocation}
+                    onChange={(event) => setBatchLocation(event.target.value)}
+                    placeholder={
+                      batchMixedFields.has("location")
+                        ? zh
+                          ? "多个不同值"
+                          : "Multiple values"
+                        : zh
+                          ? "例如：杭州市"
+                          : "e.g. Hangzhou"
+                    }
+                  />
+                  {batchFields.has("location") && (
+                    <div className="admin-node-batch-examples">
+                      <span>{zh ? "示例" : "Examples"}</span>
+                      {["杭州市", "北京市", "上海市"].map((value) => (
                         <button
                           type="button"
-                          key={category}
-                          className={
-                            batchCategories.includes(category) ? "selected" : ""
-                          }
-                          aria-pressed={batchCategories.includes(category)}
-                          onClick={() =>
-                            setBatchCategories((current) =>
-                              current.includes(category)
-                                ? current.filter((item) => item !== category)
-                                : [...current, category],
-                            )
-                          }
+                          key={value}
+                          onClick={() => setBatchLocation(value)}
                         >
-                          {zh
-                            ? category === "robot"
-                              ? "端真机"
-                              : categoryLabels[category].zh
-                            : categoryLabels[category].en}
+                          {value}
                         </button>
-                      ),
-                    )}
-                  </div>
-                  <small className="admin-node-batch-hint">
-                    {zh
-                      ? "可多选。例如 GPU 服务器选择「云算力」，机器人本体选择「端真机」。"
-                      : "Multiple selection. For example, choose Cloud for GPU servers and Robot for robot devices."}
-                  </small>
-                </>
-              )}
-            </div>
-            <div
-              className={`admin-node-batch-field${batchFields.has("gpu") ? " active" : ""}`}
-            >
-              <button
-                type="button"
-                className="admin-node-batch-field-toggle"
-                aria-pressed={batchFields.has("gpu")}
-                onClick={() => toggleBatchField("gpu")}
-              >
-                <span className="admin-node-batch-field-icon">
-                  <CloudCog size={16} />
-                </span>
-                <span>
-                  <strong>{zh ? "GPU 型号" : "GPU model"}</strong>
-                  <small>
-                    {batchMixedFields.has("gpu")
-                      ? zh
-                        ? "当前存在多个值"
-                        : "Multiple current values"
-                      : batchGPUModel || (zh ? "当前未设置" : "Not set")}
-                  </small>
-                </span>
-                <i>
-                  {batchFields.has("gpu")
-                    ? zh
-                      ? "将修改"
-                      : "Changing"
-                    : zh
-                      ? "保持原值"
-                      : "Keep"}
-                </i>
-              </button>
-              <input
-                hidden={!batchFields.has("gpu")}
-                value={batchGPUModel}
-                onChange={(event) => setBatchGPUModel(event.target.value)}
-                placeholder={
-                  batchMixedFields.has("gpu")
-                    ? zh
-                      ? "多个不同值"
-                      : "Multiple values"
-                    : "NVIDIA H800"
-                }
-              />
-              {batchFields.has("gpu") && (
-                <div className="admin-node-batch-examples">
-                  <span>{zh ? "示例" : "Examples"}</span>
-                  {["NVIDIA H800", "NVIDIA A100", "NVIDIA RTX 4090"].map(
-                    (value) => (
-                      <button
-                        type="button"
-                        key={value}
-                        onClick={() => setBatchGPUModel(value)}
-                      >
-                        {value}
-                      </button>
-                    ),
+                      ))}
+                    </div>
                   )}
                 </div>
-              )}
-            </div>
-            <div
-              className={`admin-node-batch-field${batchFields.has("device") ? " active" : ""}`}
-            >
-              <button
-                type="button"
-                className="admin-node-batch-field-toggle"
-                aria-pressed={batchFields.has("device")}
-                onClick={() => toggleBatchField("device")}
-              >
-                <span className="admin-node-batch-field-icon">
-                  <Server size={16} />
-                </span>
-                <span>
-                  <strong>
-                    {zh ? "具身设备型号" : "Embodied device model"}
-                  </strong>
-                  <small>
-                    {batchMixedFields.has("device")
-                      ? zh
-                        ? "当前存在多个值"
-                        : "Multiple current values"
-                      : batchDeviceModel || (zh ? "当前未设置" : "Not set")}
-                  </small>
-                </span>
-                <i>
-                  {batchFields.has("device")
-                    ? zh
-                      ? "将修改"
-                      : "Changing"
-                    : zh
-                      ? "保持原值"
-                      : "Keep"}
-                </i>
-              </button>
-              <input
-                hidden={!batchFields.has("device")}
-                value={batchDeviceModel}
-                onChange={(event) => setBatchDeviceModel(event.target.value)}
-                placeholder={
-                  batchMixedFields.has("device")
-                    ? zh
-                      ? "多个不同值"
-                      : "Multiple values"
-                    : "Unitree G1"
-                }
-              />
-              {batchFields.has("device") && (
-                <div className="admin-node-batch-examples">
-                  <span>{zh ? "示例" : "Examples"}</span>
-                  {["Unitree G1", "Unitree Go2", "Robodog OT-T12"].map(
-                    (value) => (
-                      <button
-                        type="button"
-                        key={value}
-                        onClick={() => setBatchDeviceModel(value)}
-                      >
-                        {value}
-                      </button>
-                    ),
+                <div
+                  className={`admin-node-batch-field${batchFields.has("region") ? " active" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="admin-node-batch-field-toggle"
+                    aria-pressed={batchFields.has("region")}
+                    onClick={() => toggleBatchField("region")}
+                  >
+                    <span className="admin-node-batch-field-icon">
+                      <MapPin size={16} />
+                    </span>
+                    <span>
+                      <strong>{zh ? "区域" : "Region"}</strong>
+                      <small>
+                        {batchMixedFields.has("region")
+                          ? zh
+                            ? "当前存在多个值"
+                            : "Multiple current values"
+                          : batchRegion || (zh ? "当前未设置" : "Not set")}
+                      </small>
+                    </span>
+                    <i>
+                      {batchFields.has("region")
+                        ? zh
+                          ? "将修改"
+                          : "Changing"
+                        : zh
+                          ? "保持原值"
+                          : "Keep"}
+                    </i>
+                  </button>
+                  <input
+                    hidden={!batchFields.has("region")}
+                    value={batchRegion}
+                    onChange={(event) => setBatchRegion(event.target.value)}
+                    placeholder={
+                      batchMixedFields.has("region")
+                        ? zh
+                          ? "多个不同值"
+                          : "Multiple values"
+                        : zh
+                          ? "例如：华东一区"
+                          : "e.g. east-1"
+                    }
+                  />
+                  {batchFields.has("region") && (
+                    <div className="admin-node-batch-examples">
+                      <span>{zh ? "示例" : "Examples"}</span>
+                      {["华东一区", "华北一区", "华南一区"].map((value) => (
+                        <button
+                          type="button"
+                          key={value}
+                          onClick={() => setBatchRegion(value)}
+                        >
+                          {value}
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </div>
-              )}
-            </div>
-          </div>
-          <div className="admin-node-batch-actions">
-            <span>
-              {zh
-                ? `将修改 ${batchFields.size} 项属性 · ${selectedNodeKeys.size} 个节点`
-                : `${batchFields.size} properties · ${selectedNodeKeys.size} nodes`}
-            </span>
-            <button
-              className="secondary-button"
-              onClick={() => setBatchOpen(false)}
-            >
-              {zh ? "取消" : "Cancel"}
-            </button>
-            <button
-              className="primary-button"
-              disabled={batchSaving || batchFields.size === 0}
-              onClick={saveBatchMetadata}
-            >
-              <Save size={15} />
-              {batchSaving
-                ? zh
-                  ? "保存中…"
-                  : "Saving…"
-                : zh
-                  ? "应用设置"
-                  : "Apply"}
-            </button>
-          </div>
-        </section>
+                <div
+                  className={`admin-node-batch-field${batchFields.has("categories") ? " active" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="admin-node-batch-field-toggle"
+                    aria-pressed={batchFields.has("categories")}
+                    onClick={() => toggleBatchField("categories")}
+                  >
+                    <span className="admin-node-batch-field-icon">
+                      <Network size={16} />
+                    </span>
+                    <span>
+                      <strong>{zh ? "节点分类" : "Node categories"}</strong>
+                      <small>
+                        {batchMixedFields.has("categories")
+                          ? zh
+                            ? "当前存在多个值"
+                            : "Multiple current values"
+                          : batchCategories.length
+                            ? batchCategories
+                                .map(
+                                  (category) =>
+                                    categoryLabels[category][zh ? "zh" : "en"],
+                                )
+                                .join(zh ? "、" : ", ")
+                            : zh
+                              ? "当前未设置"
+                              : "Not set"}
+                      </small>
+                    </span>
+                    <i>
+                      {batchFields.has("categories")
+                        ? zh
+                          ? "将修改"
+                          : "Changing"
+                        : zh
+                          ? "保持原值"
+                          : "Keep"}
+                    </i>
+                  </button>
+                  {batchFields.has("categories") && (
+                    <>
+                      <div
+                        className="admin-node-category-chips"
+                        role="group"
+                        aria-label={zh ? "节点分类" : "Node category"}
+                      >
+                        {(["cloud", "edge", "robot"] as NodeCategory[]).map(
+                          (category) => (
+                            <button
+                              type="button"
+                              key={category}
+                              className={
+                                batchCategories.includes(category)
+                                  ? "selected"
+                                  : ""
+                              }
+                              aria-pressed={batchCategories.includes(category)}
+                              onClick={() =>
+                                setBatchCategories((current) =>
+                                  current.includes(category)
+                                    ? current.filter(
+                                        (item) => item !== category,
+                                      )
+                                    : [...current, category],
+                                )
+                              }
+                            >
+                              {zh
+                                ? category === "robot"
+                                  ? "端真机"
+                                  : categoryLabels[category].zh
+                                : categoryLabels[category].en}
+                            </button>
+                          ),
+                        )}
+                      </div>
+                      <small className="admin-node-batch-hint">
+                        {zh
+                          ? "可多选。例如 GPU 服务器选择「云算力」，机器人本体选择「端真机」。"
+                          : "Multiple selection. For example, choose Cloud for GPU servers and Robot for robot devices."}
+                      </small>
+                    </>
+                  )}
+                </div>
+                <div
+                  className={`admin-node-batch-field${batchFields.has("gpu") ? " active" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="admin-node-batch-field-toggle"
+                    aria-pressed={batchFields.has("gpu")}
+                    onClick={() => toggleBatchField("gpu")}
+                  >
+                    <span className="admin-node-batch-field-icon">
+                      <CloudCog size={16} />
+                    </span>
+                    <span>
+                      <strong>{zh ? "GPU 型号" : "GPU model"}</strong>
+                      <small>
+                        {batchMixedFields.has("gpu")
+                          ? zh
+                            ? "当前存在多个值"
+                            : "Multiple current values"
+                          : batchGPUModel || (zh ? "当前未设置" : "Not set")}
+                      </small>
+                    </span>
+                    <i>
+                      {batchFields.has("gpu")
+                        ? zh
+                          ? "将修改"
+                          : "Changing"
+                        : zh
+                          ? "保持原值"
+                          : "Keep"}
+                    </i>
+                  </button>
+                  <input
+                    hidden={!batchFields.has("gpu")}
+                    value={batchGPUModel}
+                    onChange={(event) => setBatchGPUModel(event.target.value)}
+                    placeholder={
+                      batchMixedFields.has("gpu")
+                        ? zh
+                          ? "多个不同值"
+                          : "Multiple values"
+                        : "NVIDIA H800"
+                    }
+                  />
+                  {batchFields.has("gpu") && (
+                    <div className="admin-node-batch-examples">
+                      <span>{zh ? "示例" : "Examples"}</span>
+                      {["NVIDIA H800", "NVIDIA A100", "NVIDIA RTX 4090"].map(
+                        (value) => (
+                          <button
+                            type="button"
+                            key={value}
+                            onClick={() => setBatchGPUModel(value)}
+                          >
+                            {value}
+                          </button>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div
+                  className={`admin-node-batch-field${batchFields.has("device") ? " active" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="admin-node-batch-field-toggle"
+                    aria-pressed={batchFields.has("device")}
+                    onClick={() => toggleBatchField("device")}
+                  >
+                    <span className="admin-node-batch-field-icon">
+                      <Server size={16} />
+                    </span>
+                    <span>
+                      <strong>
+                        {zh ? "具身设备型号" : "Embodied device model"}
+                      </strong>
+                      <small>
+                        {batchMixedFields.has("device")
+                          ? zh
+                            ? "当前存在多个值"
+                            : "Multiple current values"
+                          : batchDeviceModel || (zh ? "当前未设置" : "Not set")}
+                      </small>
+                    </span>
+                    <i>
+                      {batchFields.has("device")
+                        ? zh
+                          ? "将修改"
+                          : "Changing"
+                        : zh
+                          ? "保持原值"
+                          : "Keep"}
+                    </i>
+                  </button>
+                  <input
+                    hidden={!batchFields.has("device")}
+                    value={batchDeviceModel}
+                    onChange={(event) =>
+                      setBatchDeviceModel(event.target.value)
+                    }
+                    placeholder={
+                      batchMixedFields.has("device")
+                        ? zh
+                          ? "多个不同值"
+                          : "Multiple values"
+                        : "Unitree G1"
+                    }
+                  />
+                  {batchFields.has("device") && (
+                    <div className="admin-node-batch-examples">
+                      <span>{zh ? "示例" : "Examples"}</span>
+                      {["Unitree G1", "Unitree Go2", "Robodog OT-T12"].map(
+                        (value) => (
+                          <button
+                            type="button"
+                            key={value}
+                            onClick={() => setBatchDeviceModel(value)}
+                          >
+                            {value}
+                          </button>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              </fieldset>
+            )}
+            {batchPreview && (
+              <div className="node-batch-preview">
+                <h3>{zh ? "确认变更预览" : "Review changes"}</h3>
+                <p>
+                  {zh
+                    ? "未启用字段保持不变；各节点独立保存，不是跨节点事务。"
+                    : "Disabled fields remain unchanged. Each node saves independently; this is not a transaction."}
+                </p>
+                <ul>
+                  {batchTargets.map((node) => (
+                    <li key={nodeKey(node)}>
+                      <strong>{nodeKey(node)}</strong>
+                      {batchFields.has("location") && (
+                        <p>
+                          <span>{zh ? "位置" : "Location"}</span>
+                          <span>
+                            {managementValue(node, "rlark.io/city") || '""'} →{" "}
+                            {batchLocation.trim() || '""'}
+                          </span>
+                        </p>
+                      )}
+                      {batchFields.has("region") && (
+                        <p>
+                          <span>{zh ? "区域" : "Region"}</span>
+                          <span>
+                            {managementValue(node, "rlark.io/region") || '""'} →{" "}
+                            {batchRegion.trim() || '""'}
+                          </span>
+                        </p>
+                      )}
+                      {batchFields.has("gpu") && (
+                        <p>
+                          <span>GPU</span>
+                          <span>
+                            {getNodeGPUModel(node) || '""'} →{" "}
+                            {batchGPUModel.trim() || '""'}
+                          </span>
+                        </p>
+                      )}
+                      {batchFields.has("device") && (
+                        <p>
+                          <span>{zh ? "设备" : "Device"}</span>
+                          <span>
+                            {getNodeDeviceModel(node) || '""'} →{" "}
+                            {batchDeviceModel.trim() || '""'}
+                          </span>
+                        </p>
+                      )}
+                      {batchFields.has("categories") && (
+                        <p>
+                          <span>{zh ? "分类" : "Categories"}</span>
+                          <span>
+                            {getNodeCategories(node).join(", ")} →{" "}
+                            {batchCategories.join(", ") ||
+                              (zh ? "明确无分类" : "Explicitly none")}
+                          </span>
+                        </p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {batchResults.length > 0 && (
+              <div className="node-batch-results-block">
+                <h3>{zh ? "逐节点保存结果" : "Per-node results"}</h3>
+                <ul
+                  className="node-batch-results"
+                  aria-label={zh ? "逐节点保存结果" : "Per-node results"}
+                >
+                  {batchResults.map((result) => (
+                    <li
+                      key={result.key}
+                      className={`node-batch-result ${result.ok ? "is-ok" : "is-failed"}`}
+                    >
+                      <strong>{result.key}</strong>
+                      <span className="node-batch-result-state">
+                        {result.ok
+                          ? zh
+                            ? "成功"
+                            : "Succeeded"
+                          : zh
+                            ? "失败"
+                            : "Failed"}
+                      </span>
+                      <span className="node-batch-result-message">
+                        {result.message}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {error && !batchResults.length && (
+              <p className="cert-error" role="alert">
+                {error}
+              </p>
+            )}
+          </section>
+        </NodeEditorDialog>
       )}
 
       {loading ? (
@@ -2116,7 +1671,9 @@ export function AdminPage({
           copy={c}
           onRefresh={handleRefresh}
           refreshing={refreshing}
-          onSelectNode={(name) => onNavigate(name)}
+          onSelectNode={(name, namespace) =>
+            onNavigate(`${namespace ?? ""}/${name}`)
+          }
           nodeWorkloads={nodeWorkloads}
           onToggleScheduling={toggleCordon}
           updatingNode={cordoningNode ?? removingNode ?? drainingNode}
@@ -2131,6 +1688,7 @@ export function AdminPage({
           onClearSelection={() => setSelectedNodeKeys(new Set())}
         />
       )}
+      {confirmDialog}
     </div>
   );
 }

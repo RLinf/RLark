@@ -32,14 +32,19 @@ func NewPostgresBackend(dbConn *bun.DB) *PostgresBackend {
 
 // Save 保存资源状态（和之前 Syncer 的逻辑一样，upsert 到对应表）。
 func (b *PostgresBackend) Save(ctx context.Context, m db.ResourceModel) error {
-	_, err := b.db.NewInsert().
+	insert := b.db.NewInsert().
 		Model(m).
 		On("CONFLICT (id) DO UPDATE").
 		Set("namespace = EXCLUDED.namespace").
 		Set("name = EXCLUDED.name").
 		Set("uid = EXCLUDED.uid").
-		Set("raw = EXCLUDED.raw").
-		Exec(ctx)
+		Set("raw = EXCLUDED.raw")
+	if _, ok := m.(*db.LatestJobModel); ok {
+		// Finalizer updates for the deleted instance must not resurrect it.
+		// A new Job with the same name owns a different UID.
+		insert = insert.Set("deleted_at = CASE WHEN lj.uid = EXCLUDED.uid THEN lj.deleted_at ELSE EXCLUDED.deleted_at END")
+	}
+	_, err := insert.Exec(ctx)
 	return err
 }
 

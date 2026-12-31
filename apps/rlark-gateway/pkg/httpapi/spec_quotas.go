@@ -159,10 +159,14 @@ func enforceSpecQuotas(c *gin.Context, resource string, body []byte) bool {
 	if quotaErr == nil {
 		return true
 	}
+	respondSpecQuotaError(c, quotaErr)
+	return false
+}
+
+func respondSpecQuotaError(c *gin.Context, quotaErr *specQuotaError) {
 	respondErrorWithDetails(c, http.StatusBadRequest, CodeInvalidRequestBody, quotaErr.Error(), map[string]any{
 		"field":  quotaErr.field,
 		"limit":  quotaErr.limit,
 		"actual": quotaErr.actual,
 	})
-	return false
 }

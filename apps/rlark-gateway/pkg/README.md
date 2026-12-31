@@ -11,8 +11,11 @@ execution. Runtime plugin loading and a general authorization extension API are 
 | --- | --- |
 | [gateway](gateway/README.md) | Startup clients, informers, optional stores, transport, and HTTP listener |
 | [httpapi](httpapi/README.md) | Routes, HTTP errors, role/tenant checks, resource handlers, and streams |
-| `access` | JWT signing/verification and Secret- or database-backed identity through `UserProvider` |
-| [appdata](appdata/README.md) | Gateway-only settings and default accounts, with transactional legacy initialization |
+| `access` | JWT signing/verification and the `UserSystemProvider` interface with Secret and database adapters |
+| [clusteraccess](clusteraccess/README.md) | Route selection and direct Kubernetes Pod operations for `httpapi`; defines the storage contract without importing other Gateway packages |
+| [appdata](appdata/README.md) | Gateway settings, transactional import and the PostgreSQL implementation of `clusteraccess.Store` |
+| [tenantstore](tenantstore/README.md) | Tenant persistence and membership migration |
+| `directoryschema` | Shared user and credential tables, username index and reserved account initialization |
 | `resources` | Typed CRUD callbacks, decoding, Node write validation, resource-version propagation, and merge-patch options |
 | `storage` | Storage provider operations |
 | `restore` | Resource restore orchestration |
@@ -32,6 +35,22 @@ contracts live in the [API reference](../../rlark/docs/api/reference.md) and [up
 The [OpenAPI](../../rlark/docs/api/swagger.yaml) and [API reference](../../rlark/docs/api/reference.md)
 own HTTP contracts. HTTP adapters inject typed callbacks into resource services and explicit clients into
 access and proxy services; those services do not consume an assembled `*Gateway`.
+
+The database user provider resolves credentials and reads directory profiles. Its optional administration
+and password methods delegate to the local account service in `access`. That service validates input,
+generates stable subject IDs and hashes passwords before calling the SQL account store. The store commits
+each directory account and its credential together. Deletion locks the account, rejects active memberships
+and removes the credential in the same transaction as the status change. Password changes compare the
+stored hash at write time so a concurrent change cannot be overwritten.
+
+[tenantstore](tenantstore/README.md) owns membership writes, including tenant provisioning that creates
+an account and membership together. It locks the same account row when adding an existing local subject.
+The standalone account service cannot assign roles, transfer ownership or remove members.
+After tenant initialization, Gateway selects a tenant-aware database provider. A missing membership
+table fails the lookup. Only the compatibility constructor probes for standalone tables.
+A generated user ID collision triggers a new transaction with a fresh ID, up to three attempts in total.
+A duplicate username returns a conflict without a retry.
+Credential resets lock the active account row before writing to serialize with deletion.
 
 ## Key mechanisms
 

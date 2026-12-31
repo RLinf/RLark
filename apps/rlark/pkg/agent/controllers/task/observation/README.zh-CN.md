@@ -14,8 +14,8 @@ Observation 是调和加速器，不是事实来源。上报状态总是在调�
 
 | 区域 | 职责 |
 | --- | --- |
-| Scope | 一个 Runtime ID、一个本地 workload 命名空间、一个管理面 Task 命名空间。受信的装配输入，从不由远端 Adapter metadata 提供 |
-| Sources | 对声明的 root GVK（可选加 Pod）做命名空间作用域的 LIST/WATCH |
+| Scope | 一个 Runtime 和管理面命名空间，装配时选择租户放置或固定的数据面命名空间 |
+| Sources | 对声明的根 GVK 和所需的 Pod 按租户标签或固定命名空间 LIST/WATCH |
 | Owner-chain profiles | 将观察到的子对象映射回其 workload root |
 | Push reconcilers | 由观察事件驱动的快速状态上报 |
 | Trigger hints | 促使 Coordinator 更早调和 |
@@ -28,7 +28,7 @@ Adapter 通过 `Info().Observations` 宣告其 observation 契约。每个条目
 
 ### 命名空间隔离
 
-作用域化缓存与命名空间边界由装配提供的受信 scope 建立；参见[父包](../README.zh-CN.md)。在本包内部，root、Pod、owner 与管理面 Task 的读取都不能越过配置的边界。集群范围的 Node 与 Pod 上报缓存是独立机制，仍保持集群作用域。
+生产监听覆盖数据集群中带租户标签的根对象和 Pod。事件必须通过当前管理面 Task 及其数据面命名空间校验才能触发观察。采用固定命名空间的工厂只监听指定命名空间。归属核验与权限预检见[父包](../README.zh-CN.md)。
 
 ## Key mechanisms
 
@@ -50,7 +50,7 @@ push 路径应用成本过滤器，使廉价、高频的观察不会产生无界
 Adapter Info().Observations ──► mapping + profile resolution ──► access review
                                                                       │
                                                                       ▼
-                               namespace-scoped informer sources ──► push reconcilers
+                               scoped informer sources ──► push reconcilers
                                                                       │
                                                    ┌──────────────────┴───────────────┐
                                                    ▼                                  ▼

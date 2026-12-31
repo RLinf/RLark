@@ -49,6 +49,7 @@ export function TerminalPage({
   const wsRef = useRef<WebSocket | null>(null);
   const termRefInner = useRef<Terminal | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadSocket = useRef<WebSocket | null>(null);
   const [transferStatus, setTransferStatus] = useState<string>("");
   const [connectionState, setConnectionState] = useState<
     "connecting" | "connected" | "disconnected"
@@ -76,10 +77,22 @@ export function TerminalPage({
     );
 
     const ws = terminalApi.createSocket(workerCRName);
+    if (!ws) {
+      setConnectionState("disconnected");
+      term.writeln(
+        zh ? "请重新登录后打开终端。" : "Sign in again to open the terminal.",
+      );
+      return () => {
+        term.dispose();
+        termRefInner.current = null;
+      };
+    }
     wsRef.current = ws;
+    setTransferStatus("");
     ws.binaryType = "arraybuffer";
 
     const sendResize = () => {
+      if (uploadSocket.current === ws) return;
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(
           JSON.stringify({
@@ -230,7 +243,7 @@ export function TerminalPage({
     };
     const encoder = new TextEncoder();
     const sendTerminalInput = (data: string) => {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws.readyState === WebSocket.OPEN && uploadSocket.current !== ws) {
         ws.send(encoder.encode(data));
       }
     };
@@ -256,6 +269,7 @@ export function TerminalPage({
     return () => {
       window.removeEventListener("resize", onResize);
       terminalContainer.removeEventListener("mousedown", focusTerminal);
+      wsRef.current = null;
       ws.close();
       term.dispose();
       termRefInner.current = null;
@@ -271,6 +285,8 @@ export function TerminalPage({
     if (!file || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN)
       return;
     const ws = wsRef.current;
+    if (uploadSocket.current === ws) return;
+    uploadSocket.current = ws;
     const destPath = `./${file.name}`;
     setTransferStatus(
       zh
@@ -290,10 +306,20 @@ export function TerminalPage({
     const chunkSize = 32 * 1024;
     let offset = 0;
     const reader = new FileReader();
+    reader.onerror = () => {
+      if (wsRef.current !== ws) return;
+      // There is no abort frame. Never resume stdin in an unfinished upload.
+      ws.close();
+      uploadSocket.current = null;
+      setTransferStatus(
+        zh ? "无法读取本地文件。" : "Cannot read the local file.",
+      );
+    };
 
     const readChunk = () => {
       const slice = file.slice(offset, offset + chunkSize);
       reader.onload = () => {
+        if (ws.readyState !== WebSocket.OPEN) return;
         if (reader.result instanceof ArrayBuffer) {
           ws.send(reader.result);
           offset += reader.result.byteLength;
@@ -301,6 +327,7 @@ export function TerminalPage({
             readChunk();
           } else {
             ws.send(JSON.stringify({ type: "file-upload-end" }));
+            uploadSocket.current = null;
           }
         }
       };
@@ -316,6 +343,7 @@ export function TerminalPage({
   const handleDownloadSubmit = () => {
     if (
       !dlPath ||
+      transferStatus ||
       !wsRef.current ||
       wsRef.current.readyState !== WebSocket.OPEN
     )
@@ -364,6 +392,7 @@ export function TerminalPage({
             <button
               className="terminal-action-button"
               title={zh ? "上传文件" : "Upload file"}
+              disabled={!!transferStatus}
               onClick={handleUploadClick}
             >
               <Upload size={16} />
@@ -372,6 +401,7 @@ export function TerminalPage({
             <button
               className={`terminal-action-button ${showDownloadInput ? "active" : ""}`}
               title={zh ? "下载文件" : "Download file"}
+              disabled={!!transferStatus}
               onClick={() => setShowDownloadInput((v) => !v)}
             >
               <Download size={16} />

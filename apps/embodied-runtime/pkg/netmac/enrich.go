@@ -175,7 +175,7 @@ func candidateIPs(ipNet *net.IPNet, hostIP net.IP, startOctet int) []net.IP {
 		if !ipNet.Contains(cand) {
 			continue // outside subnet (e.g. /30, /29)
 		}
-		if cand.Equal(broadcast) {
+		if cand.Equal(base) || cand.Equal(broadcast) {
 			continue // broadcast, not a host
 		}
 		if hostStr != "" && cand.String() == hostStr {

@@ -26,8 +26,9 @@ import (
 //
 // The webhook is only meaningful alongside host_macvlans: it injects the init
 // container that runs `devinit setup`, which triggers macvlan creation in the
-// pod's network namespace. With no host_macvlans the device plugin does not
-// start the webhook even when Enabled is true.
+// pod's network namespace. Every enabled plugin serves admission, even without
+// local host_macvlans, so a shared Service has consistent same-model endpoints.
+// The workload's node-local device service determines whether setup is needed.
 // ---------------------------------------------------------------------------
 
 // WebhookConfig holds the mutating webhook configuration passed via CLI flags.
@@ -311,8 +312,8 @@ var _ mutatingwebhook.Handler = (*devinitHandler)(nil)
 // ---------------------------------------------------------------------------
 
 // newWebhookServer builds the mutating webhook server from the plugin's
-// resolved configuration. It returns (nil, nil) when the webhook is disabled
-// or when host_macvlans is empty (there is nothing to inject). It returns an
+// resolved configuration. It returns (nil, nil) when the webhook is disabled.
+// Local host_macvlans do not gate admission for the shared Service. It returns an
 // error when required fields are missing so the caller can log a warning and
 // continue without the webhook rather than failing the whole device plugin.
 //
@@ -322,15 +323,11 @@ var _ mutatingwebhook.Handler = (*devinitHandler)(nil)
 // via BinDir, so the image does not need to contain the devinit binary.
 //
 // If the devinit binary is not found at devinitBinaryPath on the host, the
-// webhook is skipped with a warning — the init container would have nothing
+// initialization returns an error — the init container would have nothing
 // to run.
-func newWebhookServer(p *Plugin) (*mutatingwebhook.Server, error) {
+func newWebhookServer(ctx context.Context, p *Plugin) (*mutatingwebhook.Server, error) {
 	wh := p.webhookCfg
 	if !wh.Enabled {
-		return nil, nil
-	}
-	if len(p.cfg.HostMacvlans) == 0 {
-		log.Printf("[device-plugin/webhook] enabled but no host_macvlans configured — skipping (nothing to inject)")
 		return nil, nil
 	}
 	if p.clientset == nil {
@@ -343,10 +340,9 @@ func newWebhookServer(p *Plugin) (*mutatingwebhook.Server, error) {
 	// Check that the devinit binary exists on the host (in BinDir, mounted
 	// into the device-plugin container). The binary is copied there by
 	// ensureDevinitBinary in plugin.go. If it is missing, the webhook has
-	// nothing to inject — skip with a warning.
+	// nothing to inject — return an error for the caller to retry.
 	if !devinitBinaryExists() {
-		log.Printf("[device-plugin/webhook] WARNING: devinit binary not found at %s — skipping webhook", devinitBinaryPath)
-		return nil, nil
+		return nil, fmt.Errorf("devinit binary not found at %s", devinitBinaryPath)
 	}
 
 	image := wh.DevinitImage
@@ -355,6 +351,13 @@ func newWebhookServer(p *Plugin) (*mutatingwebhook.Server, error) {
 	}
 	if image == "" {
 		image = defaultDevinitImage
+	}
+	var ownerRefs []metav1.OwnerReference
+	if owner := p.disc.controllerRef; owner != nil && owner.APIVersion == "apps/v1" && owner.Kind == "DaemonSet" {
+		ref := *owner
+		// The CA must survive Pod replacement without blocking DaemonSet deletion.
+		ref.BlockOwnerDeletion = nil
+		ownerRefs = []metav1.OwnerReference{ref}
 	}
 	cfg := mutatingwebhook.ServerConfig{
 		Addr:              wh.EffectiveAddr(),
@@ -365,7 +368,7 @@ func newWebhookServer(p *Plugin) (*mutatingwebhook.Server, error) {
 		DNSNames:          wh.dnsNames(),
 		CASecretName:      wh.CASecretName,
 		CASecretNamespace: wh.CASecretNamespace,
-		OwnerReferences:   p.disc.ownerRefs,
+		OwnerReferences:   ownerRefs,
 	}
-	return mutatingwebhook.NewServer(cfg)
+	return mutatingwebhook.NewServer(ctx, cfg)
 }

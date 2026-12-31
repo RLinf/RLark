@@ -42,7 +42,7 @@ ServiceAccount name (== device-plugin name, matching the original RBAC).
 ConfigMap name.
 */}}
 {{- define "embodied-runtime.configMapName" -}}
-{{- printf "%s-config" (include "embodied-runtime.devicePluginName" .) -}}
+{{- default (printf "%s-config" (include "embodied-runtime.devicePluginName" .)) .Values.devicePlugin.configMapName -}}
 {{- end -}}
 
 {{/*
@@ -63,13 +63,13 @@ this so the serving cert DNS SANs match the Service DNS the API server uses.
 {{- end -}}
 
 {{/*
-Whether the webhook should be rendered at all: enabled AND host_macvlans is
-non-empty (the webhook only injects when macvlans are configured). Emits the
+Whether the webhook should be rendered: enabled AND at least one global or
+node-specific host_macvlans list is non-empty. Emits the
 non-empty string "true" only when both hold, so `{{ if include "..." . }}`
 behaves as a real boolean (an emitted "false" string would be truthy).
 */}}
 {{- define "embodied-runtime.webhookEnabled" -}}
-{{- if and .Values.webhook.enabled (gt (len .Values.config.hostMacvlans) 0) -}}true{{- end -}}
+{{- if and .Values.webhook.enabled (include "embodied-runtime.hasHostMacvlans" .) -}}true{{- end -}}
 {{- end -}}
 
 {{/*
@@ -88,4 +88,15 @@ Selector labels (must not change after install — immutable).
 {{- define "embodied-runtime.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "embodied-runtime.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/* Network privileges are derived from global and node-specific configs. */}}
+{{- define "embodied-runtime.hasHostMacvlans" -}}
+{{- $has := gt (len .Values.config.hostMacvlans) 0 -}}
+{{- range $node, $config := .Values.nodeOverrides -}}
+{{- if and (hasKey $config "host_macvlans") (gt (len $config.host_macvlans) 0) -}}
+{{- $has = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $has -}}true{{- end -}}
 {{- end -}}

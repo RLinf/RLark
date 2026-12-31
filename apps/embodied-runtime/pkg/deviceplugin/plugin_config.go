@@ -301,7 +301,7 @@ func (cfg PluginConfig) EffectiveSocketPath() string {
 // EffectiveDevinitSocketPath returns the Unix socket path the device init
 // gRPC service (consumed by the `devinit` init-container CLI) listens on.
 // An explicit DevinitSocketPath always wins; otherwise the service reuses
-// RunDir (already mounted read-only into requesting pods via Allocate) so
+// RunDir (mounted read-only at ContainerRunDir by Allocate) so
 // the init container can reach the socket without an extra mount.
 func (cfg PluginConfig) EffectiveDevinitSocketPath() string {
 	if cfg.DevinitSocketPath != "" {

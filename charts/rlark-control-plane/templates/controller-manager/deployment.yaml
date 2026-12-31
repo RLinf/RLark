@@ -46,6 +46,13 @@ spec:
             - --db-config=/etc/rlark/db.yaml
             - --storage-managed
             {{- end }}
+            {{- if .Values.nodeAllocationDB }}
+            - --node-allocation-db-config=/etc/rlark/node-allocation-db.yaml
+            {{- end }}
+            {{- with .Values.tenantNetwork }}
+            - --tenant-domain-db-config=/etc/rlark/tenant-domain-db.yaml
+            - --global-domain-cidr={{ .platformCIDR }}
+            {{- end }}
             {{- include "rlark-control-plane.managementArgs" . | nindent 12 }}
           # /healthz includes the management-api check, which fails only after
           # the management API has been unreachable for the whole grace period.
@@ -69,6 +76,12 @@ spec:
           env:
             {{- include "rlark-control-plane.commonEnvs" . | nindent 12 }}
           volumeMounts:
+            {{- with .Values.tenantNetwork }}
+            - name: tenant-domain-db
+              mountPath: /etc/rlark/tenant-domain-db.yaml
+              subPath: db.yaml
+              readOnly: true
+            {{- end }}
             {{- include "rlark-control-plane.managementVolumeMounts" . | nindent 12 }}
             {{- if .Values.db }}
             - name: db-config
@@ -76,11 +89,29 @@ spec:
               subPath: db.yaml
               readOnly: true
             {{- end }}
+            {{- if .Values.nodeAllocationDB }}
+            - name: node-allocation-db
+              mountPath: /etc/rlark/node-allocation-db.yaml
+              subPath: db.yaml
+              readOnly: true
+            {{- end }}
       volumes:
+        {{- with .Values.tenantNetwork }}
+        - name: tenant-domain-db
+          secret:
+            secretName: rlark-tenant-domain-db
+            defaultMode: 0400
+        {{- end }}
         {{- include "rlark-control-plane.managementVolumes" . | nindent 8 }}
         {{- if .Values.db }}
         - name: db-config
           secret:
             secretName: rlark-core-db
+            defaultMode: 0400
+        {{- end }}
+        {{- if .Values.nodeAllocationDB }}
+        - name: node-allocation-db
+          secret:
+            secretName: rlark-node-allocation-db
             defaultMode: 0400
         {{- end }}

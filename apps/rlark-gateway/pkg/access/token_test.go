@@ -8,11 +8,11 @@ import (
 
 func TestTokenValidationRetainsRoleKeyAndTTLContracts(t *testing.T) {
 	key := bytes.Repeat([]byte("a"), 32)
-	if _, _, err := IssueToken(key[:31], time.Hour, "admin", "admin"); err == nil {
+	if _, _, err := IssueToken(key[:31], time.Hour, "u-admin", "admin", "admin"); err == nil {
 		t.Fatal("short signing key accepted")
 	}
 	before := time.Now()
-	token, expires, err := IssueToken(key, 0, "admin", "admin")
+	token, expires, err := IssueToken(key, 0, "u-admin", "admin", "admin")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,7 +20,7 @@ func TestTokenValidationRetainsRoleKeyAndTTLContracts(t *testing.T) {
 		t.Fatal("default token TTL changed")
 	}
 	claims, valid := VerifyToken(key, token)
-	if !valid || claims.Subject != "admin" || claims.Role != "admin" {
+	if !valid || claims.Subject != "u-admin" || claims.Username != "admin" || claims.Role != "admin" {
 		t.Fatal("issued token rejected")
 	}
 	if _, valid := VerifyToken(bytes.Repeat([]byte("b"), 32), token); valid {
@@ -29,7 +29,7 @@ func TestTokenValidationRetainsRoleKeyAndTTLContracts(t *testing.T) {
 	if _, valid := VerifyToken(key, "malformed"); valid {
 		t.Fatal("malformed token accepted")
 	}
-	unsupported, _, err := IssueToken(key, time.Hour, "admin", "unsupported")
+	unsupported, _, err := IssueToken(key, time.Hour, "u-admin", "admin", "unsupported")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,5 +38,23 @@ func TestTokenValidationRetainsRoleKeyAndTTLContracts(t *testing.T) {
 	}
 	if _, valid := VerifyToken(key, token); !valid {
 		t.Fatal("invalid requests affected later valid token")
+	}
+}
+
+func TestTokenSubjectIsUserIDNotUsername(t *testing.T) {
+	key := bytes.Repeat([]byte("a"), 32)
+	token, _, err := IssueToken(key, time.Hour, "u-user", "user", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, valid := VerifyToken(key, token)
+	if !valid {
+		t.Fatal("issued token rejected")
+	}
+	if claims.Subject != "u-user" {
+		t.Fatalf("subject = %q, want the user ID u-user", claims.Subject)
+	}
+	if claims.Username != "user" {
+		t.Fatalf("username claim = %q, want user", claims.Username)
 	}
 }

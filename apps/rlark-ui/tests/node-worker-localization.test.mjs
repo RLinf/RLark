@@ -77,6 +77,24 @@ test("keeps the node worker table readable without horizontal scrolling", async 
   );
 });
 
+test("only enabled Worker terminals advertise the open action", async () => {
+  const clusters = await read("../src/pages/Clusters.tsx");
+  const button = clusters.split('className="icon-button worker-terminal-icon"')[1]
+    .split("</button>")[0];
+  assert.match(button, /disabled=\{!terminalAllowed\}/);
+  assert.match(button, /title=\{\s*terminalAllowed\s*\?/);
+  assert.match(button, /仅 Worker 创建者可打开 WebTerminal/);
+  assert.match(button, /Only the Worker creator can open WebTerminal/);
+  assert.match(button, /if \(!terminalAllowed\) return;[\s\S]*window\.open/);
+
+  const styles = await readStyles();
+  assert.match(
+    styles,
+    /\.worker-table-actions \.worker-terminal-icon:enabled\s*\{[^}]*color: var\(--blue\)/,
+  );
+  assert.doesNotMatch(styles, /\.worker-terminal-icon\s*\{[^}]*var\(--blue\)/);
+});
+
 test("truncates the long domain value in the pod sub-table", async () => {
   const styles = await readStyles();
   assert.match(styles, /\.pod-subtable-truncated \{[^}]*max-width: 260px/);

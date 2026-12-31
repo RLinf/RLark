@@ -124,7 +124,7 @@ Domain 公共配置错误（CA 无效或冲突、手动封禁指纹无效、Doma
 
 #### main 已结束，但 Job 辅助容器仍运行
 
-先确认 [BatchJob sidecar 使用前提](../user-guide/jobs.md)。Agent 发送 TERM 仅在非 native sidecar 模式下作用于 RLark 受管 Job 的普通辅助容器，不处理 init sidecar 或常驻工作负载。所有非 main 普通容器都按跟随 main 收尾处理，不协调需要独立完成工作的容器。
+先确认[一次性任务的 Sidecar 要求](../user-guide/jobs.md)。Agent 发送 TERM 仅在非 native sidecar 模式下作用于 RLark 受管 Job 的普通辅助容器，不处理 init sidecar 或常驻工作负载。所有非 main 普通容器都按跟随 main 收尾处理，不协调需要独立完成工作的容器。
 
 1. 检查 cluster Agent 的 sidecar 配置及启动日志中的 `nativeSidecarContainers` 值；仅 false 时启用 TERM 路径。不支持原生 sidecar 且自动推断不合适的集群，应选择 `--sidecar-containers=disabled` 并重启 Agent；强制 `enabled` 不能补足支持。native 模式也不会处理已有的普通容器 Pod。
 2. 使用 `kubectl --kubeconfig <data-plane-kubeconfig> describe pod <pod-name> -n <workload-namespace>` 查看本地 Pod，确认 `main` 的当前状态已终止，并找出仍运行的普通辅助容器。每个目标镜像必须提供 `sh`、`kill`，PID 1 必须处理或转发 SIGTERM。network-sidecar 应使用带信号处理的镜像；仅升级 Agent 不会更新已有容器中的 binary。
@@ -144,6 +144,16 @@ Domain 公共配置错误（CA 无效或冲突、手动封禁指纹无效、Doma
    ```
 
 缺少工具或 exec 权限会报错；exec 成功只确认命令执行。应检查每个辅助容器的真实终止状态和退出码：非零退出可能使 Job 失败，忽略 TERM 则可能保持 Running。Agent 不升级为 SIGKILL，也不强制成功。完成 TTL 不能解除非终态 Job 的阻塞。实现细节见 [Agent README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.zh-CN.md)。
+
+#### Worker 连不上 Head 别名
+
+别名从声明到生效经过三跳，可以逐跳检查。别名只为已调度、非终态且已上报 Node 与本地 IP 的 Pod 发布；终态或删除中的上报保留其 namespace，但不再竞争地址分配。
+
+1. **已声明并上报。** 确认管理面 Pod 的 `spec.aliases` 包含该别名，且别名与 Pod 模板声明一致：Ray adapter 按任务名派生 Head 别名，任务改名会产生不同别名。
+2. **已发布到 peer。** 确认参与命名空间的 `DomainPeer.spec.pods` 中该别名对应预期的域内 IP。缺少条目说明 Domain controller 尚未接受该上报，应检查 Domain 调谐与 `PodIdentityConflict` 原因，而不是直接修改 peer。
+3. **已同步进 Pod。** 检查 Worker 的 `/etc/hosts`，确认 `# BEGIN rlark sidecar` 区段内 `<别名>.rlark-domain` 指向同一域内 IP。NodeServer 在本地 Unix socket 上提供 `GET /get_hosts` 与 `GET /watch_hosts`；sidecar 无法 watch 时降级为轮询。hosts 文件为空或缺少 `localhost` 会被视为无效且不做修改，因此损坏的基础文件会阻塞所有更新。
+
+传播是异步的：Head 被替换后，需要新 Pod 上报、DomainPeer 更新和 sidecar 重写受管区段都完成，别名才指向新地址。这段时间内等待就是正确做法。机制见[网络包 README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/network/README.zh-CN.md)。
 
 #### 放置报错「找不到匹配节点」
 
@@ -202,3 +212,21 @@ kubectl get domains -A
 
 !!! warning "诊断数据安全"
     收集诊断信息时记录组件版本与时间。禁止在问题报告中包含令牌、私钥或生成的集群凭据。分享前对配置文件中的密码进行脱敏处理。
+
+## 租户与本地账号
+
+使用内置 `admin` 登录管理后台，可以创建租户、分配节点和管理跨租户的基础设施。需要提交工作负载或打开 Worker 终端时，应换用自己在目标租户的成员账号登录业务平台。见[任务](../user-guide/jobs.md)。新建默认租户中，`user` 是普通成员，所有者待分配。需要委托租户管理时，可通过租户所有权转让接口指定租户用户为所有者。后台管理员不能成为租户成员或所有者。
+
+运营创建租户时可同时填写 `ownerUsername` 和 `initialPassword`。本地账号、临时凭据、租户和 Owner 成员关系在同一事务中创建。省略密码时使用已有 Owner 账号。租户 Owner 添加新成员时也可提交初始密码。
+
+创建或修改租户时可填写备注，最多 200 个 Unicode 码点。创建本地账号或修改密码时，密码长度为 8–20 位，只能使用 A–Z、a–z、0–9 和 `.~!@#$%^&*-_+=`，并至少包含其中三类字符。已有账号可继续使用已保存的密码登录。
+
+新租户名称不区分大小写，已有重名租户可按 ID 改名。用户改名保留原用户 ID，每七天最多改一次。
+
+变更成员关系时，如收到 HTTP 409，请刷新成员列表，核对当前角色后再操作。重复添加同一成员会保留其已有角色。所有权转移会同时提升新的所有者并降级其他所有者。
+
+暂停的适用范围及账号、资源分配例外见[租户生命周期运维](tenant-operations.md)。租户状态、暂停策略、原因和审计事件在同一事务中保存。重复暂停返回 409 且保留首次设置的策略。记录 `StopRunning` 后，已运行的工作负载仍须单独检查其实际状态；该操作本身不会停止它们。
+
+回收节点分配前，先停止新的任务提交，等待已有 Task 和 Worker 离开节点。Gateway 观测到占用时保留分配并返回 409。检查结束后发起的派发仍可能与回收并发。
+
+租户概览统计管理 API 中尚未开始删除的 Job 和 Workflow，包括已结束的对象。成功结果最多缓存 30 秒；统计不可用时，概览返回 503。

@@ -2,7 +2,6 @@
 package security
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,39 +15,18 @@ import (
 
 // Domain errors are mapped at HTTP boundaries without exposing storage details.
 var (
+	ErrCatalog  = errors.New("SSH catalog unavailable")
 	ErrInvalid  = errors.New("invalid SSH key")
 	ErrConflict = errors.New("SSH key conflict")
 	ErrNotFound = errors.New("SSH key not found")
 )
 
-// Key is the core business view. ID identifies a durable key, not a list position.
-type Key struct {
-	ID        string    `json:"id"`
-	Index     int       `json:"index"`
-	User      string    `json:"user"`
-	PublicKey string    `json:"public_key"`
-	AddedAt   time.Time `json:"added_at"`
-	Notes     string    `json:"notes,omitempty"`
-}
-
-// CreateKey is the validated public input for a registered SSH key.
-type CreateKey struct {
-	User      string `json:"user"`
-	PublicKey string `json:"public_key"`
-	Notes     string `json:"notes,omitempty"`
-}
-
-// KeyStore is the Server's persistent key service boundary.
-type KeyStore interface {
-	List(context.Context, string) ([]Key, error)
-	Create(context.Context, CreateKey) (*Key, error)
-	Delete(context.Context, string, string) error
-	Authenticate(context.Context, string, ssh.PublicKey) (string, error)
-}
-
 // NormalizeKey validates one bare OpenSSH key and preserves its comment. Options and certificates
 // are rejected rather than silently discarding restrictions or granting access.
 func NormalizeKey(raw string) (string, error) {
+	if strings.ContainsAny(strings.TrimSpace(raw), "\r\n") {
+		return "", ErrInvalid
+	}
 	key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(raw)))
 	if err != nil || len(options) != 0 || len(strings.TrimSpace(string(rest))) != 0 {
 		return "", ErrInvalid
@@ -66,20 +44,6 @@ func keyIdentity(raw string) (string, error) {
 		return "", err
 	}
 	return string(key.Marshal()), nil
-}
-
-// ValidateCreate rejects invalid input before persistence work.
-func ValidateCreate(req CreateKey) (CreateKey, error) {
-	req.User = strings.TrimSpace(req.User)
-	if req.User == "" || strings.ContainsAny(req.User, " \t\r\n/@:") {
-		return req, ErrInvalid
-	}
-	key, err := NormalizeKey(req.PublicKey)
-	if err != nil {
-		return req, err
-	}
-	req.PublicKey = key
-	return req, nil
 }
 
 // LegacyKeys reads old per-user lines and timestamp annotations without mutation.
@@ -113,8 +77,8 @@ func LegacyKeys(secret *corev1.Secret) ([]Key, error) {
 			}
 		}
 		for index, line := range lines {
-			req, err := ValidateCreate(CreateKey{User: user, PublicKey: line})
-			if err != nil || req.User != user {
+			req, err := ValidateCreate(CreateKey{LoginName: user, PublicKey: line})
+			if err != nil || req.LoginName != user {
 				return nil, fmt.Errorf("legacy SSH key for user %q: %w", user, ErrInvalid)
 			}
 			identity, err := keyIdentity(req.PublicKey)
@@ -132,7 +96,11 @@ func LegacyKeys(secret *corev1.Secret) ([]Key, error) {
 					return nil, fmt.Errorf("legacy SSH timestamp for user %q: %w", user, ErrInvalid)
 				}
 			}
-			result = append(result, Key{User: user, Index: index, PublicKey: req.PublicKey, AddedAt: addedAt})
+			k, err := legacyKey(fmt.Sprintf("%s-%d", user, index), user, "", "", "", req.PublicKey, addedAt)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, k)
 		}
 	}
 	return result, nil

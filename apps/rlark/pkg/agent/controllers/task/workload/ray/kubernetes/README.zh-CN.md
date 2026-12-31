@@ -12,6 +12,8 @@ Deployment 与 StatefulSet 是这一个注册项内部的载体（carrier）选�
 
 Job 重启在 Agent 生命周期之外：Job 控制器替换 Task 对象，Agent 只观察它们的常规删除。
 
+Agent 按已验证的 Task 租户和镜像仓库地址选取同一工作负载命名空间中的凭据，未标记的旧凭据属于 `default`。管理面按集群筛选 Delivery，目标数据面将拉取凭据写入租户工作负载所在的命名空间，供 kubelet 解析 Pod 的凭据引用。
+
 ## Package map
 
 当前在此实现的职责：

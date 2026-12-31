@@ -22,6 +22,8 @@ import {
 test("service-only facts distinguish backend configuration from execution", () => {
   assert.equal(nodeReasonLabel("ExecutionProviderNotConfigured", false), "Task execution is not configured");
   assert.equal(nodeReasonLabel("ExecutionProviderNotConfigured", true), "未配置任务执行能力");
+  assert.equal(nodeReasonLabel("ExecutionProviderAvailable", true), "已启用执行能力");
+  assert.equal(nodeReasonLabel("ExecutionProviderAvailable", false), "Execution provider enabled");
   assert.equal(nodeReasonLabel("BackendNotConfigured", false), "Backend probe is not configured");
   assert.equal(nodeReasonLabel("ServiceObservationStale", true), "管理服务报告已过期");
   assert.equal(nodeConditionStatusLabel("Unknown", false), "Unknown");
@@ -50,7 +52,7 @@ test("node-only views do not fabricate inventory or conflate cluster role with n
   assert.match(detail, /!serviceOnly &&\s*\(?\s*<section className="node-worker-panel"/);
   assert.match(cluster, /Cluster Agent not applicable/);
   assert.match(cluster, /selectedCluster\.connectedNodes \?\? selectedCluster\.onlineNodes/);
-  assert.match(cluster, /adminMode && !selectedCluster\.nodeServiceOnly &&\s*\(?\s*<DataPlaneNodesPanel/);
+  assert.match(cluster, /adminMode &&\s*!selectedCluster\.nodeServiceOnly &&\s*\(?\s*<DataPlaneNodesPanel/);
 });
 
 function node({

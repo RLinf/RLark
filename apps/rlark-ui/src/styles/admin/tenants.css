@@ -1,0 +1,149 @@
+.admin-tenants-page {
+  min-width: 0;
+}
+.admin-tenants-page .section-heading {
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.admin-tenants-page .section-heading h2 {
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+.admin-tenants-page .search-field {
+  max-width: 420px;
+}
+.admin-tenant-list table {
+  min-width: 780px;
+}
+.admin-tenant-name {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.admin-tenant-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.admin-tenant-id code,
+.admin-tenant-facts code {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+.admin-tenant-id .plain-button {
+  padding: 0;
+  color: var(--blue);
+}
+.admin-tenant-id .icon-button {
+  width: 27px;
+  height: 27px;
+  flex: none;
+  box-shadow: none;
+}
+.admin-tenant-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 18px 28px;
+  margin: 0 0 18px;
+}
+.admin-tenant-facts dt {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.admin-tenant-facts dd {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.admin-tenant-section {
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+}
+.admin-tenant-section + .admin-tenant-section {
+  margin-top: 18px;
+}
+.admin-tenant-section h3,
+.admin-tenant-section-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.admin-tenant-section h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 16px;
+}
+.admin-tenant-section h3 svg {
+  flex-shrink: 0;
+  color: var(--blue);
+}
+.admin-tenant-section > h3,
+.admin-tenant-section-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.admin-tenant-section-head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.admin-tenant-filters {
+  display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 8px;
+}
+.admin-tenant-filters .toolbar-filter {
+  height: 34px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+}
+.admin-tenant-table-scroll {
+  overflow-x: auto;
+}
+.admin-tenant-section table {
+  min-width: 440px;
+}
+.admin-tenant-empty {
+  margin: 0;
+  padding: 24px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+.admin-tenant-modal {
+  width: min(480px, 100%);
+}
+.admin-tenant-modal .admin-tenant-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin: 0;
+}
+.admin-tenant-form textarea {
+  resize: vertical;
+  padding: 10px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  font: inherit;
+}
+.admin-tenant-form input,
+.admin-tenant-form textarea {
+  min-width: 0;
+  color: var(--ink);
+  background: var(--panel);
+}
+.admin-tenant-form small {
+  font-weight: 400;
+}
+.admin-tenant-form .cert-error {
+  margin: 0;
+}
+.admin-tenants-page .search-field input {
+  color: var(--ink);
+}
+.theme-dark .admin-tenants-page td {
+  color: var(--muted);
+}

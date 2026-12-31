@@ -6,6 +6,7 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
@@ -38,7 +39,7 @@ func validateNodeMetadataUpdate(current, next *rlarkv1alpha1.Node) error {
 	if err := nodemetadata.ValidateManagementChange(current.Labels, next.Labels, current.Annotations, next.Annotations); err != nil {
 		return invalidNodeMetadata(next, err.Error())
 	}
-	if !reflect.DeepEqual(next.Status, rlarkv1alpha1.NodeStatus{}) && !reflect.DeepEqual(current.Status, next.Status) {
+	if !reflect.DeepEqual(next.Status, rlarkv1alpha1.NodeStatus{}) && !apiequality.Semantic.DeepEqual(current.Status, next.Status) {
 		return invalidNodeMetadata(next, "Node status is maintained by controllers")
 	}
 	return nil

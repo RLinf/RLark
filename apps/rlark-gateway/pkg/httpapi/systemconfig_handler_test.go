@@ -46,6 +46,7 @@ func TestValidateDeploymentConfig(t *testing.T) {
 		{name: "invalid pull policy", config: deploymentconfig.DeployConfig{ControlPlaneAddress: "https://rlark.example.com:8443", Kubernetes: &deploymentconfig.KubernetesEnv{ImagePullPolicy: "Sometimes"}}, wantErr: true},
 		{name: "control plane field", config: deploymentconfig.DeployConfig{ControlPlaneAddress: "https://rlark.example.com:8443", Kubernetes: &deploymentconfig.KubernetesEnv{ServerImage: "server:v1"}}, wantErr: true},
 		{name: "certificate field", config: deploymentconfig.DeployConfig{ControlPlaneAddress: "https://rlark.example.com:8443", Kubernetes: &deploymentconfig.KubernetesEnv{}, Cert: &deploymentconfig.CertConfig{CACert: "unexpected"}}, wantErr: true},
+		{name: "node reader", config: deploymentconfig.DeployConfig{Kubernetes: &deploymentconfig.KubernetesEnv{}, NodeAllocationDB: &deploymentconfig.DBConfig{}}, wantErr: true},
 		{name: "gateway database", config: deploymentconfig.DeployConfig{Kubernetes: &deploymentconfig.KubernetesEnv{}, GatewayDB: &deploymentconfig.DBConfig{}}, wantErr: true},
 		{name: "core migration database", config: deploymentconfig.DeployConfig{Kubernetes: &deploymentconfig.KubernetesEnv{}, DBMigration: &deploymentconfig.DBConfig{}}, wantErr: true},
 		{name: "gateway migration database", config: deploymentconfig.DeployConfig{Kubernetes: &deploymentconfig.KubernetesEnv{}, GatewayDBMigration: &deploymentconfig.DBConfig{}}, wantErr: true},

@@ -1,0 +1,217 @@
+.tenant-user-view {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.tenant-summary-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 2fr) minmax(0, 3fr);
+  gap: 20px;
+}
+
+.account-page + .tenant-user-view {
+  margin-top: 20px;
+}
+
+.tenant-user-name {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.tenant-user-view code,
+.tenant-user-view time {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tenant-usage-metrics dt,
+.tenant-observed {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.tenant-usage-metrics svg {
+  color: var(--blue);
+  flex: none;
+}
+
+.tenant-usage-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  gap: 0;
+}
+
+.tenant-usage-metrics > div + div {
+  padding-left: 18px;
+  border-left: 1px solid var(--line);
+}
+
+.tenant-usage-metrics dt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.tenant-usage-metrics dd {
+  margin: 8px 0 0;
+  color: var(--ink);
+  font-size: 28px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.tenant-observed {
+  margin: 18px 0 0;
+}
+
+.tenant-observed time {
+  margin-inline-start: 6px;
+}
+
+.tenant-directory,
+.tenant-events-panel {
+  overflow: hidden;
+}
+
+.tenant-directory-head,
+.tenant-directory-tools,
+.tenant-member-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.tenant-directory-head,
+.tenant-directory-tools {
+  justify-content: space-between;
+  padding: 16px 22px;
+}
+
+.tenant-directory-head {
+  border-bottom: 1px solid var(--line);
+}
+
+.tenant-user-view .tenant-directory-head > h3 {
+  border: 0;
+  padding: 0;
+}
+
+.tenant-directory-tools .search-field {
+  min-width: 0;
+  flex-basis: 180px;
+  max-width: 340px;
+}
+
+.tenant-user-name {
+  color: var(--ink);
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+
+.tenant-directory-table table {
+  min-width: 680px;
+}
+
+.tenant-events-panel table {
+  min-width: 440px;
+}
+
+.tenant-user-view .table-panel {
+  max-width: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.tenant-directory-table td,
+.tenant-events-panel td {
+  overflow-wrap: anywhere;
+}
+
+.tenant-user-view .table-panel time {
+  white-space: nowrap;
+}
+
+.tenant-directory .account-feedback {
+  padding: 0 22px 12px;
+}
+
+.tenant-list-state {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 30px 16px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.tenant-list-state svg {
+  width: 22px;
+  height: 22px;
+}
+
+.tenant-user-view :is(input:not([type="search"]), button):focus-visible,
+.member-dialog :is(input, select):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.tenant-user-view button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.enrollment-modal.member-dialog {
+  width: min(448px, calc(100vw - 32px));
+}
+
+.member-dialog-fields {
+  display: grid;
+  gap: 16px;
+}
+
+.member-dialog-fields select {
+  min-width: 0;
+  height: 40px;
+  padding-inline: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background-color: var(--panel);
+  color: var(--ink);
+}
+
+.member-dialog-fields small {
+  font-weight: 400;
+}
+
+@container (max-width: 710px) {
+  .tenant-summary-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 460px) {
+  .tenant-directory-head,
+  .tenant-directory-tools {
+    padding: 14px 16px;
+  }
+
+  .tenant-member-buttons {
+    width: 100%;
+  }
+
+  .tenant-usage-metrics > div + div {
+    padding-left: 8px;
+  }
+
+  .tenant-usage-metrics dt {
+    flex-wrap: wrap;
+  }
+}

@@ -7,11 +7,14 @@ import {
   Package,
   Server,
   Settings,
-  CirclePlus,
   ListChecks,
   LayoutDashboard,
   Terminal,
   ArrowUpCircle,
+  Building2,
+  Contact,
+  ShieldCheck,
+  Users,
 } from "lucide-react";
 import type { NavParent, AdminNavItem } from "./types";
 
@@ -22,6 +25,20 @@ export const navItems: NavParent[] = [
   { id: "jobs", icon: ListChecks },
   { id: "storageClass", icon: HardDrive },
   { id: "ssh-keys", icon: Terminal },
+  { id: "image-registries", icon: Image },
+  {
+    id: "users",
+    icon: Users,
+    children: [
+      { section: "account", label: "account", icon: Contact },
+      {
+        section: "access",
+        label: "access-control",
+        icon: ShieldCheck,
+        capability: "member.read",
+      },
+    ],
+  },
 ];
 
 export const adminNavItems: AdminNavItem[] = [
@@ -31,18 +48,13 @@ export const adminNavItems: AdminNavItem[] = [
     zh: "管理工作台",
     en: "Dashboard",
   },
+  { id: "tenants", icon: Building2, zh: "租户管理", en: "Tenants" },
   {
     id: "clusters",
     icon: Network,
     zh: "集群管理",
     en: "Clusters",
     children: [
-      {
-        id: "create-cluster",
-        icon: CirclePlus,
-        zh: "创建集群",
-        en: "Create Cluster",
-      },
       {
         id: "clusters-list",
         icon: Network,

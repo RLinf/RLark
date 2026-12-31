@@ -1,0 +1,22 @@
+[
+  {
+    "name": "empty",
+    "map": null,
+    "revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  {
+    "name": "empty map",
+    "map": {},
+    "revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  {
+    "name": "sort order",
+    "map": { "b": "2", "a": "1" },
+    "revision": "21f76dfbfe6dfe21f762080ef484112cf2952974cef30741fd1931e1c6d92112"
+  },
+  {
+    "name": "unicode and html",
+    "map": { "z": "<tag>&\"", "a": "中文 😀" },
+    "revision": "60aaeeb349b747c98526a0d5e1536b1b9195b802bc79cf6289d23b13673a9234"
+  }
+]

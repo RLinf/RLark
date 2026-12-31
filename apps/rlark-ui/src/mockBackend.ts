@@ -322,8 +322,10 @@ function nodeNameFromPath(path: string) {
 
 const sshUserKeys = [
   {
-    index: 0,
-    user: "admin",
+    id: "sk-1",
+    name: "Work laptop",
+    user: "Work laptop",
+    ownerId: "u-user",
     public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockAdminKey rlark-admin",
     added_at: "2026-08-10T08:30:00Z",
   },
@@ -603,45 +605,56 @@ export function installMockBackend() {
     }
     if (method === "GET" && path.includes("/list"))
       return json({ data: { objects: [] } });
-    if (method === "GET" && path === "/api/v1/ssh-user-keys")
-      return json(sshUserKeys);
+    if (
+      method === "GET" &&
+      ["/api/v1/ssh-user-keys", "/api/v1/ssh-user-keys/directory"].includes(
+        path,
+      )
+    ) {
+      const res = json(sshUserKeys);
+      res.headers.set("X-RLark-Tenant", "default");
+      return res;
+    }
     if (method === "POST" && path === "/api/v1/ssh-user-keys") {
       const payload = await request.json();
-      if (sshUserKeys.some((item) => item.user === payload.user))
+      if (
+        sshUserKeys.some(
+          (item) =>
+            item.name === payload.name ||
+            item.public_key === payload.public_key,
+        )
+      )
         return json(
-          {
-            code: "RESOURCE_ALREADY_EXISTS",
-            message: "public key name already exists",
-          },
+          { code: "RESOURCE_CONFLICT", message: "duplicate SSH key or name" },
           409,
         );
-      if (sshUserKeys.some((item) => item.public_key === payload.public_key))
-        return json(
-          {
-            code: "RESOURCE_ALREADY_EXISTS",
-            message: "public key already exists",
-          },
-          409,
-        );
-      sshUserKeys.push({
-        index: sshUserKeys.length,
-        user: payload.user,
+      const key = {
+        id: `sk-${crypto.randomUUID()}`,
+        ownerId: "u-user",
+        name: payload.name,
+        user: payload.name,
         public_key: payload.public_key,
         added_at: new Date().toISOString(),
-      });
-      return json({ success: true });
+      };
+      sshUserKeys.push(key);
+      return json(key, 201);
     }
-    if (method === "DELETE" && path.startsWith("/api/v1/ssh-user-keys/")) {
-      const index = Number(path.split("/").pop());
-      const user = url.searchParams.get("user");
-      const keyIndex = sshUserKeys.findIndex(
-        (item) => item.index === index && item.user === user,
+    if (
+      ["DELETE", "PATCH"].includes(method) &&
+      path.startsWith("/api/v1/ssh-user-keys/")
+    ) {
+      const index = sshUserKeys.findIndex(
+        (item) => item.id === path.split("/").pop(),
       );
-      if (keyIndex >= 0) sshUserKeys.splice(keyIndex, 1);
-      sshUserKeys.forEach((item, itemIndex) => {
-        item.index = itemIndex;
-      });
-      return json({ success: true });
+      if (index < 0) return json({ message: "Key not found" }, 404);
+      if (method === "DELETE") sshUserKeys.splice(index, 1);
+      else {
+        const { name } = await request.json();
+        if (sshUserKeys.some((item, i) => item.name === name && i !== index))
+          return json({ message: "duplicate SSH key or name" }, 409);
+        Object.assign(sshUserKeys[index], { name, user: name });
+      }
+      return json({ ok: true });
     }
     if (method === "GET" && path === "/api/v1/addons")
       return json({ data: [] });
@@ -649,6 +662,18 @@ export function installMockBackend() {
       return json({ data: [] });
     if (method === "GET" && path === "/api/v1/certificates/agent")
       return json([]);
+    if (
+      method === "POST" &&
+      (path === "/api/v1/clusters/node-service" ||
+        path === "/api/v1/certificates/node-service")
+    )
+      return json(
+        {
+          message:
+            "Node-service provisioning requires a real Gateway; demo mode does not issue credentials.",
+        },
+        501,
+      );
     if (["POST", "PUT", "PATCH", "DELETE"].includes(method))
       return json({ data: {}, mock: true });
     return json({ error: `No mock route for ${method} ${path}` }, 404);

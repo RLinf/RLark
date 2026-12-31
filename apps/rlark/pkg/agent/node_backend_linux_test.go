@@ -41,7 +41,10 @@ func TestDockerBackendProbeIsOptionalReadOnlyAndDoesNotFollowRedirects(t *testin
 	})}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close(); <-done })
+	t.Cleanup(func() {
+		_ = server.Close()
+		require.ErrorIs(t, <-done, http.ErrServerClosed)
+	})
 	a.config.DockerEndpoint = "unix://" + path
 	result := a.probeNodeBackend(context.Background())
 	require.Equal(t, "Available", result.State)

@@ -20,7 +20,9 @@ package v1alpha1
 // JobSpecApplyConfiguration represents a declarative configuration of the JobSpec type for use
 // with apply.
 type JobSpecApplyConfiguration struct {
-	Domain *string `json:"domain,omitempty"`
+	// DomainID is the stable network identifier. Domain retains the legacy lookup name.
+	DomainID *string `json:"domainId,omitempty"`
+	Domain   *string `json:"domain,omitempty"`
 	// Setting spec.suspended to true starts an orderly stop without deleting the Job resource. The Job becomes Stopped and is archived into the persistence backend after ArchiveTTL (default 5 minutes), while the Job CR is deleted from kcp. Starting the Job via POST /jobs/:name/start restores it from the persistence backend with the same name and spec but a new Kubernetes UID.
 	Suspended    *bool                               `json:"suspended,omitempty"`
 	Tasks        []JobTaskTemplateApplyConfiguration `json:"tasks,omitempty"`
@@ -32,6 +34,14 @@ type JobSpecApplyConfiguration struct {
 // apply.
 func JobSpec() *JobSpecApplyConfiguration {
 	return &JobSpecApplyConfiguration{}
+}
+
+// WithDomainID sets the DomainID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DomainID field is set to the value of the last call.
+func (b *JobSpecApplyConfiguration) WithDomainID(value string) *JobSpecApplyConfiguration {
+	b.DomainID = &value
+	return b
 }
 
 // WithDomain sets the Domain field in the declarative configuration to the given value

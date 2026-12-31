@@ -58,7 +58,7 @@ SSH 密钥让你可以连接到 Worker 进行调试和检查。
 
 1. 进入用户菜单中的 **SSH 公钥**
 2. 点击 **添加 SSH 公钥**
-3. 输入便于识别的名称（如 `my-workstation`）
+3. 输入本租户内的 SSH 注册名，例如 `my-workstation`
 4. 粘贴公钥内容（如 `~/.ssh/id_ed25519.pub`）
 
 ```bash
@@ -153,7 +153,7 @@ ssh-keygen -t ed25519 -C "rlark-training"
    | 设置 | 说明 |
    |------|------|
    | **Header 角色** | 必须是恰好有 1 个 Worker 的角色 |
-   | **网络域** | 自动使用按名称排序后的第一个已配置网络域；未配置时不写入 |
+   | **网络域** | 跨集群启动 Worker 前，先检查[任务网络设置](jobs.md) |
    | **SSH 公钥** | 选择注入 Worker 的公钥 |
    | **运行脚本** | Ray 就绪后执行的主命令 |
    | **TensorBoard 目录** | 容器内 TensorBoard 日志路径 |

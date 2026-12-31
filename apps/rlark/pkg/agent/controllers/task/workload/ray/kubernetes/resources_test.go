@@ -54,3 +54,40 @@ func TestEnsureImagePullSecretsMatchesAllContainersAndExcludesOtherRegistries(t 
 		t.Fatalf("imagePullSecrets=%v, want %v", template.Spec.ImagePullSecrets, want)
 	}
 }
+
+func TestImagePullSecretsFollowTaskTenant(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	registry := func(name, owner string) *corev1.Secret {
+		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: map[string]string{common.ImageRegistryCredentialLabel: "true"}, Annotations: map[string]string{common.ImageRegistryAnnotationRegistry: "registry.example.com"}}, Type: corev1.SecretTypeDockerConfigJson, Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte("fixture")}}
+		if owner != "" {
+			s.Labels["rlark.io/tenant-id"] = owner
+		}
+		return s
+	}
+	a := registry("ir-aaaaaaaaaaaaaaaa", "team-a")
+	b := registry("ir-bbbbbbbbbbbbbbbb", "team-b")
+	legacy := registry("legacy", "")
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b, legacy).Build()
+	tpl := &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"rlark.io/tenant-id": "team-a"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Image: "registry.example.com/example"}}}}
+	if err := EnsureImagePullSecrets(t.Context(), kube, tpl, "ns"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tpl.Spec.ImagePullSecrets; !reflect.DeepEqual(got, []corev1.LocalObjectReference{{Name: a.Name}}) {
+		t.Fatalf("unexpected tenant credentials: %v", got)
+	}
+	tpl.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: b.Name}}
+	if err := EnsureImagePullSecrets(t.Context(), kube, tpl, "ns"); err == nil {
+		t.Fatal("accepted foreign credential")
+	}
+	tpl.Spec.ImagePullSecrets = nil
+	tpl.Labels = nil
+	if err := EnsureImagePullSecrets(t.Context(), kube, tpl, "ns"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tpl.Spec.ImagePullSecrets; !reflect.DeepEqual(got, []corev1.LocalObjectReference{{Name: legacy.Name}}) {
+		t.Fatalf("unexpected default credentials: %v", got)
+	}
+}

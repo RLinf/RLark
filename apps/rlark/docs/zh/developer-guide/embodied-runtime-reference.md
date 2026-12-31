@@ -268,10 +268,11 @@ webhook:
   failurePolicy: Ignore   # Ignore = webhook 不可用时也放行 Pod
   caSecret:
     name: devinit-ca
-    namespace: rlark-system
 ```
 
-webhook 仅在 `webhook.enabled` 与 `config.hostMacvlans` **同时**设置时渲染。
+独立 chart 在 `webhook.enabled` 开启且全局 `config.hostMacvlans` 或节点覆盖 `host_macvlans` 非空时渲染 webhook。RLark 内置 Addon 自动推导 webhook 和插件 hostPID，不需要设备 Environment 或手写 initContainer；业务 Pod 不增加特权。
+
+唯一 chart 位于 `apps/embodied-runtime/charts/embodied-runtime`，父目录 `charts/` 是仅依赖标准库的嵌入资源模块；Agent 通过 Helm SDK 离线渲染并管理生命周期，不创建 Helm release。Addon 升级保留 caBundle，关闭网络配置或卸载时清理 webhook。注入的 init 容器在 requests/limits 中申请本地插件资源的一个单位，用于触发 Allocate；devinit 跳过 hostNetwork Pod。更新 Agent/Gateway/UI 以获取内嵌 chart 和设备编辑器。`failurePolicy` 默认 `Ignore`，webhook 不可用时可能放行未初始化的 Pod。
 
 ## 构建
 

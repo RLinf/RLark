@@ -3,21 +3,23 @@ package addon
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
-	storagev1 "k8s.io/api/storage/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/util/csaupgrade"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -25,6 +27,7 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/addons"
 	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
+	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
 // Constants used by the package.
@@ -33,6 +36,8 @@ const (
 
 	// AddonResourceVersionAnnotation annotates local resources linking back to the management Addon CR.
 	AddonResourceVersionAnnotation = "rlark.io/addon-resource-version"
+	AddonFieldManager              = "rlark-addon"
+	AddonResourceKindsAnnotation   = "rlark.io/addon-resource-kinds"
 )
 
 // Reason values for the Addon Ready condition. They are stable, CamelCase
@@ -135,23 +140,39 @@ func (r *pullReconciler) Reconcile(ctx context.Context, req reconcile.Request) (
 		return reconcile.Result{RequeueAfter: AddonRequeueInterval}, nil
 	}
 
-	// Apply each manifest
+	var objects []*unstructured.Unstructured
 	for i, m := range manifests {
 		objs, err := parseManifest(m.Raw)
 		if err != nil {
 			r.updateStatus(ctx, &mgmtAddon, rlarkv1alpha1.AddonPhaseFailed, fmt.Sprintf("parse manifest %d: %v", i, err))
 			return reconcile.Result{RequeueAfter: AddonRequeueInterval}, nil
 		}
-		for _, obj := range objs {
-			injectLabels(obj, mgmtAddon.Name, string(mgmtAddon.UID))
-			obj.SetAnnotations(mergeMaps(obj.GetAnnotations(), map[string]string{
-				AddonResourceVersionAnnotation: mgmtAddon.ResourceVersion,
-			}))
-			if err := r.applyObject(ctx, obj, &mgmtAddon); err != nil {
-				r.updateStatus(ctx, &mgmtAddon, rlarkv1alpha1.AddonPhaseFailed, fmt.Sprintf("apply %s/%s: %v", obj.GetKind(), obj.GetName(), err))
-				return reconcile.Result{RequeueAfter: AddonRequeueInterval}, nil
-			}
+		objects = append(objects, objs...)
+	}
+	// Persist kinds before any local write, including kinds removed by later
+	// chart versions, so partial installs and uninstall remain recoverable.
+	if err := r.recordResourceKinds(ctx, &mgmtAddon, objects); err != nil {
+		return reconcile.Result{}, err
+	}
+	desired := map[string]bool{}
+	for _, obj := range objects {
+		if err := r.defaultNamespace(obj); err != nil {
+			return reconcile.Result{}, err
 		}
+		desired[resourceKey(obj)] = true
+		annotations := map[string]string{
+			AddonResourceVersionAnnotation: mgmtAddon.ResourceVersion,
+		}
+		injectLabels(obj, mgmtAddon.Name, string(mgmtAddon.UID))
+		obj.SetAnnotations(utils.MergeAnnotations(obj.GetAnnotations(), annotations))
+		if err := r.applyObject(ctx, obj, &mgmtAddon); err != nil {
+			r.updateStatus(ctx, &mgmtAddon, rlarkv1alpha1.AddonPhaseFailed, fmt.Sprintf("apply %s/%s: %v", obj.GetKind(), obj.GetName(), err))
+			return reconcile.Result{RequeueAfter: AddonRequeueInterval}, nil
+		}
+	}
+
+	if err := r.pruneResources(ctx, &mgmtAddon, desired); err != nil {
+		return reconcile.Result{}, err
 	}
 
 	// Check readiness
@@ -180,9 +201,8 @@ func (r *pullReconciler) Reconcile(ctx context.Context, req reconcile.Request) (
 
 func (r *pullReconciler) applyObject(ctx context.Context, obj *unstructured.Unstructured, mgmtAddon *rlarkv1alpha1.Addon) error {
 	gvk := obj.GroupVersionKind()
-	// For namespaced resources, set namespace to the addon's namespace (cluster ID)
-	if obj.GetNamespace() == "" && isNamespaced(gvk) {
-		obj.SetNamespace(apis.Namespace)
+	if err := r.defaultNamespace(obj); err != nil {
+		return err
 	}
 	logger := log.FromContext(ctx).WithValues(
 		"resource", obj.GetKind(),
@@ -201,89 +221,88 @@ func (r *pullReconciler) applyObject(ctx context.Context, obj *unstructured.Unst
 	}
 
 	if err != nil {
-		// Not found — create
+		// Create rather than apply on NotFound, so a concurrent installation
+		// cannot be adopted between the ownership check and the write.
 		logger.Info("creating resource")
-		if err := r.c.LocalKubeClient.Create(ctx, obj); err != nil {
+		existing = obj.DeepCopy()
+		if err := r.c.LocalKubeClient.Create(ctx, existing, client.FieldOwner(AddonFieldManager)); err != nil {
 			return fmt.Errorf("create %s/%s: %w", gvk.Kind, key, err)
 		}
-		return nil
+		// Establish apply ownership before a later reconcile changes values.
 	}
 
-	// Exists — update if resource version annotation changed
-	existingAnnotations := existing.GetAnnotations()
-	if existingAnnotations != nil && existingAnnotations[AddonResourceVersionAnnotation] == mgmtAddon.ResourceVersion {
-		return nil
+	labels := existing.GetLabels()
+	if labels[addons.LabelAddonName] != mgmtAddon.Name || labels[addons.LabelAddonUID] != string(mgmtAddon.UID) {
+		return fmt.Errorf("%s/%s is not owned by this Addon", gvk.Kind, key)
 	}
-
-	logger.Info("updating resource")
-	mergedLabels := mergeMaps(existing.GetLabels(), obj.GetLabels())
-	mergedAnnotations := mergeMaps(existing.GetAnnotations(), obj.GetAnnotations())
-	mergedAnnotations[AddonResourceVersionAnnotation] = mgmtAddon.ResourceVersion
-
-	existing.SetLabels(mergedLabels)
-	existing.SetAnnotations(mergedAnnotations)
-	// Sync all top-level fields (spec, data, binaryData, type, rules, subjects, roleRef, etc.)
-	// Skip fields managed separately or by the server.
-	for k, v := range obj.Object {
-		switch k {
-		case "apiVersion", "kind", "metadata", "status":
-			continue
-		default:
-			existing.Object[k] = v
+	// Create records Update ownership. Transfer only our own manager to Apply;
+	// never migrate an unrelated manager or force ownership conflicts.
+	patch, err := csaupgrade.UpgradeManagedFieldsPatch(existing, sets.New(AddonFieldManager), AddonFieldManager)
+	if err != nil {
+		return err
+	}
+	if patch != nil {
+		if err := r.c.LocalKubeClient.Patch(ctx, existing, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+			return fmt.Errorf("initialize apply ownership %s/%s: %w", gvk.Kind, key, err)
 		}
 	}
 
-	if err := r.c.LocalKubeClient.Update(ctx, existing); err != nil {
-		return fmt.Errorf("update %s/%s: %w", gvk.Kind, key, err)
+	logger.Info("applying resource")
+	// Only send the desired YAML, not fields read from the live object. The
+	// resource version fences the ownership check against concurrent changes.
+	applied := obj.DeepCopy()
+	applied.SetResourceVersion(existing.GetResourceVersion())
+	if err := r.c.LocalKubeClient.Apply(ctx, client.ApplyConfigurationFromUnstructured(applied), client.FieldOwner(AddonFieldManager)); err != nil {
+		return fmt.Errorf("apply %s/%s: %w", gvk.Kind, key, err)
 	}
 	return nil
 }
 
+// A nil desired set deletes all owned resources during uninstall.
 func (r *pullReconciler) cleanupAddon(ctx context.Context, mgmtAddon *rlarkv1alpha1.Addon) error {
+	return r.pruneResources(ctx, mgmtAddon, nil)
+}
+
+func (r *pullReconciler) pruneResources(ctx context.Context, mgmtAddon *rlarkv1alpha1.Addon, desired map[string]bool) error {
 	if r.c.LocalKubeClient == nil {
 		return nil
 	}
-
 	labelSelector := client.MatchingLabels{
 		addons.LabelAddonName: mgmtAddon.Name,
+		addons.LabelAddonUID:  string(mgmtAddon.UID),
 	}
-
-	// Delete all resources with the addon label
-	resources := []client.ObjectList{
-		&appsv1.DeploymentList{},
-		&appsv1.DaemonSetList{},
-		&appsv1.StatefulSetList{},
-		&corev1.ConfigMapList{},
-		&corev1.ServiceList{},
-		&corev1.SecretList{},
-		&rbacv1.ClusterRoleBindingList{},
-		&rbacv1.ClusterRoleList{},
-		&rbacv1.RoleBindingList{},
-		&rbacv1.RoleList{},
-		&corev1.ServiceAccountList{},
-		&storagev1.CSIDriverList{},
-		&storagev1.StorageClassList{},
+	kinds, err := resourceKinds(mgmtAddon)
+	if err != nil {
+		return err
 	}
-
-	for _, list := range resources {
+	for _, gvk := range kinds {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
 		if err := r.c.LocalKubeClient.List(ctx, list, labelSelector); err != nil {
-			if client.IgnoreNotFound(err) != nil {
+			if apimeta.IsNoMatchError(err) || client.IgnoreNotFound(err) == nil {
 				continue
 			}
+			return err
 		}
-		items := extractItems(list)
-		if items == nil {
-			continue
+		for i := range list.Items {
+			item := &list.Items[i]
+			item.SetGroupVersionKind(gvk)
+			if desired[resourceKey(item)] {
+				continue
+			}
+			if err := r.c.LocalKubeClient.Delete(ctx, item, client.Preconditions{UID: ptrUID(item.GetUID()), ResourceVersion: ptrString(item.GetResourceVersion())}); client.IgnoreNotFound(err) != nil {
+				return err
+			}
 		}
-		for _, item := range items {
-			if err := r.c.LocalKubeClient.Delete(ctx, item); err != nil {
-				if client.IgnoreNotFound(err) != nil {
-					continue
-				}
+		if desired == nil {
+			if err := r.c.LocalKubeClient.List(ctx, list, labelSelector); err != nil {
+				return err
+			}
+			if len(list.Items) != 0 {
+				return fmt.Errorf("waiting for Addon resources to finish deletion")
 			}
 		}
 	}
-
 	return nil
 }
 
@@ -303,8 +322,18 @@ func (r *pullReconciler) checkReady(ctx context.Context, mgmtAddon *rlarkv1alpha
 	logger.Info("checkReady: deployments found", "count", len(depList.Items))
 	for _, d := range depList.Items {
 		foundWorkloads = true
-		if d.Status.ReadyReplicas < *d.Spec.Replicas {
-			return false, fmt.Sprintf("Deployment %s: %d/%d ready", d.Name, d.Status.ReadyReplicas, *d.Spec.Replicas), nil
+		replicas := int32(1)
+		if d.Spec.Replicas != nil {
+			replicas = *d.Spec.Replicas
+		}
+		if d.Status.ObservedGeneration < d.Generation {
+			return false, fmt.Sprintf("Deployment %s: waiting for generation %d", d.Name, d.Generation), nil
+		}
+		if d.Status.UpdatedReplicas != replicas || d.Status.Replicas != replicas {
+			return false, fmt.Sprintf("Deployment %s: waiting for rollout (%d/%d updated, %d total)", d.Name, d.Status.UpdatedReplicas, replicas, d.Status.Replicas), nil
+		}
+		if d.Status.ReadyReplicas < replicas {
+			return false, fmt.Sprintf("Deployment %s: %d/%d ready", d.Name, d.Status.ReadyReplicas, replicas), nil
 		}
 	}
 
@@ -316,8 +345,14 @@ func (r *pullReconciler) checkReady(ctx context.Context, mgmtAddon *rlarkv1alpha
 	logger.Info("checkReady: daemonsets found", "count", len(dsList.Items), "labels", labels)
 	for _, ds := range dsList.Items {
 		foundWorkloads = true
+		if ds.Status.ObservedGeneration < ds.Generation {
+			return false, fmt.Sprintf("DaemonSet %s: waiting for generation %d", ds.Name, ds.Generation), nil
+		}
 		if ds.Status.DesiredNumberScheduled == 0 {
 			return false, fmt.Sprintf("DaemonSet %s: no nodes scheduled", ds.Name), nil
+		}
+		if ds.Status.UpdatedNumberScheduled != ds.Status.DesiredNumberScheduled {
+			return false, fmt.Sprintf("DaemonSet %s: %d/%d updated", ds.Name, ds.Status.UpdatedNumberScheduled, ds.Status.DesiredNumberScheduled), nil
 		}
 		if ds.Status.NumberReady < ds.Status.DesiredNumberScheduled {
 			return false, fmt.Sprintf("DaemonSet %s: %d/%d ready", ds.Name, ds.Status.NumberReady, ds.Status.DesiredNumberScheduled), nil
@@ -332,8 +367,21 @@ func (r *pullReconciler) checkReady(ctx context.Context, mgmtAddon *rlarkv1alpha
 	logger.Info("checkReady: statefulsets found", "count", len(ssList.Items))
 	for _, ss := range ssList.Items {
 		foundWorkloads = true
-		if ss.Status.ReadyReplicas < *ss.Spec.Replicas {
-			return false, fmt.Sprintf("StatefulSet %s: %d/%d ready", ss.Name, ss.Status.ReadyReplicas, *ss.Spec.Replicas), nil
+		replicas := int32(1)
+		if ss.Spec.Replicas != nil {
+			replicas = *ss.Spec.Replicas
+		}
+		if ss.Status.ObservedGeneration < ss.Generation {
+			return false, fmt.Sprintf("StatefulSet %s: waiting for generation %d", ss.Name, ss.Generation), nil
+		}
+		if ss.Status.UpdatedReplicas != replicas || ss.Status.Replicas != replicas {
+			return false, fmt.Sprintf("StatefulSet %s: waiting for rollout (%d/%d updated, %d total)", ss.Name, ss.Status.UpdatedReplicas, replicas, ss.Status.Replicas), nil
+		}
+		if replicas > 0 && ss.Status.CurrentRevision != ss.Status.UpdateRevision {
+			return false, fmt.Sprintf("StatefulSet %s: waiting for revision %s", ss.Name, ss.Status.UpdateRevision), nil
+		}
+		if ss.Status.ReadyReplicas < replicas {
+			return false, fmt.Sprintf("StatefulSet %s: %d/%d ready", ss.Name, ss.Status.ReadyReplicas, replicas), nil
 		}
 	}
 
@@ -448,115 +496,72 @@ func injectLabels(obj *unstructured.Unstructured, addonName, addonUID string) {
 	obj.SetLabels(labels)
 }
 
-func mergeMaps(a, b map[string]string) map[string]string {
-	result := make(map[string]string)
-	for k, v := range a {
-		result[k] = v
+func (r *pullReconciler) defaultNamespace(obj *unstructured.Unstructured) error {
+	if obj.GetNamespace() != "" {
+		return nil
 	}
-	for k, v := range b {
-		result[k] = v
+	namespaced, err := r.c.LocalKubeClient.IsObjectNamespaced(obj)
+	if err != nil {
+		return err
 	}
-	return result
-}
-
-var namespacedKinds = map[string]bool{
-	"Deployment":            true,
-	"DaemonSet":             true,
-	"StatefulSet":           true,
-	"Pod":                   true,
-	"Service":               true,
-	"ConfigMap":             true,
-	"Secret":                true,
-	"ServiceAccount":        true,
-	"PersistentVolumeClaim": true,
-	"Role":                  true,
-	"RoleBinding":           true,
-}
-
-func isNamespaced(gvk schema.GroupVersionKind) bool {
-	return namespacedKinds[gvk.Kind]
-}
-
-func extractItems(list client.ObjectList) []client.Object {
-	switch l := list.(type) {
-	case *appsv1.DeploymentList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *appsv1.DaemonSetList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *appsv1.StatefulSetList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *corev1.ConfigMapList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *corev1.ServiceList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *corev1.SecretList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *rbacv1.ClusterRoleBindingList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *rbacv1.ClusterRoleList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *corev1.ServiceAccountList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *rbacv1.RoleList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *rbacv1.RoleBindingList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *storagev1.CSIDriverList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
-	case *storagev1.StorageClassList:
-		result := make([]client.Object, 0, len(l.Items))
-		for i := range l.Items {
-			result = append(result, &l.Items[i])
-		}
-		return result
+	if namespaced {
+		obj.SetNamespace(apis.Namespace)
 	}
 	return nil
 }
+
+func resourceKinds(addon *rlarkv1alpha1.Addon) ([]schema.GroupVersionKind, error) {
+	raw := addon.Annotations[AddonResourceKindsAnnotation]
+	if raw == "" {
+		return nil, nil // No inventory means no deletion candidates.
+	}
+	var kinds []schema.GroupVersionKind
+	if err := json.Unmarshal([]byte(raw), &kinds); err != nil {
+		return nil, fmt.Errorf("decode Addon resource kinds: %w", err)
+	}
+	for _, kind := range kinds {
+		if kind.Version == "" || kind.Kind == "" {
+			return nil, fmt.Errorf("invalid Addon resource kind %v", kind)
+		}
+	}
+	return kinds, nil
+}
+
+func (r *pullReconciler) recordResourceKinds(ctx context.Context, addon *rlarkv1alpha1.Addon, objects []*unstructured.Unstructured) error {
+	kinds, err := resourceKinds(addon)
+	if err != nil {
+		return err
+	}
+	seen := map[schema.GroupVersionKind]bool{}
+	for _, kind := range kinds {
+		seen[kind] = true
+	}
+	for _, obj := range objects {
+		kind := obj.GroupVersionKind()
+		if kind.Version == "" || kind.Kind == "" {
+			return fmt.Errorf("manifest has no apiVersion or kind")
+		}
+		seen[kind] = true
+	}
+	kinds = nil
+	for kind := range seen {
+		kinds = append(kinds, kind)
+	}
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i].String() < kinds[j].String() })
+	encoded, err := json.Marshal(kinds)
+	if err != nil {
+		return err
+	}
+	if addon.Annotations[AddonResourceKindsAnnotation] == string(encoded) {
+		return nil
+	}
+	addon.Annotations = utils.MergeAnnotations(addon.Annotations, map[string]string{AddonResourceKindsAnnotation: string(encoded)})
+	return r.c.ManagementClient.Update(ctx, addon)
+}
+
+func resourceKey(obj *unstructured.Unstructured) string {
+	return obj.GroupVersionKind().Group + "/" + obj.GetKind() + "/" + obj.GetNamespace() + "/" + obj.GetName()
+}
+
+func ptrUID(uid types.UID) *types.UID { return &uid }
+func ptrString(value string) *string  { return &value }

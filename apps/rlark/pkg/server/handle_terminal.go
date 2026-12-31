@@ -3,9 +3,11 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	"github.com/rlinf/rlark/apps/rlark/pkg/terminalrelay"
@@ -27,12 +29,11 @@ func (s *Server) handleTerminalProxy(c *gin.Context) {
 
 	namespace := c.Param("namespace")
 	podName := c.Param("pod")
-	nodeName := c.Param("node")
 	container := c.DefaultQuery("container", "main")
 	command := c.DefaultQuery("command", "/bin/bash")
 
-	if namespace == "" || podName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "namespace and pod are required"})
+	if apis.ValidateAgentID(target) != nil || namespace == "" || podName == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid cluster agent ID, namespace and pod are required"})
 		return
 	}
 
@@ -43,7 +44,13 @@ func (s *Server) handleTerminalProxy(c *gin.Context) {
 	}
 	defer func() { _ = browserWs.Close() }()
 
-	agentDialer := s.getAgentDialer(c.Request.Context(), target, nodeName)
+	agentDialer, err := s.waitForClusterAgent(c.Request.Context(), target)
+	if err != nil {
+		logger.Error(err, "cluster agent session unavailable for WebTerminal", "agentID", target)
+		_ = browserWs.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(
+			websocket.CloseTryAgainLater, "cluster agent disconnected; reconnect to WebTerminal"), time.Now().Add(time.Second))
+		return
+	}
 	agentWsDialer := &websocket.Dialer{
 		NetDialContext: agentDialer,
 	}
@@ -51,7 +58,7 @@ func (s *Server) handleTerminalProxy(c *gin.Context) {
 	agentURL := fmt.Sprintf("ws://0.0.0.0:1/api/terminal/%s/%s?container=%s&command=%s",
 		namespace, podName, container, command)
 
-	agentWs, _, err := agentWsDialer.Dial(agentURL, nil)
+	agentWs, _, err := agentWsDialer.DialContext(c.Request.Context(), agentURL, nil)
 	if err != nil {
 		logger.Error(err, "failed to dial agent terminal WebSocket")
 		_ = browserWs.WriteMessage(websocket.TextMessage, fmt.Appendf(nil, "failed to connect to agent: %v\r\n", err))

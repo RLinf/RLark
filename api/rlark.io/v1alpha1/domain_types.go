@@ -8,6 +8,8 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:path=domains,scope=Cluster,shortName=rldomain
 // +kubebuilder:printcolumn:name="CIDR",type=string,JSONPath=`.spec.cidr`
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.id) || self.spec.id == self.metadata.name",message="domain id must match the canonical object name"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.spec) || !has(oldSelf.spec.id) || (has(self.spec) && has(self.spec.id))",message="domain id cannot be removed"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type Domain struct {
 	metav1.TypeMeta   `json:",inline"`
@@ -17,6 +19,9 @@ type Domain struct {
 }
 
 type DomainSpec struct {
+	// ID is the stable network identifier. On canonical objects it is also the Kubernetes lookup key.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="domain id is immutable"
+	ID   string `json:"id,omitempty"`
 	CIDR string `json:"cidr,omitempty"`
 	// SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
 	// It must be configured together with SSHCAKey. When both are absent, the

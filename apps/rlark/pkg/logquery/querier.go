@@ -19,6 +19,9 @@ type Config struct {
 
 // Query is a single log query request.
 type Query struct {
+	// Text is a literal substring to match within a scoped query.
+	Text string
+
 	// Raw is the user-supplied query string in the backend's native syntax.
 	// The platform does not parse or translate it; users are expected to know
 	// the syntax of whichever backend is configured.

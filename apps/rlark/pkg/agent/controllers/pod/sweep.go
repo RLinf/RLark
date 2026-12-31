@@ -221,28 +221,12 @@ func (s *OrphanSweeper) legacyLocalPodGone(ctx context.Context, pod *rlarkv1alph
 }
 
 func (s *OrphanSweeper) observeLocalPod(ctx context.Context, local *corev1.Pod) (func(context.Context) error, error) {
-	annotations := local.Annotations
-	taskName := annotations["rlark.io/management-task-name"]
-	taskNamespace := annotations["rlark.io/management-task-namespace"]
-	taskUID := annotations["rlark.io/management-task-uid"]
-	if taskName == "" || taskNamespace == "" {
-		return nil, nil
-	}
-	if taskUID == "" {
-		resolvedUID, err := s.c.resolveLegacyTaskUID(ctx, local, taskName, taskNamespace)
-		if err != nil {
-			return nil, err
-		}
-		if resolvedUID == "" {
-			return nil, nil
-		}
-		taskUID = resolvedUID
-	}
-	reconciler := &pushPodReconciler{c: s.c}
-	desired, err := reconciler.buildRLarkPodFromK8sPod(ctx, local, taskName, taskNamespace, taskUID)
-	if err != nil {
+	task, err := s.c.reportingTask(ctx, local)
+	if err != nil || task == nil {
 		return nil, err
 	}
+	reconciler := &pushPodReconciler{c: s.c}
+	desired := reconciler.buildRLarkPodFromK8sPod(local, task)
 	// buildRLarkPodFromK8sPod already filled in the canonical metadata, which
 	// includes the name annotations that carry the Task and local Pod names the
 	// digest labels cannot hold. Replacing the whole map here would update the
@@ -332,18 +316,11 @@ func (s *OrphanSweeper) observeLegacyIdentity(ctx context.Context, pod *rlarkv1a
 	if pod.Name != string(local.UID) {
 		return nil, nil
 	}
-	annotations := local.Annotations
-	if annotations["rlark.io/management-task-name"] != pod.Spec.TaskName || annotations["rlark.io/management-task-namespace"] != pod.Spec.TaskNamespace || annotations["rlark.io/management-task-uid"] == "" {
-		return nil, nil
-	}
-	var task rlarkv1alpha1.Task
-	if err := s.c.ManagementClient.Get(ctx, types.NamespacedName{Name: pod.Spec.TaskName, Namespace: pod.Spec.TaskNamespace}, &task); err != nil {
-		if client.IgnoreNotFound(err) == nil {
-			return nil, nil
-		}
+	task, err := s.c.reportingTask(ctx, &local)
+	if err != nil || task == nil {
 		return nil, err
 	}
-	if string(task.UID) != annotations["rlark.io/management-task-uid"] {
+	if task.Name != pod.Spec.TaskName || task.Namespace != pod.Spec.TaskNamespace {
 		return nil, nil
 	}
 	pod = pod.DeepCopy()

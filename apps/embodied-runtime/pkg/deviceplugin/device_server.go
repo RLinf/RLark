@@ -2,6 +2,7 @@ package deviceplugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"github.com/rlinf/rlark/apps/embodied-runtime/pkg/utils"
 	devicepb "github.com/rlinf/rlark/sdks/embodied-runtime-go/gen/device/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ---------------------------------------------------------------------------
@@ -27,7 +30,7 @@ import (
 // be delivered via Allocate (which only does device mounts). Macvlan setup
 // is one such service — the only one today: a macvlan is a network
 // interface that must be created inside the target netns, so it cannot be
-// mounted. It is created via pkg/netmac (NewMACVLAN + WithPID), and pods
+// mounted. It is created via pkg/netmac (SetupNode), and pods
 // using hostNetwork are detected (their netns == host netns) and skipped
 // so a macvlan is never dropped into the host netns. As more on-demand
 // device services are needed they can be hosted here alongside the
@@ -49,34 +52,9 @@ type DeviceServer struct {
 	mu      sync.Mutex
 	srv     *grpc.Server
 	started bool
-
-	// setupMu serializes host-side macvlan work across concurrent Setup
-	// calls (gRPC runs each RPC in its own goroutine, so multiple pods
-	// starting on the same node race). Two TOCTOU windows exist: (1) the
-	// per-call IP auto-pick in EnrichMACVLANConfig reads the host ARP cache,
-	// so two pods enriching concurrently can both pick the same "unused" IP
-	// and silently conflict on the robot subnet; (2) MACVLAN.Create adds the
-	// macvlan to the host netns before moving it into the pod netns, so two
-	// pods creating a same-named macvlan collide on `ip link add` during
-	// that transient window. host_macvlans is node-level, so every pod
-	// reuses the same Name — the collision is guaranteed, not theoretical.
-	// One DeviceServer per node, so a server-level mutex fully serializes
-	// host-side work here; the critical section is a handful of `ip`
-	// commands, so the cost is negligible.
-	setupMu sync.Mutex
 }
 
-// NewDeviceServer builds a DeviceServer for the given macvlan configs and
-// socket path. Configs are stored AS-IS: EnrichMACVLANConfig (auto-detect
-// HostNIC, auto-pick an unused IP from a network-address placeholder) and
-// ValidateMACVLANConfig run PER Setup call instead. Enrichment picks an IP
-// from the host's live ARP/neighbour table, so it must run per container —
-// enriching once at startup would hand the same auto-picked IP to every pod
-// and cause conflicts on the robot subnet. On non-Linux EnrichMACVLANConfig
-// is a no-op, so configs must be fully specified there.
-//
-// An empty cfgs slice yields a nil-meaning server (the caller checks
-// HasMacvlans instead of constructing one).
+// NewDeviceServer keeps raw configs for per-request observation and planning.
 func NewDeviceServer(cfgs []netmac.MACVLANConfig, socketPath string) *DeviceServer {
 	// Copy so a later mutation of the caller's slice can't affect the stored
 	// configs; they are re-enriched per Setup from these pristine originals.
@@ -170,59 +148,26 @@ func (s *DeviceServer) Setup(ctx context.Context, _ *devicepb.SetupRequest) (*de
 		}, nil
 	}
 
-	// Serialize host-side macvlan work across concurrent Setup calls — see
-	// setupMu. The host-network skip above is per-pod and touches no shared
-	// host state, so it stays outside the lock to avoid blocking other pods
-	// behind a hostNetwork caller.
-	s.setupMu.Lock()
-	defer s.setupMu.Unlock()
-
-	created := make([]string, 0, len(s.cfgs))
-	mvs := make([]*netmac.MACVLAN, 0, len(s.cfgs))
-	for _, c := range s.cfgs {
-		// Enrich a per-container copy (auto-detect HostNIC, auto-pick an
-		// unused IP) and validate. Done per Setup call — not once at startup
-		// — so each pod gets its own freshly-enriched config; sharing a
-		// startup-time enrichment would give every pod the same IP. A config
-		// that cannot be completed is logged and skipped.
-		cfg, ok := enrichForSetup(c)
-		if !ok {
-			continue
-		}
-		mv := netmac.NewMACVLAN(cfg, netmac.WithPID(pid))
-		if err := mv.Create(); err != nil {
-			// Roll back the macvlans already created in this call so a
-			// partial setup does not leak interfaces in the pod netns.
-			log.Printf("[device-plugin/macvlan] create %s for pid=%d failed: %v — rolling back",
-				cfg.Name, pid, err)
-			for _, done := range mvs {
-				done.Destroy()
-			}
-			return nil, fmt.Errorf("create macvlan %s for pid %d: %w", cfg.Name, pid, err)
-		}
-		mvs = append(mvs, mv)
-		created = append(created, cfg.Name)
+	if err := netmac.SetupNode(ctx, pid, RunDir, s.cfgs); err != nil {
+		log.Printf("[device-plugin/macvlan] setup pid=%d: %v", pid, err)
+		return nil, setupError(err)
 	}
-	log.Printf("[device-plugin/macvlan] set up %d macvlan(s) for pid=%d: %v",
-		len(created), pid, created)
-	return &devicepb.SetupResponse{Created: created}, nil
+	return &devicepb.SetupResponse{Created: macvlanNames(s.cfgs)}, nil
 }
 
-// enrichForSetup returns a per-container enriched and validated copy of cfg,
-// ready to create a macvlan from. EnrichMACVLANConfig (auto-detect HostNIC,
-// auto-pick an unused IP when IP is a network-address placeholder) runs on
-// the copy, then ValidateMACVLANConfig. A config that cannot be completed is
-// logged and dropped (ok=false). The caller's cfg is not mutated, so the
-// pristine stored config can be re-enriched for the next pod — with a
-// possibly different auto-picked IP, since enrichment re-reads the host's
-// live ARP/neighbour table each call.
-func enrichForSetup(cfg netmac.MACVLANConfig) (netmac.MACVLANConfig, bool) {
-	netmac.EnrichMACVLANConfig(&cfg, "[device-plugin/macvlan]")
-	if err := netmac.ValidateMACVLANConfig(cfg); err != nil {
-		log.Printf("[device-plugin/macvlan] WARNING: skipping macvlan %q: %v", cfg.Name, err)
-		return netmac.MACVLANConfig{}, false
+func setupError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.FromContextError(err).Err()
+	case errors.Is(err, netmac.ErrConfig):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, netmac.ErrConflict):
+		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, netmac.ErrExhausted):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	default:
+		return status.Error(codes.Unavailable, err.Error())
 	}
-	return cfg, true
 }
 
 // macvlanNames returns the Name field of each config, for the skipped list.

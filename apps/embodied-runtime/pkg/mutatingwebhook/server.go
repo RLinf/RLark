@@ -15,6 +15,7 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -91,10 +92,9 @@ func DefaultServerConfig() ServerConfig {
 }
 
 // Server is a Kubernetes mutating admission webhook server with automatic CA
-// management. On startup it ensures a CA exists (persisted in a Secret when
-// configured), publishes the CA certificate into the MutatingWebhookConfiguration's
-// caBundle when empty, signs a short-lived serving certificate, and serves
-// admission reviews over HTTPS.
+// management. Construction loads or generates a CA (persisted in a Secret when
+// configured) and signs a serving certificate. Start publishes the CA into empty
+// caBundles and serves admission reviews over HTTPS.
 type Server struct {
 	cfg         ServerConfig
 	ca          *caKeyPair
@@ -102,11 +102,9 @@ type Server struct {
 	httpSrv     *http.Server
 }
 
-// NewServer prepares a webhook server: it loads or generates the CA,
-// syncs the caBundle into the MutatingWebhookConfiguration, and signs the
-// serving certificate. The returned server is not started; call Run to start
-// listening.
-func NewServer(cfg ServerConfig) (*Server, error) {
+// NewServer prepares the CA and serving certificate. Start publishes the
+// caBundle before listening, so failed starts can retry with the same CA.
+func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	if cfg.Addr == "" {
 		return nil, fmt.Errorf("webhook server: Addr is required")
 	}
@@ -126,8 +124,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg.DNSNames = []string{"localhost"}
 	}
 
-	ctx := context.Background()
-
 	// 1. Obtain the CA: load from Secret when configured, otherwise generate
 	// a fresh in-memory CA.
 	ca, err := loadOrGenerateCA(ctx, cfg)
@@ -135,13 +131,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
-	// 2. Publish the CA certificate into the webhook's caBundle for any
-	// webhook that has an empty caBundle.
-	if err := ensureWebhookCABundle(ctx, cfg.Clientset, cfg.WebhookName, ca.certPEM()); err != nil {
-		return nil, fmt.Errorf("sync webhook caBundle: %w", err)
-	}
-
-	// 3. Sign a serving certificate with the CA.
+	// 2. Sign a serving certificate with the CA.
 	serving, err := ca.signServingCert(cfg.DNSNames)
 	if err != nil {
 		return nil, fmt.Errorf("sign serving cert: %w", err)
@@ -155,7 +145,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 // is called or the listener fails; a listener failure is logged. Use Start
 // when embedding the webhook in a process that owns its own signal handling
 // (e.g. the device plugin). For standalone use, prefer Run.
-func (s *Server) Start() error {
+func (s *Server) Start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ensureWebhookCABundle(ctx, s.cfg.Clientset, s.cfg.WebhookName, s.ca.certPEM()); err != nil {
+		return fmt.Errorf("sync webhook caBundle: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(s.cfg.Path, s.serveAdmission)
 	mux.HandleFunc("/", s.serveAdmission)
@@ -192,7 +191,7 @@ func (s *Server) Start() error {
 // received or the server fails. It is a convenience for standalone use;
 // embedded callers should use Start + Stop and manage signals themselves.
 func (s *Server) Run() error {
-	if err := s.Start(); err != nil {
+	if err := s.Start(context.Background()); err != nil {
 		return err
 	}
 
@@ -290,6 +289,10 @@ func loadOrGenerateCA(ctx context.Context, cfg ServerConfig) (*caKeyPair, error)
 		}
 		log.Printf("[mutating-webhook] loaded CA from secret %s/%s", cfg.CASecretNamespace, cfg.CASecretName)
 		return ca, nil
+	}
+
+	if !errors.IsNotFound(err) {
+		return nil, fmt.Errorf("get CA secret %s/%s: %w", cfg.CASecretNamespace, cfg.CASecretName, err)
 	}
 
 	log.Printf("[mutating-webhook] CA secret %s/%s not found, generating a new CA", cfg.CASecretNamespace, cfg.CASecretName)

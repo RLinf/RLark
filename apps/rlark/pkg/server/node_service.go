@@ -88,7 +88,7 @@ func (s *Server) nodeServiceScope(ctx context.Context, identity apis.NodeService
 			return nil, fmt.Errorf("%w: Cluster scope missing", errNodeScopeDenied)
 		}
 		next := &v1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: namespace}, Spec: v1alpha1.ClusterSpec{AgentNamespace: namespace, ManagementMode: v1alpha1.ClusterManagementModeNodeOnly}}
-		tenant.SetIdentity(next, identity.TenantID, "")
+		tenant.SetIdentity(next, identity.TenantID, "", "")
 		_, err = s.rlarkClient.RlinfV1alpha1().Clusters().Create(ctx, next, metav1.CreateOptions{})
 		if err != nil && !apierrors.IsAlreadyExists(err) {
 			return nil, err
@@ -126,7 +126,7 @@ func (s *Server) nodeServiceScope(ctx context.Context, identity apis.NodeService
 }
 
 func nodeServiceOwnedBy(node *v1alpha1.Node, scope *v1alpha1.Cluster, identity apis.NodeServiceIdentity) bool {
-	if node.UID == "" || len(node.OwnerReferences) != 1 || node.Spec.Identity.ID != identity.NodeID || node.Spec.Runtime.Type != identity.Runtime || tenant.IDOf(node) != identity.TenantID || !node.DeletionTimestamp.IsZero() {
+	if node.UID == "" || len(node.OwnerReferences) != 1 || node.Spec.Identity.ID != identity.NodeID || (node.Spec.Identity.Tenant != "" && node.Spec.Identity.Tenant != identity.TenantID) || node.Spec.Runtime.Type != identity.Runtime || tenant.IDOf(node) != identity.TenantID || !node.DeletionTimestamp.IsZero() {
 		return false
 	}
 	for _, owner := range node.OwnerReferences {
@@ -179,7 +179,7 @@ func (s *Server) handleNodeSession(c *gin.Context) {
 	nodes := s.rlarkClient.RlinfV1alpha1().Nodes(namespace)
 	node, err := nodes.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		next := &v1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, OwnerReferences: []metav1.OwnerReference{{APIVersion: v1alpha1.GroupVersion.String(), Kind: "Cluster", Name: scope.Name, UID: scope.UID}}}, Spec: v1alpha1.NodeSpec{Identity: v1alpha1.NodeIdentity{ID: i.NodeID}, Runtime: v1alpha1.NodeRuntimeReference{Type: i.Runtime}}}
+		next := &v1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, OwnerReferences: []metav1.OwnerReference{{APIVersion: v1alpha1.GroupVersion.String(), Kind: "Cluster", Name: scope.Name, UID: scope.UID}}}, Spec: v1alpha1.NodeSpec{Identity: v1alpha1.NodeIdentity{ID: i.NodeID, Tenant: i.TenantID}, Runtime: v1alpha1.NodeRuntimeReference{Type: i.Runtime}}}
 		tenant.Inherit(scope, next)
 		node, err = nodes.Create(ctx, next, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
@@ -193,6 +193,21 @@ func (s *Server) handleNodeSession(c *gin.Context) {
 	if !nodeServiceOwnedBy(node, scope, i) {
 		c.JSON(http.StatusConflict, gin.H{"error": "NodeIdentityConflict"})
 		return
+	}
+	if node.Spec.Identity.Tenant != "" && node.Spec.Identity.Tenant != i.TenantID {
+		c.JSON(http.StatusConflict, gin.H{"error": "NodeIdentityConflict"})
+		return
+	}
+	if node.Spec.Identity.Tenant == "" {
+		// Legacy registration is normalized only after current ownership and
+		// tenant metadata have been proven against the authenticated scope.
+		next := node.DeepCopy()
+		next.Spec.Identity.Tenant = i.TenantID
+		node, err = nodes.Update(ctx, next, metav1.UpdateOptions{})
+		if err != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "NodeIdentityUnavailable"})
+			return
+		}
 	}
 	if node.UID == "" {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "NodeIdentityUnavailable"})
@@ -325,8 +340,23 @@ func (s *Server) handleNodeHeartbeat(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 func (s *Server) handleNodeSessionEnd(c *gin.Context) {
-	_, lease, ok := s.currentNodeSession(c)
+	node, lease, ok := s.currentNodeSession(c)
 	if !ok {
+		return
+	}
+	// Fence in-flight reports before releasing the lease. A delayed shutdown
+	// must never revoke a replacement node or a successor's capability.
+	data, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": node.UID},
+		{"op": "test", "path": "/status/nodeServiceSessionID", "value": *lease.Spec.HolderIdentity},
+		{"op": "remove", "path": "/status/nodeServiceSessionID"},
+		{"op": "add", "path": "/status/agentService", "value": nil},
+	})
+	if err == nil {
+		_, err = s.rlarkClient.RlinfV1alpha1().Nodes(node.Namespace).Patch(c.Request.Context(), node.Name, types.JSONPatchType, data, metav1.PatchOptions{}, "status")
+	}
+	if err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "NodeSessionConflict"})
 		return
 	}
 	lease.Spec.HolderIdentity = ptrNode("")
@@ -350,7 +380,7 @@ func (s *Server) handleNodeObservation(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "InvalidBackendObservation"})
 		return
 	}
-	if report.Service.ExecutionSupported {
+	if report.Service.ExecutionSupported && (node.Spec.Runtime.Type != v1alpha1.AgentTypeDocker || report.Service.ExecutionReason != "UniversalPodDockerPreview") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ExecutionObservationUnsupported"})
 		return
 	}

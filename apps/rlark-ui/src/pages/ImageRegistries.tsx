@@ -9,34 +9,44 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { RegistryInfo, type ClusterOption } from "../components/RegistryInfo";
+import type { TenantSummary } from "../utils/tenant";
+import { registryCreateErrors } from "../utils/registryValidation";
 import type { Copy } from "../i18n";
 import { PageToolbar, RefreshOverlay } from "../components/shared";
 
 type ClusterSelectionMode = "None" | "Selected" | "All";
 type ClusterSelection = { mode: ClusterSelectionMode; clusters: string[] };
-type ClusterOption = { id: string; name: string };
 
-function useClusterOptions() {
-  const [clusters, setClusters] = useState<ClusterOption[]>([]);
+// A null owner disables lookup. Undefined uses the active tenant for forms.
+function useClusterOptions(tenantID?: string | null) {
+  const [clusters, setClusters] = useState<ClusterOption[] | null>();
   useEffect(() => {
+    if (tenantID === null) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     clustersApi
-      .list<{ id?: string; name?: string }>()
-      .then((items) =>
+      .list<{ clientId?: string; name?: string }>(tenantID, signal)
+      .then((items) => {
+        if (signal.aborted) return;
         setClusters(
-          items.map((cluster: { id?: string; name?: string }) => ({
-            id: (cluster.name || cluster.id || "").replace(/^rlark-/, ""),
-            name: (cluster.name || cluster.id || "").replace(/^rlark-/, ""),
-          })),
-        ),
-      )
-      .catch(() => setClusters([]));
-  }, []);
-  return clusters;
+          items.flatMap(({ clientId, name }) =>
+            clientId ? [{ id: clientId, name: name || clientId }] : [],
+          ),
+        );
+      })
+      .catch(() => {
+        if (!signal.aborted) setClusters(null);
+      });
+    return () => controller.abort();
+  }, [tenantID]);
+  return tenantID === null ? null : clusters;
 }
 
 function selectionLabel(selection: ClusterSelection, zh: boolean) {
   if (selection.mode === "None") return zh ? "仅保存" : "Stored only";
-  if (selection.mode === "All") return zh ? "所有集群" : "All clusters";
+  if (selection.mode === "All")
+    return zh ? "所有可用集群" : "All available clusters";
   return zh
     ? `${selection.clusters.length} 个集群`
     : `${selection.clusters.length} clusters`;
@@ -45,11 +55,13 @@ function selectionLabel(selection: ClusterSelection, zh: boolean) {
 function ClusterSelectionFields({
   zh,
   selection,
+  error,
   clusters,
   onChange,
 }: {
   zh: boolean;
   selection: ClusterSelection;
+  error?: string;
   clusters: ClusterOption[];
   onChange: (selection: ClusterSelection) => void;
 }) {
@@ -63,6 +75,9 @@ function ClusterSelectionFields({
         <label>
           {zh ? "模式" : "Mode"}
           <select
+            name="clusterSelection"
+            aria-invalid={!!error}
+            aria-describedby={error ? "registry-clusters-error" : undefined}
             value={selection.mode}
             onChange={(event) =>
               onChange({
@@ -76,12 +91,28 @@ function ClusterSelectionFields({
             <option value="Selected">
               {zh ? "指定集群" : "Selected clusters"}
             </option>
-            <option value="All">{zh ? "所有集群" : "All clusters"}</option>
+            <option value="All">
+              {zh ? "所有可用集群" : "All available clusters"}
+            </option>
           </select>
+          {error && (
+            <small
+              className="field-error"
+              id="registry-clusters-error"
+              role="alert"
+            >
+              {error}
+            </small>
+          )}
         </label>
       </div>
       {selection.mode === "Selected" && (
         <div className="registry-cluster-options">
+          <p>
+            {zh
+              ? "仅可分发到当前租户已分配节点所属的集群。"
+              : "Select clusters with nodes assigned to the current tenant."}
+          </p>
           {options.length === 0 ? (
             <p>{zh ? "暂无可选集群" : "No clusters available"}</p>
           ) : (
@@ -123,11 +154,15 @@ function ClusterSelectionFields({
 export function ImageRegistriesPage({
   copy: c,
   selectedID,
+  tenants,
+  canWrite,
   onSelect,
   onCreate,
 }: {
   copy: Copy;
   selectedID?: string;
+  tenants: TenantSummary[];
+  canWrite: boolean;
   onSelect?: (id?: string) => void;
   onCreate?: () => void;
 }) {
@@ -189,12 +224,16 @@ export function ImageRegistriesPage({
       return (
         <>
           <ImageRegistryDetailPage
+            key={item.id}
+            tenantName={
+              tenants.find((tenant) => tenant.id === item.tenantID)?.displayName
+            }
             copy={c}
             item={item}
             onBack={() => onSelect?.(undefined)}
-            onEdit={() => setEditingItem(item)}
+            onEdit={canWrite ? () => setEditingItem(item) : undefined}
           />
-          {editingItem && (
+          {canWrite && editingItem && (
             <ImageRegistryEditModal
               copy={c}
               item={editingItem}
@@ -221,19 +260,21 @@ export function ImageRegistriesPage({
           <h2>{zh ? "镜像仓库凭据" : "Image Registry Credentials"}</h2>
           <p>
             {zh
-              ? "管理私有镜像仓库的访问凭据。创建任务时自动匹配镜像前缀并注入 imagePullSecrets。"
-              : "Manage credentials for private image registries. Automatically matched by image prefix and injected as imagePullSecrets."}
+              ? "租户成员可在用户平台维护凭据，供本租户的任务拉取私有镜像。"
+              : "Tenant members maintain credentials in the user console so their jobs can pull private images."}
           </p>
         </div>
-        <div className="section-actions">
-          <button
-            className="primary-button"
-            onClick={() => setCreateOpen(true)}
-          >
-            <Plus size={17} />
-            {zh ? "添加凭据" : "Add Registry"}
-          </button>
-        </div>
+        {canWrite && (
+          <div className="section-actions">
+            <button
+              className="primary-button"
+              onClick={() => setCreateOpen(true)}
+            >
+              <Plus size={17} />
+              {zh ? "添加凭据" : "Add Registry"}
+            </button>
+          </div>
+        )}
       </div>
 
       <section
@@ -301,8 +342,8 @@ export function ImageRegistriesPage({
             <strong>{zh ? "凭据列表" : "Registries"}</strong>
             <small>
               {zh
-                ? "管理私有镜像仓库访问凭据"
-                : "Manage private registry credentials"}
+                ? "本租户用于拉取私有镜像的凭据"
+                : "Credentials for tenant workloads"}
             </small>
           </div>
           <span>
@@ -329,7 +370,11 @@ export function ImageRegistriesPage({
                 <th>{zh ? "仓库地址" : "Registry"}</th>
                 <th>{zh ? "用户名" : "Username"}</th>
                 <th>{zh ? "分发范围" : "Scope"}</th>
-                <th className="table-actions-col">{zh ? "操作" : "Actions"}</th>
+                {canWrite && (
+                  <th className="table-actions-col">
+                    {zh ? "操作" : "Actions"}
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
@@ -359,22 +404,24 @@ export function ImageRegistriesPage({
                   </td>
                   <td className="muted">{item.username}</td>
                   <td>{selectionLabel(item.clusterSelection, zh)}</td>
-                  <td
-                    className="table-actions-col"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <div className="row-actions">
-                      <button
-                        type="button"
-                        className="icon-button danger"
-                        title={zh ? "删除" : "Delete"}
-                        aria-label={zh ? "删除" : "Delete"}
-                        onClick={() => handleDelete(item)}
-                      >
-                        <Trash2 size={15} />
-                      </button>
-                    </div>
-                  </td>
+                  {canWrite && (
+                    <td
+                      className="table-actions-col"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className="icon-button danger"
+                          title={zh ? "删除" : "Delete"}
+                          aria-label={zh ? "删除" : "Delete"}
+                          onClick={() => handleDelete(item)}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
@@ -385,7 +432,7 @@ export function ImageRegistriesPage({
           label={zh ? "正在刷新镜像仓库列表" : "Refreshing registry list"}
         />
       </section>
-      {createOpen && (
+      {canWrite && createOpen && (
         <ImageRegistryCreatePage
           copy={c}
           onBack={() => setCreateOpen(false)}
@@ -400,6 +447,7 @@ export function ImageRegistriesPage({
 }
 
 function ImageRegistryDetailPage({
+  tenantName,
   copy: c,
   item,
   onBack,
@@ -408,31 +456,37 @@ function ImageRegistryDetailPage({
   copy: Copy;
   item: ImageRegistryItem;
   onBack: () => void;
-  onEdit: () => void;
+  onEdit?: () => void;
+  tenantName?: string;
 }) {
   const zh = c.nav.overview === "总览";
+  const clusters = useClusterOptions(
+    item.clusterSelection.mode === "None" ? null : item.tenantID || null,
+  );
   return (
     <div className="page-content resource-page storage-detail-page">
       <div className="section-heading storage-detail-hero">
         <div>
           <span className="eyebrow">
             <ImageIcon size={13} />
-            {zh ? "镜像管理" : "Image Registries"}
+            {zh ? "镜像仓库凭据详情" : "Image Registry Credential Details"}
           </span>
           <h2>{item.name}</h2>
           <p>
             {item.registry} · {item.username}
           </p>
           <div className="storage-detail-badges">
-            <span>{zh ? "dockerconfigjson" : "dockerconfigjson"}</span>
+            <span>kubernetes.io/dockerconfigjson</span>
             <span>{selectionLabel(item.clusterSelection, zh)}</span>
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          <button className="secondary-button" onClick={onEdit}>
-            <Pencil size={15} />
-            {zh ? "编辑" : "Edit"}
-          </button>
+          {onEdit && (
+            <button className="secondary-button" onClick={onEdit}>
+              <Pencil size={15} />
+              {zh ? "编辑" : "Edit"}
+            </button>
+          )}
           <button className="secondary-button" onClick={onBack}>
             <ChevronLeft size={17} />
             {zh ? "返回" : "Back"}
@@ -440,60 +494,20 @@ function ImageRegistryDetailPage({
         </div>
       </div>
       <div className="node-detail-body storage-detail-layout">
-        <section className="node-detail-section storage-detail-panel">
+        <section
+          className="node-detail-section storage-detail-panel"
+          style={{ gridColumn: "1 / -1" }}
+        >
           <span className="node-detail-label">
             <Database size={15} />
             {zh ? "凭据信息" : "Registry Info"}
           </span>
-          <p className="storage-detail-section-copy">
-            {zh
-              ? "镜像仓库的访问地址与认证信息"
-              : "Registry access address and credentials"}
-          </p>
-          <div className="node-detail-grid storage-detail-info-grid">
-            <div>
-              <span className="muted">{zh ? "名称" : "Name"}</span>
-              <strong>{item.name}</strong>
-            </div>
-            <div>
-              <span className="muted">{zh ? "分发范围" : "Distribution"}</span>
-              <strong>{selectionLabel(item.clusterSelection, zh)}</strong>
-            </div>
-            <div>
-              <span className="muted">
-                {zh ? "目标命名空间" : "Target Namespace"}
-              </span>
-              <strong>rlark-system</strong>
-            </div>
-            <div>
-              <span className="muted">{zh ? "仓库地址" : "Registry"}</span>
-              <strong>{item.registry}</strong>
-            </div>
-            <div>
-              <span className="muted">{zh ? "用户名" : "Username"}</span>
-              <strong>{item.username}</strong>
-            </div>
-            <div>
-              <span className="muted">{zh ? "密码" : "Password"}</span>
-              <strong>••••••••</strong>
-            </div>
-            <div>
-              <span className="muted">
-                {zh ? "Secret 类型" : "Secret Type"}
-              </span>
-              <strong>kubernetes.io/dockerconfigjson</strong>
-            </div>
-            <div>
-              <span className="muted">
-                {zh ? "自动注入" : "Auto-injection"}
-              </span>
-              <strong>
-                {zh
-                  ? "匹配镜像前缀自动填充 imagePullSecrets"
-                  : "Matched by image prefix"}
-              </strong>
-            </div>
-          </div>
+          <RegistryInfo
+            item={item}
+            tenantName={tenantName}
+            clusters={clusters}
+            zh={zh}
+          />
         </section>
       </div>
     </div>
@@ -512,7 +526,7 @@ export function ImageRegistryCreatePage({
   const zh = c.nav.overview === "总览";
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const clusters = useClusterOptions();
+  const clusters = useClusterOptions() ?? [];
   const [form, setForm] = useState({
     name: "",
     registry: "",
@@ -520,6 +534,9 @@ export function ImageRegistryCreatePage({
     password: "",
     clusterSelection: { mode: "All", clusters: [] } as ClusterSelection,
   });
+
+  const [attempted, setAttempted] = useState(false);
+  const errors = registryCreateErrors(form, zh);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -529,10 +546,18 @@ export function ImageRegistryCreatePage({
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [onBack, submitting]);
 
-  const handleSubmit = async (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    setSubmitting(true);
+    if (submitting) return;
     setError("");
+    setAttempted(true);
+    const firstMissing = Object.keys(errors)[0];
+    if (firstMissing) {
+      const field = e.currentTarget.elements.namedItem(firstMissing);
+      if (field instanceof HTMLElement) field.focus();
+      return;
+    }
+    setSubmitting(true);
     try {
       await imageRegistriesApi.create({
         name: form.name.trim(),
@@ -580,22 +605,47 @@ export function ImageRegistryCreatePage({
             <X size={18} />
           </button>
         </div>
-        <form onSubmit={handleSubmit} className="storage-create-form">
+        <form
+          noValidate
+          onSubmit={handleSubmit}
+          className="storage-create-form"
+        >
           <div className="form-section">
             <strong>{zh ? "凭据信息" : "Registry Info"}</strong>
             <div className="form-grid">
               <label>
                 {zh ? "名称" : "Name"} *
                 <input
+                  name="name"
+                  aria-invalid={attempted && !!errors.name}
+                  aria-describedby={
+                    attempted && errors.name ? "registry-name-error" : undefined
+                  }
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                   placeholder="my-registry"
                   required
                 />
+                {attempted && errors.name && (
+                  <small
+                    className="field-error"
+                    id="registry-name-error"
+                    role="alert"
+                  >
+                    {errors.name}
+                  </small>
+                )}
               </label>
               <label>
                 {zh ? "仓库地址" : "Registry"} *
                 <input
+                  name="registry"
+                  aria-invalid={attempted && !!errors.registry}
+                  aria-describedby={
+                    attempted && errors.registry
+                      ? "registry-registry-error"
+                      : undefined
+                  }
                   value={form.registry}
                   onChange={(e) =>
                     setForm({ ...form, registry: e.target.value })
@@ -603,12 +653,28 @@ export function ImageRegistryCreatePage({
                   placeholder="registry.example.com"
                   required
                 />
+                {attempted && errors.registry && (
+                  <small
+                    className="field-error"
+                    id="registry-registry-error"
+                    role="alert"
+                  >
+                    {errors.registry}
+                  </small>
+                )}
               </label>
             </div>
             <div className="form-grid" style={{ marginTop: 16 }}>
               <label>
                 {zh ? "用户名" : "Username"} *
                 <input
+                  name="username"
+                  aria-invalid={attempted && !!errors.username}
+                  aria-describedby={
+                    attempted && errors.username
+                      ? "registry-username-error"
+                      : undefined
+                  }
                   value={form.username}
                   onChange={(e) =>
                     setForm({ ...form, username: e.target.value })
@@ -616,11 +682,27 @@ export function ImageRegistryCreatePage({
                   placeholder="username"
                   required
                 />
+                {attempted && errors.username && (
+                  <small
+                    className="field-error"
+                    id="registry-username-error"
+                    role="alert"
+                  >
+                    {errors.username}
+                  </small>
+                )}
               </label>
               <label>
                 {zh ? "密码" : "Password"} *
                 <input
                   type="password"
+                  name="password"
+                  aria-invalid={attempted && !!errors.password}
+                  aria-describedby={
+                    attempted && errors.password
+                      ? "registry-password-error"
+                      : undefined
+                  }
                   value={form.password}
                   onChange={(e) =>
                     setForm({ ...form, password: e.target.value })
@@ -628,12 +710,22 @@ export function ImageRegistryCreatePage({
                   placeholder="••••••••"
                   required
                 />
+                {attempted && errors.password && (
+                  <small
+                    className="field-error"
+                    id="registry-password-error"
+                    role="alert"
+                  >
+                    {errors.password}
+                  </small>
+                )}
               </label>
             </div>
           </div>
           <ClusterSelectionFields
             zh={zh}
             selection={form.clusterSelection}
+            error={attempted ? errors.clusterSelection : undefined}
             clusters={clusters}
             onChange={(clusterSelection) =>
               setForm({ ...form, clusterSelection })
@@ -656,15 +748,7 @@ export function ImageRegistryCreatePage({
             <button
               type="submit"
               className="primary-button"
-              disabled={
-                submitting ||
-                !form.name.trim() ||
-                !form.registry.trim() ||
-                !form.username.trim() ||
-                !form.password.trim() ||
-                (form.clusterSelection.mode === "Selected" &&
-                  form.clusterSelection.clusters.length === 0)
-              }
+              disabled={submitting}
             >
               {submitting
                 ? zh
@@ -695,7 +779,7 @@ function ImageRegistryEditModal({
   const zh = c.nav.overview === "总览";
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const clusters = useClusterOptions();
+  const clusters = useClusterOptions() ?? [];
   const [form, setForm] = useState({
     name: item.name,
     registry: item.registry,

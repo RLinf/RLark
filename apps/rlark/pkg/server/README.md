@@ -4,7 +4,8 @@
 
 Server authenticates Agent access, resolves management scope, and publishes
 credential-bound Docker/Raw node-service observations. This development-stage
-protocol does not provide workload execution, Kubernetes impersonation, NodeServer
+protocol provides scoped UniversalPod access for opt-in Docker execution preview,
+not Engine effects, Kubernetes impersonation, NodeServer
 services, SSH administration, or managed deployment for service nodes.
 
 ## Package map
@@ -14,16 +15,24 @@ services, SSH administration, or managed deployment for service nodes.
 | `sign.go`, `https_server.go` | Issue scoped credentials and authorize HTTP requests |
 | `agent.go`, `cluster_management.go` | Admit Kubernetes Agents before migration and namespace/RBAC effects |
 | `node_service.go`, `node_scope.go` | Resolve scope, enroll Nodes, coordinate sessions, publish observations |
+| `universalpod_execution.go` | Authorize node-bound intent reads and identity-fenced observation publication; never call Engine |
 | `node_service_envtest_test.go` | Real management API, mTLS and multi-process protocol acceptance |
 
 ## Interactions and contracts
 
+UniversalPod access uses the node certificate, current Lease/session and a fresh
+execution-enabled Docker service report. List, Get and publication each prove
+tenant, Cluster/Node incarnation and typed target ownership. Server stamps receipt
+time; publication rejects stale generations/runs and protects terminal results.
+Nodes receive no namespace-wide management CRUD rights. The non-atomic boundary
+between authorization and Engine effects is described in [node execution](../execution/node/README.md).
+
 Server hosts [core snapshot queries and synchronous Job restoration](../archive/README.md) behind admin mTLS.
 It runs a cancellation-aware worker that rediscovers Pending operations from core PostgreSQL after restart.
 
-Registered bastion keys use [core security storage](../security/README.md) when PostgreSQL is configured.
-Server exposes admin-mTLS-only key APIs; Gateway adds its existing authenticated-role policy. These APIs do
-not implement individual-user key ownership or per-Pod authorization. Revocation writes require durable storage.
+Server accepts [key-management requests](../security/README.md) over admin mTLS. For a registered key, the login must contain one opaque login name and one tenant ID separated by `@`. Signature verification binds the exact registration, tenant and fingerprint. Authentication events are separate from channel authorization. Server makes up to three attempts within two seconds to persist a successful authentication. A failure is logged and leaves the authentication outcome unchanged.
+The Server binds the authenticated tenant to the SSH session. Issued guest certificates select the default
+tenant. Domain certificates authorize their existing Domain relay separately. Revocation writes require durable storage.
 Configured certificate checks bypass negative-cache entries and deny on database failure; HTTP reports `503`
 and SSH rejects authentication. Established connections are not forcibly closed by revocation.
 An empty revocation subject key ID matches all subjects for that certificate type/serial; duplicate writes
@@ -47,7 +56,26 @@ The wire types and paths live in `pkg/apis/node_service.go`. Operational setup i
 documented in [node service access](../../docs/admin-guide/node-service-access.md),
 and public resource fields in the [CRD reference](../../docs/reference/crd.md).
 
+Kubernetes Node inventory, enrollment, metadata relay and Worker reads use a
+separate HTTP connection pool for the cluster Agent tunnel. Worker reads include
+GETs for individual Pods, their logs and namespaced events. A node Agent's
+permissions do not cover Pod logs or listing and patching Nodes. If the cluster tunnel is unavailable
+the proxy returns a gateway error. A subsequent request can use a reconnected
+cluster Agent without reusing a fallback node Agent connection.
+
 ## Key mechanisms
+
+The SSH guest menu shows running, UID-bound management Pod reports in the selected tenant. Each report must
+refer to its current Task controller in the Agent's management namespace. The Task and report must agree on
+tenant identity, and the native workload must be in the tenant's data-plane namespace. Selecting a menu entry
+opens its namespaced terminal. Registered-key sessions re-read the credential and policy on each target selection and before opening a stream after an Agent wait. For Kubernetes Ray v1 Tasks with a current observed generation and one valid SSH v1 declaration, the declared port (default 22) and the menu use the login selector. Other ports on that workload use the forwarding selector. Unsupported or ambiguous declarations deny access. The reserved authorized-key label is computed from the verified parent Task and matched key, ignoring any Pod-supplied value. Exec also requires this exact key in the Task because it bypasses the Worker SSH handshake.
+
+A ProxyJump channel requires an unambiguous native Pod name. Server forwards the stream through the Cluster Agent to the Kubernetes Pod port-forward
+subresource. Arbitrary destinations and host-network Pods are unavailable. The Agent must have access to
+read Pods and open `pods/exec` and `pods/portforward`. Server checks the native Pod UID and tenant before
+opening either stream and again before releasing it to the SSH client. A changed or incomplete workload
+identity makes the target unavailable until the Agent reports its current incarnation. SSH key registration grants
+tenant-level bastion access. Injected keys are checked by the workload SSH service independently.
 
 Routine node-service requests locate the Cluster using a synchronized informer
 index on `spec.agentNamespace`, then read the candidate directly from the API.
@@ -87,6 +115,12 @@ existing Server-local expiring cache and is neither durable nor multi-Server.
 
 ## Failure and recovery
 
+- Before opening WebTerminal or a bastion connection to a Worker, Server waits
+  up to 10 seconds for the owning Cluster Agent session, subject to the caller's
+  deadline. If the wait expires, WebTerminal closes with WebSocket code `1013`.
+  Bastion connections use one session for both native Pod checks and the stream.
+  Server never substitutes a Node Agent or replays a terminal or port-forward
+  request after a disconnect.
 - Observed ambiguous namespace claims, mode/tenant/runtime mismatch and UID recreation deny
   access without taking over old resources. Restoring compatible authoritative
   state allows re-enrollment, not implicit certificate rotation.

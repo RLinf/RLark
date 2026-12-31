@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        module: [api, apps/rlark, apps/rlark-gateway, apps/rlarkadm, apps/embodied-runtime]
+        module: [api, apps/rlark, apps/rlark-gateway, apps/rlarkadm, apps/embodied-runtime, apps/embodied-runtime/charts]
     steps:
       - uses: actions/checkout@v5
 

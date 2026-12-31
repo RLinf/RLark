@@ -16,6 +16,7 @@ func TestArchiveRequiresAdminPermissionAtEveryEntry(t *testing.T) {
 	for _, handler := range []func(*Server) gin.HandlerFunc{
 		func(s *Server) gin.HandlerFunc { return s.snapshotList("jobs") }, func(s *Server) gin.HandlerFunc { return s.snapshotGet("jobs", false) },
 		func(s *Server) gin.HandlerFunc { return s.snapshotTags }, func(s *Server) gin.HandlerFunc { return s.snapshotRestore },
+		func(s *Server) gin.HandlerFunc { return s.snapshotDeleteJob },
 		func(s *Server) gin.HandlerFunc { return s.snapshotInstances("jobs") },
 	} {
 		for _, allowed := range []bool{false, true} {

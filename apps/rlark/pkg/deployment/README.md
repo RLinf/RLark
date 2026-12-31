@@ -20,7 +20,7 @@ callers select install validation or upgrade validation explicitly. Upgrade vali
 Validation requires exactly one environment and rejects unsupported image pull policy values.
 Docker and Raw configuration forms do not imply implemented workload runtimes.
 Control-plane validation requires Kubernetes automation and PostgreSQL configurations for two databases and four
-distinct application users. Migration/runtime pairs must target the same database and TLS mode. Installer-owned
+distinct application users. An optional fifth user reads the scheduling view in the Gateway database. Migration/runtime pairs must target the same database and TLS mode. Installer-owned
 PostgreSQL is explicit; a connection configuration alone never requests a local database instance. The
 [configuration reference](../../docs/reference/configuration.md#managed-control-plane-storage) owns the field contract.
 

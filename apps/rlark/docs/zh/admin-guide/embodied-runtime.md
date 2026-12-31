@@ -31,8 +31,12 @@ Embodied Runtime 有三层结构：
 ### 工作原理
 
 1. **Device Plugin** 向 kubelet 注册并申报 `rlinf.io/device[-<model>]` 资源。
-2. 收到 `Allocate` 请求时，把 socket 目录（`/var/run/rlark`）与 CLI 目录（`/opt/rlinf/bin`）注入业务 Pod，并通过 `RLINF_EMBODIED_*` 环境变量告知可用运行时。
+2. 收到 `Allocate` 请求时，把宿主 socket 目录（`/var/run/rlark`）只读挂载到 `/var/run/rlark-device`，并注入 CLI 目录（`/opt/rlinf/bin`）注入业务 Pod，并通过 `RLINF_EMBODIED_*` 环境变量告知可用运行时。
 3. 业务 Pod 用挂载的 CLI（或直接走 gRPC）驱动硬件。
+
+业务容器应通过注入的 `RLINF_EMBODIED_*_SOCKET_PATH` 连接服务，而不是硬编码宿主路径。独立的只读挂载避免开放宿主目录写权限，也不会与任务的 `/var/run/rlark/ssh`、`/var/run/rlark/processes` 挂载冲突。启用 webhook 时，临时初始化或监听失败会限速重试直到成功或进程停止，不影响设备分配；`failurePolicy: Ignore` 下重试期间仍可能放行未注入初始化容器的 Pod，恢复后不会补注入已有 Pod。
+
+Addon 的 Ready 等待工作负载观察最新 generation，且全部期望副本使用当前配置并已 Ready。不额外检查 minReadySeconds，也不保证 webhook 能力已就绪。partition、OnDelete 等保留旧 Pod 的更新方式，需要替换旧 Pod 后才会 Ready。
 
 ## 前置条件
 
@@ -46,7 +50,9 @@ Embodied Runtime 有三层结构：
 
 ### Helm（推荐）
 
-直接使用 Embodied Runtime Helm Chart 部署时，可通过 `config.ros2` 配置 ROS 2。RLark Addon 目录当前尚未暴露 ROS 2 配置，因此需要 ROS 2 时请直接使用 Helm Chart。
+直接使用 Embodied Runtime Helm Chart 部署时，可通过 `config.ros2` 配置 ROS 2。RLark Addon 提供可选的 `ros2Enabled` 开关，通过高级配置（YAML）（`chartValues`）配置原生的 `config.ros2` 字段。
+
+ROS、Camera、ROS2、Webhook 均为可选且默认关闭。Addon 开关仅提供 true、false，默认 false；开关优先于高级 YAML 中对应的 enabled 字段。镜像和控制器配置仅在对应控制器启用后生效。高级配置（YAML）接受单文档原生 YAML map，可配置 model、hostDevices、控制器 types 等；优先级为组件默认配置 < 高级 YAML < 独立参数（含开关默认值）< 管理的命名空间，map 递归合并，列表整体替换。
 
 ```bash
 helm install embodied-runtime ./apps/embodied-runtime/charts/embodied-runtime \
@@ -110,10 +116,22 @@ host_macvlans:
   - host_nic: eno1
     name: macvlan0
     ip: 172.16.0.0/24
+    # ip_start: 172.16.0.100
+    # ip_end: 172.16.0.149
     # gateway: 172.16.0.1
 ```
 
-Webhook 默认关闭。只有设置 `webhook.enabled=true` 且 `config.hostMacvlans` 列表非空时才会渲染；启用后，它会注入 `devinit` init container，在 Worker Pod 的网络命名空间中创建 macvlan 接口。
+使用网络地址自动选址时，`ip_start` 和 `ip_end` 可以同时省略（该 `/24` 从 `.100` 开始，至 `.254` 后回绕到 `.1`），或同时指定同子网的可用 IPv4 闭区间。固定主机地址不能配置范围。共享二层网络时，用 `nodeOverrides.<node>.host_macvlans` 为各节点划分不重叠的范围，例如 `.100–.149` 和 `.150–.199`，避开 DHCP、网关和固定设备。插件只协调本节点；外部设备可能不响应 ARP。
+
+已配置的 Setup 请求遇到地址耗尽、冲突、扫描或主动探测错误时会导致初始化失败。检查插件日志、网卡权限和地址池，修复后重试。升级不会修改运行中的 Pod；对已有重复地址保留一个使用者，逐个重建其余 Pod，核对 `ip -4 addr show dev macvlan0`。参见[分配机制和可见范围](https://github.com/RLinf/RLark/blob/main/apps/embodied-runtime/pkg/netmac/README.zh-CN.md)。
+
+独立 Helm 安装的 `webhook.enabled` 默认关闭；启用它并配置 `config.hostMacvlans` 或非空的 `nodeOverrides.<node>.host_macvlans`。RLark 内置 Addon 采用 chart 默认值（model 为空，控制器和 webhook 关闭）；**宿主 macvlan 配置**（`hostMacvlans`）参数不会开启 webhook。需要自动注入 devinit 时，将 `webhookEnabled` 开关设为 true。插件 DaemonSet 的 `hostPID` 也由这些列表自动推导。业务 Pod 不会因此获得 `hostPID`、`hostNetwork` 或 privileged 权限。
+
+启用 `--webhook` 时每个插件都会启动 webhook，包括本节点未配置宿主 macvlan 的情况，以保证同模型端点的准入行为一致。Handler 匹配本地插件注册的资源，注入一个 `rlark-devinit` init 容器，并在 requests/limits 中声明该资源的一个单位；Allocate 提供 socket 和二进制挂载；初始化使用业务 Pod 所在节点的本地设备服务，devinit 跳过 hostNetwork Pod，本地不存在初始化 socket 时跳过初始化。此匹配行为不覆盖不同模型共用一个 webhook Service 的场景。
+
+直接使用 chart 并启用 webhook 时，移除全部宿主 macvlan 配置会使渲染结果不再包含网络资源。Agent apply 保留运行时管理的 webhook `caBundle`，按 Addon inventory 清理归属资源。`failurePolicy` 保持 `Ignore`：webhook 不可用时可能放行未完成初始化的 Pod。
+
+更新 Agent 和 Gateway 以获取内嵌 chart/参数目录，更新 UI 以获取设备编辑器；不需要修改 CRD。不要让 Addon 和独立 Helm release 同时管理同一套设备插件资源。
 
 ### 控制器 Pod
 

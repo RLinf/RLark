@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/access"
+	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/directoryschema"
 	"github.com/uptrace/bun/driver/pgdriver"
 )
 
@@ -47,6 +48,12 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 // Close releases the application connection pool.
 func (s *Store) Close() error { return s.db.Close() }
 
+// DB returns the connection pool so another package that owns a separate
+// schema in the same database can share it instead of opening a second pool.
+// Callers must not query or mutate Gateway tables through it; only this
+// package owns them.
+func (s *Store) DB() *sql.DB { return s.db }
+
 // Initialize serializes schema creation and the one-time legacy import in one
 // transaction. Failed imports leave no partial data. The loader is not called
 // when the settings table exists, even if it is empty.
@@ -68,11 +75,28 @@ func (s *Store) Initialize(ctx context.Context, load func(context.Context) (Lega
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(72757461726777)`); err != nil {
 		return fmt.Errorf("lock application initialization: %w", err)
 	}
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT to_regclass('rlark_gateway_settings') IS NOT NULL`).Scan(&exists); err != nil {
+	var settingsExist, usersExist bool
+	if err := tx.QueryRowContext(ctx, `SELECT to_regclass('rlark_gateway_settings') IS NOT NULL, to_regclass('users') IS NOT NULL`).Scan(&settingsExist, &usersExist); err != nil {
 		return err
 	}
-	if exists {
+	// The identity tables are created independently of the settings table so a
+	// deployment that was initialized before the database user system existed
+	// still gains them on its next start. Existing rows are never rewritten.
+	if !usersExist {
+		if err := directoryschema.CreateStandalone(ctx, tx); err != nil {
+			return err
+		}
+		if settingsExist {
+			hashes, err := storedPasswordHashes(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if err := directoryschema.Seed(ctx, tx, hashes); err != nil {
+				return err
+			}
+		}
+	}
+	if settingsExist {
 		return tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `CREATE TABLE rlark_gateway_settings (key text PRIMARY KEY, value jsonb NOT NULL, revision bigint NOT NULL DEFAULT 1)`); err != nil {
@@ -101,6 +125,9 @@ func (s *Store) Initialize(ctx context.Context, load func(context.Context) (Lega
 		if _, err := tx.ExecContext(ctx, `INSERT INTO rlark_gateway_settings(key,value) VALUES($1,$2::jsonb)`, key, string(value)); err != nil {
 			return fmt.Errorf("import application setting: %w", err)
 		}
+	}
+	if err := directoryschema.Seed(ctx, tx, legacy.PasswordHashes); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -301,4 +328,20 @@ func flattenSettings(raw json.RawMessage) (map[string]json.RawMessage, error) {
 		return nil
 	}
 	return values, visit("", root)
+}
+
+// storedPasswordHashes reads the fixed-account hashes from the settings table.
+// It is used when the settings table already exists but the identity tables do
+// not, which is the upgrade path from a deployment that predates the database
+// user system.
+func storedPasswordHashes(ctx context.Context, tx *sql.Tx) (map[string]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT key,value FROM rlark_gateway_settings WHERE key IN ('auth.admin.passwordHash','auth.user.passwordHash')`)
+	if err != nil {
+		return nil, fmt.Errorf("read fixed-account credentials: %w", err)
+	}
+	hashes, err := readPasswordHashes(rows)
+	if err != nil {
+		return nil, err
+	}
+	return hashes, nil
 }

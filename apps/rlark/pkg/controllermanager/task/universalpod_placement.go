@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"time"
 
 	api "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
@@ -11,7 +12,6 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/nodeplacement"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -61,7 +61,7 @@ func (p UniversalPodPlacement) Node(ctx context.Context, req runtime.ApplyReques
 	if node.Spec.Runtime.Name != "" && node.Spec.Runtime.Name != string(req.Revision.RuntimeID) {
 		return api.UniversalPodNodeReference{}, fmt.Errorf("node runtime instance mismatch")
 	}
-	matched, err := nodeplacement.MatchesPod(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: node.Name, Labels: node.Spec.NodeLabels}}, &spec)
+	matched, err := nodeplacement.MatchesPod(nodeplacement.ObservedNative(&node), &spec)
 	if err != nil {
 		return api.UniversalPodNodeReference{}, err
 	}
@@ -94,8 +94,10 @@ func (p UniversalPodPlacement) Node(ctx context.Context, req runtime.ApplyReques
 	if !owned {
 		return api.UniversalPodNodeReference{}, fmt.Errorf("node Cluster ownership is not proven")
 	}
-	if req.Current == nil && (node.Spec.Unschedulable || len(node.Spec.Operations) != 0 || cluster.Spec.Cordoned || cluster.Spec.Draining) {
-		return api.UniversalPodNodeReference{}, fmt.Errorf("node or Cluster rejects new placement")
+	if req.Current == nil {
+		if err := nodeplacement.UniversalPodEligible(&node, cluster, time.Now()); err != nil {
+			return api.UniversalPodNodeReference{}, err
+		}
 	}
 	const prefix = apis.RLarkAgentNamespacePrefix
 	if len(ns) <= len(prefix) || ns[:len(prefix)] != prefix {

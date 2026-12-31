@@ -25,6 +25,7 @@ import (
 )
 
 type fakeSecurityKeys struct {
+	security.KeyStore
 	calls int
 	err   error
 }
@@ -40,32 +41,39 @@ func TestLegacySSHAuthenticationBindsUsername(t *testing.T) {
 	}
 	s := NewServer(DefaultConfig())
 	s.kubeClient = fake.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: common.SSHUserKeySecretName, Namespace: s.config.KubeClientConfig.DefaultNamespace()}, Data: map[string][]byte{"alice": ssh.MarshalAuthorizedKey(key)}})
-	if id, err := s.authenticateUserKey("alice", key); err != nil || id == "" {
+	s.securityKeys = security.NewSecretKeys(s.kubeClient.CoreV1().Secrets(s.config.KubeClientConfig.DefaultNamespace()))
+	if id, err := s.authenticateUserKey(context.Background(), "default", "alice", key); err != nil || id == "" {
 		t.Fatalf("owner denied: %s %v", id, err)
 	}
 }
 
-func (f *fakeSecurityKeys) List(context.Context, string) ([]security.Key, error) {
+func (f *fakeSecurityKeys) List(context.Context, string, string) ([]security.Key, error) {
 	f.calls++
 	return []security.Key{}, f.err
 }
-func (f *fakeSecurityKeys) Create(context.Context, security.CreateKey) (*security.Key, error) {
+func (f *fakeSecurityKeys) Create(context.Context, string, security.CreateKey) (*security.Key, error) {
 	f.calls++
 	return &security.Key{ID: "sk-1"}, f.err
 }
-func (f *fakeSecurityKeys) Delete(context.Context, string, string) error { f.calls++; return f.err }
-func (f *fakeSecurityKeys) Authenticate(context.Context, string, ssh.PublicKey) (string, error) {
+func (f *fakeSecurityKeys) Delete(context.Context, string, string, string) error {
+	f.calls++
+	return f.err
+}
+func (f *fakeSecurityKeys) Authenticate(context.Context, string, string, ssh.PublicKey) (string, error) {
 	return "", f.err
 }
-func (f *fakeSecurityKeys) ListPublicKeys(context.Context, string, int, int) (*security.PublicKeyPage, error) {
+func (f *fakeSecurityKeys) ListPublicKeys(context.Context, string, string, int, int) (*security.PublicKeyPage, error) {
 	f.calls++
-	return &security.PublicKeyPage{Items: []security.PublicKey{}}, f.err
+	return &security.PublicKeyPage{Items: []security.Key{}}, f.err
 }
-func (f *fakeSecurityKeys) GetPublicKey(context.Context, string) (*security.PublicKey, error) {
+func (f *fakeSecurityKeys) GetPublicKey(context.Context, string, string) (*security.Key, error) {
 	f.calls++
-	return &security.PublicKey{ID: "sk-1"}, f.err
+	return &security.Key{ID: "sk-1"}, f.err
 }
-func (f *fakeSecurityKeys) DeletePublicKey(context.Context, string) error { f.calls++; return f.err }
+func (f *fakeSecurityKeys) DeletePublicKey(context.Context, string, string, string) error {
+	f.calls++
+	return f.err
+}
 
 func TestCoreSecurityRequiresAdminAtEveryEntry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -87,6 +95,7 @@ func TestCoreSecurityRequiresAdminAtEveryEntry(t *testing.T) {
 			r.DELETE("/keys", s.handlePublicKeyDelete)
 			w := httptest.NewRecorder()
 			req := httptest.NewRequest(method, "/keys", strings.NewReader(`{"user":"alice","public_key":"key"}`))
+			req.Header.Set("If-Match", "test")
 			req.Header.Set("Content-Type", "application/json")
 			r.ServeHTTP(w, req)
 			if role == "admin" {
@@ -164,6 +173,7 @@ func TestRevokeRequiresDurableStoreAndReturnsSuccess(t *testing.T) {
 		}, s.handleCertificateRevocation)
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/revoke", strings.NewReader(`{"certificate":{"type":"x509","serialNumber":"12"},"subjectMatch":{"mode":"any"}}`))
+		req.Header.Set("If-Match", "test")
 		req.Header.Set("Content-Type", "application/json")
 		r.ServeHTTP(w, req)
 		if withStore {

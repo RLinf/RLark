@@ -69,8 +69,8 @@ func TestDrainConnectionsWaitsForActiveConnection(t *testing.T) {
 	}()
 
 	select {
-	case <-done:
-		t.Fatal("drain returned while connection was active")
+	case err := <-done:
+		t.Fatalf("drain returned while connection was active: %v", err)
 	case <-time.After(20 * time.Millisecond):
 	}
 
@@ -157,8 +157,8 @@ func TestRunStopsListeningAndDrainsConnection(t *testing.T) {
 	cancel()
 
 	select {
-	case <-done:
-		t.Fatal("server returned before active connection drained")
+	case err := <-done:
+		t.Fatalf("server returned before active connection drained: %v", err)
 	case <-time.After(20 * time.Millisecond):
 	}
 	if _, err := net.DialTimeout("unix", config.UnixSocketAddress, 20*time.Millisecond); err == nil {

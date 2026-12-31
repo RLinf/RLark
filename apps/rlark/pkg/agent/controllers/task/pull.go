@@ -8,10 +8,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
-	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 // Constants used by the package.
@@ -91,13 +89,4 @@ func (r *pullReconciler) Reconcile(ctx context.Context, req reconcile.Request) (
 		return reconcile.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return reconcile.Result{}, nil
-}
-
-func getWorkloadNamespace(mgmtTask *rlarkv1alpha1.Task) string {
-	provider := tenant.StaticProvider{}
-	namespace, err := provider.ResolveNamespace(context.Background(), tenant.IDOf(mgmtTask), "")
-	if err != nil {
-		return tenant.DefaultNamespace
-	}
-	return namespace
 }

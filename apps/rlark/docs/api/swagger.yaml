@@ -3,9 +3,14 @@ info:
   title: RLark Gateway CRD API Subset
   description: >-
     A maintained subset of routes registered by the RLark Gateway, focused on CRD operations and selected supporting endpoints; this is not a complete Gateway specification. The Gateway login endpoint
-    does not issue a token or establish a session, and these routes currently
-    do not enforce the UI login result. Deploy the Gateway only on a trusted
-    network or behind an authenticated access-control layer. Domain resources
+    issues a JWT used by protected routes; administrator-only operations also
+    enforce the authenticated role. Workload mutations, Job start, Pod terminal
+    access, and the Task TensorBoard proxy require a tenant user account. A
+    platform administrator may read workload records across tenants. Selecting
+    a tenant or running without a Gateway application database does not grant
+    the administrator workload write or execute permissions. Protect
+    credential delivery with HTTPS.
+    Domain resources
     group virtual addresses and scope cross-cluster forwarding; they do not
     isolate underlying infrastructure or ordinary Kubernetes networking. The
     certificate-revocation route requires core PostgreSQL. Core-backed snapshot
@@ -33,13 +38,125 @@ tags:
     description: Images referenced by Jobs and Tasks
   - name: Observability
     description: Gateway Prometheus metrics
+  - name: Certificate
+    description: Scoped node-service credential issuance
+  - name: Tenancy
+    description: Tenant-scoped allocation of infrastructure resources
+
+  - name: SSH Keys
+    description: Current tenant's bastion public-key catalog
 
 paths:
+  /api/v1/ssh-user-keys:
+    get:
+      tags: [SSH Keys]
+      summary: List your personal SSH keys in the selected tenant
+      operationId: listSSHPublicKeys
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/sshKeyTenant'}
+        - {in: query, name: user, schema: {type: string}, description: Exact key name filter}
+      responses:
+        '200':
+          description: Personal key records, or the selected tenant catalog for a platform operator. Records with incompatible Gateway configuration are omitted.
+          headers:
+            X-RLark-Tenant: {schema: {type: string}, description: Resolved catalog tenant ID}
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/SSHKeyRecord'}}
+        '400': {description: Invalid tenant selection or missing selection for a platform operator}
+        '404': {description: Selected tenant unavailable to caller}
+        '503': {description: Tenant or key store unavailable}
+    post:
+      tags: [SSH Keys]
+      summary: Add one public key to the authenticated tenant user's account
+      operationId: createSSHPublicKey
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/sshKeyTenant'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [public_key]
+              anyOf: [{required: [name]}, {required: [user]}]
+              properties:
+                name: {type: string, description: Personal key name}
+                user: {type: string, deprecated: true, description: Compatibility alias for name}
+                public_key: {type: string, description: One bare OpenSSH public key}
+                notes: {type: string, description: Optional personal note}
+      responses:
+        '200':
+          description: Key registered
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SSHKeyRecord'}
+        '400': {description: Invalid key or missing tenant selection}
+        '403': {description: Tenant is suspended or caller lacks resource.write}
+        '404': {description: Selected tenant unavailable to caller}
+        '409': {description: Name or registration conflict. Confirmed duplicate key material sets details.reason to ssh_public_key_registered}
+        '503': {description: Tenant or key store unavailable}
+  /api/v1/ssh-user-keys/directory:
+    get:
+      tags: [SSH Keys]
+      summary: List the authenticated member's selectable personal keys in the selected tenant
+      operationId: listCollaboratorSSHKeys
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/sshKeyTenant'}
+      responses:
+        '200':
+          description: Personal keys of the active caller without status or notes. Records with incompatible Gateway configuration are omitted.
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/SSHDirectoryEntry'}}
+        '403': {description: Active tenant user required}
+        '503': {description: Membership or key store unavailable}
+  /api/v1/ssh-user-keys/{id}:
+    patch:
+      tags: [SSH Keys]
+      summary: Rename a personal SSH key
+      operationId: renameSSHPublicKey
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/sshKeyTenant'}
+        - {in: path, name: id, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: {type: string}
+      responses:
+        '200': {description: Key renamed}
+        '404': {description: Key unavailable to the caller}
+        '409': {description: Name already used by owner}
+    delete:
+      tags: [SSH Keys]
+      summary: Delete a personal SSH key
+      operationId: deleteSSHPublicKey
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/sshKeyTenant'}
+        - {in: path, name: id, required: true, schema: {type: string}, description: Stable key ID returned when listing personal keys}
+      responses:
+        '200': {description: Registration removed. Existing sessions and workload key snapshots are unaffected.}
+        '400': {description: Invalid selection or key identifier}
+        '403': {description: Tenant is suspended or caller lacks resource.write}
+        '404': {description: Selected tenant or key unavailable}
+        '503': {description: Tenant or key store unavailable}
   /api/v1/snapshots/query:
     post:
       tags: [Job]
       summary: Query saved resource snapshots
-      description: Opt-in preview contract; saved resource observations are not a stable business-object API.
+      description: Preview of saved resource observations. Requires resource.read. Gateway derives the scope from the authenticated caller and includes visible shared Nodes for Node queries.
       operationId: querySnapshots
       requestBody:
         required: true
@@ -93,11 +210,178 @@ paths:
           description: Authorized snapshot page with instance references and content revisions
         '400': {description: Unsupported query}
         '503': {description: Core archive unavailable}
+  /api/v1/clusters/node-service:
+    post:
+      tags: [Cluster]
+      summary: Create an explicit NodeOnly scope
+      description: >-
+        Administrator-only. Creates a Cluster named rlark-<cluster_id> with the
+        same agentNamespace and explicit NodeOnly mode. Does not create a Node,
+        Namespace or Agent deployment. Existing names or namespace claims are
+        rejected, never adopted or converted. Tenant identity is independent of
+        namespace placement. After an uncertain response, re-read current scopes
+        before retrying; a successful creation can be followed by a conflict if
+        a concurrent writer creates an overlapping scope.
+      operationId: createNodeServiceCluster
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNodeServiceClusterRequest'
+      responses:
+        '201':
+          description: Current created Cluster summary including UID and tenant identity
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data: {$ref: '#/components/schemas/ClusterInfo'}
+        '400':
+          description: Invalid or unknown request fields
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          description: Missing or invalid authentication
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '403':
+          description: Administrator access required or management API permission denied
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '409':
+          description: Existing name, overlapping scope or changed identity; creation may have occurred
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '500':
+          description: Management API failure; re-read scopes before retrying an uncertain create
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '503':
+          description: Missing dependencies or management API unavailable
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+
+  /api/v1/certificates/access:
+    get:
+      tags: [Certificate]
+      summary: List administrator-managed issuances in a current cluster instance
+      operationId: listAccessCredentials
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: cluster_id, in: query, required: true, schema: {type: string}}
+        - {name: cluster_uid, in: query, required: true, schema: {type: string}}
+        - {name: tenant_id, in: query, required: true, schema: {type: string}}
+        - {name: continue, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: Public metadata only. Empty continuation ends the list.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, continue, can_revoke]
+                properties:
+                  continue: {type: string}
+                  can_revoke: {type: boolean}
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: {type: string, pattern: '^[a-f0-9]{64}$'}
+                        profile: {type: string, enum: [agent, node-service]}
+                        legacy: {type: boolean, description: Logical Agent identity only; tenant and UID are empty and issuance time is unknown}
+                        material: {type: boolean, description: Matching Agent deployment material is stored}
+                        cluster_id: {type: string}
+                        tenant_id: {type: string}
+                        cluster_uid: {type: string}
+                        node_id: {type: string}
+                        runtime: {type: string, enum: [Docker, Raw]}
+                        serial_number: {type: string}
+                        subject_key_id: {type: string}
+                        issued_at: {type: string, format: date-time}
+                        not_before: {type: string, format: date-time}
+                        expires_at: {type: string, format: date-time}
+                        status: {type: string, enum: [valid, pending, expired, revoked, unknown]}
+        '409': {description: Scope, record or managed deployment material conflict}
+        '503': {description: Service or deployment material read unavailable or continuation expired; refresh from first page}
+  /api/v1/certificates/access/{id}/revoke:
+    post:
+      tags: [Certificate]
+      summary: Revoke one managed issuance by certificate fingerprint (administrator only)
+      operationId: revokeAccessCredential
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, pattern: '^[a-f0-9]{64}$'}}
+        - {name: cluster_id, in: query, required: true, schema: {type: string}}
+        - {name: cluster_uid, in: query, required: true, schema: {type: string}}
+        - {name: tenant_id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Revocation persisted or already present}
+        '409': {description: Scope or record conflict}
+        '503': {description: Record or persistent revocation storage unavailable}
+  /api/v1/certificates/node-service:
+    post:
+      tags: [Certificate]
+      summary: Issue a credential for one Docker or Raw node service
+      description: >-
+        Administrator-only. Requires an existing unique NodeOnly scope and its
+        current UID. Reads scope and existing Node ownership before and after
+        one authenticated Server signing attempt. Returns a Server-generated
+        private key only in this response with Cache-Control no-store. No
+        credential Secret, CSR, result retrieval or automatic retry is provided.
+        X-Request-Id is correlation only, not an idempotency key; repeating a POST
+        issues another credential and does not revoke the old one. signingResult
+        Unconfirmed means issuance may have occurred; do not retry automatically.
+        signingResult Rejected means Server explicitly refused the request.
+        Checks across APIs are not an atomic transaction and do not reserve
+        enrollment. The certificate binds the logical identity, not Cluster UID.
+      operationId: signNodeServiceCertificate
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignNodeServiceCertificateRequest'
+      responses:
+        '200':
+          description: One-time credential delivery; does not establish Node registration or execution readiness
+          headers:
+            Cache-Control: {schema: {type: string, enum: [no-store]}}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SignNodeServiceCertificateResponse'
+        '400':
+          description: Invalid identity, missing UID or unsupported request fields
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          description: Missing or invalid authentication
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '403':
+          description: Administrator access required or management API permission denied
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: Required CA or another management dependency not found
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '409':
+          description: Scope or Node identity conflict; after signing details.signingResult is Unconfirmed
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '500':
+          description: Management API failure; post-sign failure includes signingResult Unconfirmed
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '502':
+          description: Rejected or unconfirmed upstream result; no sensitive upstream error body is returned
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '503':
+          description: Dependencies unavailable; post-sign failure includes signingResult Unconfirmed
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+
   /api/v1/images:
     get:
       tags: [Image]
       summary: List used images
-      description: Returns images referenced by current Jobs and Tasks, with usage counts and last-used timestamps.
+      description: Returns recent images from Jobs in the selected tenant, with usage counts and last-used timestamps. Operators without a selected tenant receive aggregated usage.
       operationId: listImages
       responses:
         '200':
@@ -123,10 +407,49 @@ paths:
 
   # ─── Cluster Collection ──────────────────────────────────────────
   /api/v1/clusters:
+    post:
+      tags: [Cluster]
+      summary: Create an empty cluster without credential issuance
+      operationId: createCluster
+      security: [{bearerAuth: []}]
+      description: >-
+        Administrator-only. Declares rlark-<cluster_id> with its matching agentNamespace
+        and explicit ClusterAgent or NodeOnly mode. No signing, Secret, Node, Namespace
+        or Agent deployment effects. Existing names and overlapping scope claims are
+        rejected, never adopted or converted. An uncertain response requires a fresh
+        scope read before explicit retry. Tenant identity is not derived from namespace.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cluster_id, tenant_id, management_mode]
+              properties:
+                cluster_id: {type: string, pattern: '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$', maxLength: 57}
+                tenant_id: {type: string, description: Explicit logical tenant identity}
+                management_mode: {type: string, enum: [ClusterAgent, NodeOnly]}
+      responses:
+        '201':
+          description: Current created Cluster including UID and tenant identity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: {type: boolean}
+                  data: {$ref: '#/components/schemas/ClusterInfo'}
+        '400': {description: Invalid identity, mode or unknown fields}
+        '401': {description: Authentication required}
+        '403': {description: Administrator access required}
+        '409': {description: Existing or overlapping scope, or changed identity after creation}
+        '500': {description: Management API failure; creation may have occurred}
+        '503': {description: Management API unavailable}
     get:
       tags: [Cluster]
       summary: List clusters
-      description: Lists registered Cluster resources with aggregated Node counts.
+      description: Returns clusters containing Nodes assigned to the selected tenant, with counts and hardware summaries for those Nodes. A platform operator without a tenant selection sees the global inventory.
       operationId: listClusters
       responses:
         '200':
@@ -142,7 +465,7 @@ paths:
     get:
       tags: [Cluster]
       summary: Get cluster details
-      description: Returns a Cluster summary and all Nodes in its authoritative agent namespace.
+      description: Returns a Cluster summary and assigned Nodes in its agent namespace. An unassigned cluster is not found. The global operator view includes all Nodes.
       operationId: getCluster
       parameters:
         - name: cluster_id
@@ -161,6 +484,108 @@ paths:
         '500':
           description: Failed to read the Cluster or list Nodes in its agent namespace
 
+  /api/v1/clusters/{cluster_id}/access:
+    get:
+      tags: [Cluster]
+      summary: Read administrator-only access metadata without credentials
+      operationId: getClusterAccess
+      parameters:
+        - &accessCluster {name: cluster_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Current access mode and revision or unconfigured relay}
+        '503': {description: Application store unavailable}
+    delete:
+      tags: [Cluster]
+      summary: Delete an access profile and its credential as administrator
+      operationId: deleteClusterAccess
+      parameters:
+        - *accessCluster
+        - {name: expectedClusterUID, in: query, required: true, schema: {type: string}}
+        - {name: expectedProfileID, in: query, required: true, schema: {type: string}}
+        - {name: expectedRevision, in: query, required: true, schema: {type: integer, format: int64}}
+      responses:
+        '204': {description: Profile absent}
+        '409': {description: Stale revision or identity}
+  /api/v1/clusters/{cluster_id}/access/credential:
+    put:
+      tags: [Cluster]
+      summary: Save a self-contained kubeconfig as administrator
+      description: HTTPS only. Supply certificate-authority-data or explicitly set insecure-skip-tls-verify to true without CA data. Skipping verification disables server authentication.
+      operationId: putClusterCredential
+      parameters: [*accessCluster]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedClusterUID, expectedProfileID, expectedRevision, provider, credential]
+              properties:
+                expectedClusterUID: &accessUID {type: string}
+                expectedProfileID: &accessID {type: string, nullable: true}
+                expectedRevision: &accessRevision {type: integer, format: int64, minimum: 0}
+                provider: {type: string, enum: [kubernetes]}
+                credential:
+                  type: object
+                  required: [type, content]
+                  properties:
+                    type: {type: string, enum: [kubeconfig]}
+                    content: {type: string, writeOnly: true}
+      responses:
+        '201': {description: Created in relay mode}
+        '400': {description: 'Invalid request, kubeconfig or destination policy mismatch'}
+        '200': {description: Replaced without changing mode}
+        '409': {description: Stale revision or identity}
+        '422': &accessDenied {description: Target Kubernetes credentials or permissions rejected}
+        '502': &accessUnavailable {description: Target Kubernetes API unavailable or timed out}
+        '503': &accessLocalUnavailable {description: Management API or application database unavailable}
+  /api/v1/clusters/{cluster_id}/access/test:
+    post:
+      tags: [Cluster]
+      summary: Check saved Kubernetes permissions as administrator
+      operationId: testClusterAccess
+      parameters: [*accessCluster]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedClusterUID, expectedProfileID, expectedRevision]
+              properties:
+                expectedClusterUID: *accessUID
+                expectedProfileID: *accessID
+                expectedRevision: *accessRevision
+      responses:
+        '200': {description: Checks passed for the tested revision}
+        '409': {description: Missing placement or conflicting revision}
+        '422': *accessDenied
+        '502': *accessUnavailable
+        '503': *accessLocalUnavailable
+  /api/v1/clusters/{cluster_id}/access/mode:
+    put:
+      tags: [Cluster]
+      summary: Set the cluster access mode as administrator
+      operationId: setClusterAccessMode
+      parameters: [*accessCluster]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedClusterUID, expectedProfileID, expectedRevision, mode]
+              properties:
+                expectedClusterUID: *accessUID
+                expectedProfileID: *accessID
+                expectedRevision: *accessRevision
+                mode: {type: string, enum: [relay, direct]}
+      responses:
+        '200': {description: Mode applied}
+        '409': {description: Missing placement or conflicting revision}
+        '422': *accessDenied
+        '502': *accessUnavailable
+        '503': *accessLocalUnavailable
   /api/v1/clusters/{cluster_id}/cordon:
     post:
       tags: [Cluster]
@@ -293,7 +718,11 @@ paths:
     post:
       tags: [Job]
       summary: Create a Job
-      description: Create a Job resource.
+      description: >-
+        With a tenant domain pool configured, omitting domainId and domain selects the tenant's ready
+        default network, including for single-role Jobs and tenant default. If that network is not ready,
+        Jobs with at least two Ray Task templates must retry after provisioning. Other Jobs can proceed
+        without a network.
       operationId: createJob
       parameters:
         - $ref: '#/components/parameters/pretty'
@@ -319,6 +748,22 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Job'
+        '403':
+          description: >-
+            A platform administrator cannot submit a tenant Job. For a tenant user,
+            an unauthorized Domain or Node in a Task template returns FORBIDDEN
+            and identifies the resource. A usage binding must grant "schedule".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+        '409':
+          description: Placement conflict or tenant default network not ready (details.reason = tenant_domain_not_ready). No Job is created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # ─── Job Named ────────────────────────────────────────────────────
   /api/v1/rlinf.io/v1alpha1/jobs/{name}:
@@ -343,10 +788,22 @@ paths:
     put:
       tags: [Job]
       summary: Replace a Job
-      description: Replace a Job resource.
+      description: >-
+        With archive reads enabled, check the replacement spec against the snapshot tenant’s scheduling grants,
+        then create the missing Job suspended with that spec before applying the PUT.
+        Optional UID and resourceVersion must match the active Job or source snapshot.
+        A resume validates the replacement spec; a failed write does not roll back restoration.
       operationId: replaceJob
       parameters:
         - $ref: '#/components/parameters/name'
+        - name: mergeMetadata
+          in: query
+          description: >-
+            Overlay submitted label and annotation keys on the target Job. With tenancy enabled,
+            an edit that omits both network references retains the stored network or uses the
+            tenant's ready default if none is stored. Other spec fields are replaced.
+            Identity checks apply to both modes.
+          schema: { type: boolean, default: false }
         - $ref: '#/components/parameters/pretty'
         - $ref: '#/components/parameters/fieldManager'
         - $ref: '#/components/parameters/fieldValidation'
@@ -357,6 +814,8 @@ paths:
             schema:
               $ref: '#/components/schemas/Job'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '200':
           description: OK
           content:
@@ -365,11 +824,18 @@ paths:
                 $ref: '#/components/schemas/Job'
         '404':
           description: Not Found
+        '409':
+          description: Snapshot, target or placement conflict, or tenant_domain_not_ready when mergeMetadata requires the tenant default network.
+        '503':
+          description: Core archive or management API unavailable
 
     patch:
       tags: [Job]
       summary: Patch a Job
-      description: Patch a Job resource.
+      description: >-
+        With archive reads enabled, restore a missing Job suspended before patching it.
+        Optional UID and resourceVersion must match the active Job or source snapshot.
+        Editing tags or the display name alone leaves a restored Job suspended.
       operationId: patchJob
       parameters:
         - $ref: '#/components/parameters/name'
@@ -393,6 +859,8 @@ paths:
             schema:
               $ref: '#/components/schemas/JSONPatch'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '200':
           description: OK
           content:
@@ -401,16 +869,25 @@ paths:
                 $ref: '#/components/schemas/Job'
         '404':
           description: Not Found
+        '409':
+          description: Snapshot, target or placement conflict
+        '503':
+          description: Core archive or management API unavailable
 
     delete:
       tags: [Job]
       summary: Delete a Job
-      description: Delete a Job resource.
+      description: >-
+        Request deletion of the active Job. With Job archive reads enabled,
+        remove the authorized latest snapshot even if the Job is already archived.
+        Cleanup of active workloads may continue after success.
       operationId: deleteJob
       parameters:
         - $ref: '#/components/parameters/name'
         - $ref: '#/components/parameters/pretty'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '200':
           description: OK
           content:
@@ -425,6 +902,10 @@ paths:
                 $ref: '#/components/schemas/Status'
         '404':
           description: Not Found
+        '409':
+          description: Job or latest snapshot changed
+        '503':
+          description: Core archive or management API unavailable
 
   # ─── Job Start ───────────────────────────────────────────────────
   /api/v1/rlinf.io/v1alpha1/jobs/{name}/start:
@@ -432,21 +913,24 @@ paths:
       tags: [Job]
       summary: Start a Job
       description: >-
-        Unified start endpoint. If the Job is active (KCP has the CR), releases
-        the cluster-drain and node-drain stop markers on its Tasks (the explicit
-        resume action for drained Tasks) and patches spec.suspended=false
-        directly. If archived (KCP CR was removed after stop), restores the Job
-        synchronously through core from its latest saved state under the same name.
-        Restoration returns the created Job directly and does not maintain an operation record.
-        Tasks with nonempty management placement selectors must pass current-state
-        tenant, Cluster ownership/availability, Node scheduling/capability and native
-        Pod placement checks before creation. This preflight is not a scheduling reservation.
+        Starts a Job by patching spec.suspended=false and then releasing the
+        cluster-drain and node-drain stop markers on its Tasks. If archived,
+        first restores the Job suspended under the same name with a new UID.
+        For both active and restored Jobs, Gateway can retry the start patch
+        after controller-only version changes. It rechecks the same instance
+        without repeating restoration. Tasks with nonempty management selectors
+        must pass tenant, Cluster ownership/availability, Node scheduling/capability and native Pod
+        placement checks before resume. A failed start does not roll back restoration.
+        With a tenant store, current Node schedule grants are required before restore and start,
+        including for the default tenant. Missing allocation returns 403.
       operationId: startJob
       parameters:
         - $ref: '#/components/parameters/name'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '200':
-          description: Resumed active Job or synchronously restored Job
+          description: Job returned by the successful start write
           content:
             application/json:
               schema:
@@ -456,7 +940,7 @@ paths:
         '400':
           description: Unsupported saved intent
         '409':
-          description: Existing restore target, incompatible saved intent, or no eligible placement candidate
+          description: Existing restore target, incompatible saved intent, no eligible placement candidate, or unresolved start write conflict
         '503':
           description: Core archive or management API unavailable
 
@@ -468,7 +952,10 @@ paths:
       description: >-
         Queries the configured backend when from is supplied. If no backend is
         configured, no from value is supplied, or the backend query fails, the
-        handler falls back to current Pod logs.
+        handler falls back to current Pod logs. For a running Job, an empty
+        first page with no search text or continuation also falls back to
+        running Pods. In that case the requested task, pod and time window
+        restrict the main container tail (up to 1000 lines per Pod).
       operationId: readJobLogs
       parameters:
         - $ref: '#/components/parameters/name'
@@ -478,7 +965,7 @@ paths:
         - $ref: '#/components/parameters/logPod'
         - name: query
           in: query
-          description: Raw backend-specific log query.
+          description: Literal search text within the authorized Job logs.
           schema: {type: string}
         - name: cursor
           in: query
@@ -516,7 +1003,7 @@ paths:
     get:
       tags: [Job]
       summary: List Job log label values
-      description: Returns unique values for a backend log label; label defaults to pod. Returns an empty values array when no backend is configured.
+      description: Returns unique values for a backend log label. The label defaults to pod. The end defaults to the current time and the start defaults to one hour before the end. Returns an empty values array when no backend is configured.
       operationId: listJobLogLabelValues
       parameters:
         - $ref: '#/components/parameters/name'
@@ -949,6 +1436,8 @@ paths:
             schema:
               $ref: '#/components/schemas/Task'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '201':
           description: Created
           content:
@@ -1001,6 +1490,8 @@ paths:
             schema:
               $ref: '#/components/schemas/Task'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '200':
           description: OK
           content:
@@ -1038,6 +1529,8 @@ paths:
             schema:
               $ref: '#/components/schemas/JSONPatch'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '200':
           description: OK
           content:
@@ -1057,6 +1550,8 @@ paths:
         - $ref: '#/components/parameters/name'
         - $ref: '#/components/parameters/pretty'
       responses:
+        '403':
+          $ref: '#/components/responses/WorkloadForbidden'
         '200':
           description: OK
           content:
@@ -1290,8 +1785,1408 @@ paths:
         '403':
           description: Forbidden
 
+  /api/v1/tenants:
+    get:
+      tags: [Tenancy]
+      summary: List accessible tenants
+      description: >-
+        Lists tenants where the caller has an active membership granting tenant.read.
+        Deleting and deleted tenants are hidden from members. The platform operator
+        sees all tenants. The optional q parameter filters results by display name.
+      operationId: listTenants
+      parameters:
+        - in: query
+          name: q
+          schema:
+            type: string
+          description: Display name substring.
+      responses:
+        '200':
+          description: Accessible tenants
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Tenant'
+        '403':
+          description: >-
+            TENANT_REQUIRED. The subject holds no membership and no tenant can
+            be selected for it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags: [Tenancy]
+      summary: Create a tenant
+      description: >-
+        Creates a tenant together with its first Owner membership in one
+        transaction, so a tenant never exists without an owner. Only the
+        platform operator may call this route. The tenant ID is generated
+        server-side; a client-supplied id is rejected. ownerUsername is
+        required. With initialPassword, the new tenant administrator has a separate
+        account and credential even when another tenant uses the same username.
+        In full directory mode, omit initialPassword to select an existing
+        non-operator account by an unambiguous username.
+      operationId: createTenant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTenantRequest'
+      responses:
+        '201':
+          description: Tenant created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '400':
+          description: >-
+            INVALID_ARGUMENT or INVALID_REQUEST_BODY. The body is not valid
+            JSON, displayName is empty, ownerUsername is missing, or settings
+            carries a key outside the supported set.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The caller lacks the platform operator role or the requested owner is a platform operator.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: RESOURCE_NOT_FOUND. The owner username does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT. A tenant name already in use (case-insensitive) returns
+            details.reason tenant_name_taken and details.field displayName.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: >-
+            NOT_CONFIGURED. The Gateway runs without a PostgreSQL store and
+            serves only the built-in default tenant, which cannot be changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}:
+    get:
+      tags: [Tenancy]
+      summary: Read a tenant
+      description: >-
+        Reads one tenant. A non-member receives 404 with details.reason
+        "tenant_unavailable" rather than 403, so probing cannot distinguish a
+        non-member from a non-existent tenant.
+      operationId: getTenant
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      responses:
+        '200':
+          description: Tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '404':
+          description: >-
+            The tenant does not exist or is not accessible to the caller.
+            details.reason is "tenant_not_found" or "tenant_unavailable".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    patch:
+      tags: [Tenancy]
+      summary: Update the mutable tenant fields
+      description: >-
+        Updates displayName, description, and settings. An omitted field is
+        left unchanged. Pass the revision returned by a read in If-Match to
+        reject a write computed from a stale copy; without the header the write
+        is last-write-wins. A suspended tenant rejects the write.
+      operationId: updateTenant
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+        - $ref: '#/components/parameters/ifMatchRevision'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTenantRequest'
+      responses:
+        '200':
+          description: Updated tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '400':
+          description: >-
+            INVALID_ARGUMENT or INVALID_REQUEST_BODY. The body is not valid
+            JSON, If-Match is not a positive integer, or settings carries an
+            unsupported key or value.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: >-
+            The caller lacks the tenant.update capability, or the tenant is
+            suspended (TENANT_SUSPENDED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist or is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT. The stored revision no longer matches If-Match. Re-read
+            the tenant and recompute the update.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/suspend:
+    post:
+      tags: [Tenancy]
+      summary: Suspend a tenant
+      description: >-
+        Moves an Active tenant to Suspended. The tenant state, suspendPolicy,
+        reason and audit event commit in one transaction. Members retain read
+        access. Writes and workload execution return 403 TENANT_SUSPENDED.
+        Recording StopRunning does not itself stop running workloads. Repeating
+        the suspension returns 409 and leaves the policy, revision and event
+        history unchanged.
+      operationId: suspendTenant
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuspendTenantRequest'
+      responses:
+        '200':
+          description: Suspended tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '400':
+          description: >-
+            INVALID_ARGUMENT. suspendPolicy is not one of the supported values.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The caller lacks the tenant.suspend capability.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist or is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT with details.reason "invalid_transition". The tenant is
+            not Active.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/resume:
+    post:
+      tags: [Tenancy]
+      summary: Resume a suspended tenant
+      description: >-
+        Moves a Suspended tenant back to Active. The route takes no body and
+        accepts no other source state, so resuming an already Active tenant is
+        reported rather than silently accepted.
+      operationId: resumeTenant
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      responses:
+        '200':
+          description: Resumed tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '403':
+          description: The caller lacks the tenant.suspend capability.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist or is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT with details.reason "invalid_transition". The tenant is
+            not Suspended.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/overview:
+    get:
+      tags: [Tenancy]
+      summary: Read aggregated tenant statistics
+      description: >-
+        Returns membership statistics, workload counts and recent audit events.
+        Workload counts cover current Job and Workflow objects in the
+        management API, including finished objects until deletion begins.
+        An empty or missing tenant label counts only toward default. Successful
+        responses are cached for 30 seconds. Failed reads are not cached.
+      operationId: getTenantOverview
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      responses:
+        '200':
+          description: Tenant statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantOverview'
+        '403':
+          description: The caller lacks the tenant.read capability.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist or is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The database or the workload count is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/events:
+    get:
+      tags: [Tenancy]
+      summary: List tenant lifecycle events
+      description: >-
+        Lists recorded tenant lifecycle events, newest first. The event log is
+        an audit trail of completed operations and is separate from resource
+        conditions and logs.
+      operationId: listTenantEvents
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200':
+          description: Tenant events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TenantEvent'
+        '400':
+          description: >-
+            INVALID_QUERY_PARAMETER. limit is not a positive integer; it is
+            rejected rather than silently ignored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The caller lacks the tenant.read capability.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist or is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/members:
+    get:
+      tags: [Tenancy]
+      summary: List tenant members
+      description: >-
+        Lists the memberships of the tenant, including the roles of each
+        subject. Requires the member.read capability. In Tenant MVP, the first
+        administrator and other administrators share the public TenantAdmin role.
+        Filtering for TenantAdmin includes both. A TenantOwner filter is invalid.
+      operationId: listTenantMembers
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+        - name: role
+          in: query
+          description: Include only memberships holding this role.
+          schema:
+            $ref: '#/components/schemas/TenantMemberRole'
+        - name: search
+          in: query
+          description: Match the tenant-local member username or the account display name.
+          schema: {type: string}
+      responses:
+        '400':
+          description: INVALID_ARGUMENT. The role filter is not a tenant membership role.
+        '200':
+          description: Memberships of the tenant
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TenantMember'
+        '403':
+          description: The caller lacks the member.read capability.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist or is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags: [Tenancy]
+      summary: Add a member to a tenant
+      description: >-
+        Creates a membership. A repeated POST for the same member returns
+        409 and preserves their current roles. Use PATCH to change roles.
+        Granting TenantAdmin requires member.write_admin and granting
+        TenantOwner requires member.write_owner. A platform administrator
+        cannot be assigned a tenant membership.
+      operationId: addTenantMember
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantMemberRequest'
+      responses:
+        '201':
+          description: Membership created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantMember'
+        '400':
+          description: >-
+            INVALID_ARGUMENT or INVALID_REQUEST_BODY. The body is not valid
+            JSON, username is empty, or a role is not recognized.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: >-
+            The caller lacks the capability required by the requested roles, or
+            the tenant is suspended (TENANT_SUSPENDED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            The tenant is not accessible to the caller, or the username does
+            not exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT. The user is already a member of the tenant, or the
+            requested username is taken or reserved in this tenant
+            (details.reason=username_taken).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/members/{memberId}:
+    patch:
+      tags: [Tenancy]
+      summary: Replace the roles of a membership
+      description: >-
+        Replaces the role set of one membership. The roles field is the
+        complete desired set, not a delta. Pass the membership revision in
+        If-Match to reject a write computed from a stale copy. In Tenant MVP,
+        send exactly one role, TenantAdmin or Member. An active tenant
+        administrator may update their own role or another member's, including
+        the first administrator. One to five eligible administrators must
+        remain. In full tenancy mode the last active TenantOwner is protected.
+      operationId: updateTenantMember
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+        - $ref: '#/components/parameters/memberId'
+        - $ref: '#/components/parameters/ifMatchRevision'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTenantMemberRequest'
+      responses:
+        '200':
+          description: Updated membership
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantMember'
+        '400':
+          description: >-
+            INVALID_ARGUMENT or INVALID_REQUEST_BODY. The body is not valid
+            JSON, roles is empty, a role is not recognized, or If-Match is not
+            a positive integer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: >-
+            The caller lacks the capability required by the requested roles, or
+            the tenant is suspended (TENANT_SUSPENDED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            The tenant is not accessible to the caller, or the membership does
+            not belong to this tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT. The stored membership changed since authorization or the
+            supplied If-Match revision is stale. Re-read before retrying.
+            In Tenant MVP, removing the last eligible administrator returns
+            details.reason last_admin and promotion above five returns
+            admin_limit. In full tenancy mode, removing the last active
+            TenantOwner returns last_owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags: [Tenancy]
+      summary: Remove a member from a tenant
+      description: >-
+        Removes the membership at the revision used to authorize the deletion.
+        To remove the last active TenantOwner, transfer ownership first.
+      operationId: deleteTenantMember
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+        - $ref: '#/components/parameters/memberId'
+      responses:
+        '204':
+          description: Membership removed
+        '403':
+          description: >-
+            The caller lacks the capability required to revoke the member's
+            roles, or the tenant is suspended (TENANT_SUSPENDED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            The tenant is not accessible to the caller, or the membership does
+            not belong to this tenant. A repeated call answers 404.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT. The membership changed since authorization. Re-read
+            before retrying. Removing the last active TenantOwner also returns
+            409 with details.reason "last_owner".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/owner:
+    post:
+      tags: [Tenancy]
+      summary: Transfer tenant ownership
+      description: >-
+        Makes the named user the tenant's owner and demotes the other active
+        TenantOwners to TenantAdmin in one transaction. Failure rolls back the
+        entire transfer.
+      operationId: transferTenantOwner
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferTenantOwnerRequest'
+      responses:
+        '200':
+          description: The promoted membership
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantMember'
+        '400':
+          description: >-
+            INVALID_ARGUMENT or INVALID_REQUEST_BODY. The body is not valid
+            JSON or username is empty.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: >-
+            The caller lacks member.write_owner, the named user is a platform
+            operator, or the tenant is suspended (TENANT_SUSPENDED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            The tenant is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: CONFLICT. A concurrent membership change was observed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/users:
+    post:
+      tags: [Tenancy]
+      summary: Create a local directory account as a platform administrator
+      operationId: createDirectoryUser
+      security:
+        - bearerAuth: []
+      description: >-
+        Requires a provider with user administration enabled. The database provider
+        creates an ordinary account and its credential atomically. It grants no
+        memberships. Tenant MVP does not register this route. Provision a member with an initial password instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDirectoryUser'
+      responses:
+        '201':
+          description: The created account without credential material.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirectoryUser'
+        '400':
+          description: INVALID_REQUEST_BODY for malformed JSON or RESOURCE_INVALID for username or password policy violations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: UNAUTHORIZED. A valid session is required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: FORBIDDEN. Only a platform administrator can manage accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: RESOURCE_ALREADY_EXISTS. The username is reserved or already in use.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: INTERNAL_ERROR. The account operation failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The provider does not implement user administration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: UPSTREAM_UNAVAILABLE. The user store is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/users/{username}:
+    delete:
+      tags: [Tenancy]
+      summary: Delete a local directory account as a platform administrator
+      operationId: deleteDirectoryUser
+      security:
+        - bearerAuth: []
+      description: >-
+        Requires a provider with user administration enabled. The database provider
+        retains the directory ID and username for history and removes the credential.
+        Tenant MVP does not register this route. In other modes, transfer ownership and remove active memberships first.
+      parameters:
+        - in: path
+          name: username
+          required: true
+          description: Global directory username. A membership alias alone cannot select an account.
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Account marked deleted and credential removed.
+        '401':
+          description: UNAUTHORIZED. A valid session is required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: FORBIDDEN. The caller lacks the platform administrator role or the target is a reserved account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: RESOURCE_NOT_FOUND. No active directory account has this username.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: RESOURCE_CONFLICT. The account has active memberships or the username identifies multiple active accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: INTERNAL_ERROR. The account operation failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The provider does not implement user administration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: UPSTREAM_UNAVAILABLE. The user store is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/users/me:
+    get:
+      tags: [Tenancy]
+      summary: Read the signed-in account and its visible memberships
+      operationId: getOwnAccount
+      responses:
+        '200':
+          description: A tenant-bound session returns only its selected membership.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    description: Immutable account ID.
+                  username:
+                    type: string
+                    description: Globally unique directory username.
+                  tenantUsername:
+                    type: string
+                    description: Local login name of the bound membership, when available.
+                  defaultTenantId:
+                    type: string
+                    description: Explicit default tenant for an unbound session with an active membership in a selectable tenant.
+                  usernameChangedAt:
+                    type: string
+                    format: date-time
+                  tenants:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          description: Tenant ID.
+                        username:
+                          type: string
+                          description: Login and display name of this membership, when available.
+                        displayName:
+                          type: string
+                        roles:
+                          type: array
+                          items:
+                            type: string
+                        capabilities:
+                          type: array
+                          items:
+                            type: string
+        '503':
+          description: Tenant preference store is unavailable
+    patch:
+      summary: Rename the signed-in local account
+      description: >-
+        A tenant-bound member renames only that membership. An unbound member
+        may select an active membership with X-RLark-Tenant. Without a selection
+        an unbound session renames its global directory account. The seven-day
+        cooldown is shared by all name changes on the account.
+      operationId: renameOwnAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username]
+              properties:
+                username:
+                  type: string
+      responses:
+        '200':
+          description: Login name saved
+        '409':
+          description: Name in use or a name change within the last seven days
+
+  /api/v1/users/me/password:
+    patch:
+      tags: [Tenancy]
+      summary: Change the own password
+      description: >-
+        Replaces the authenticated user's password after verifying the current
+        one. The must-change-password restriction is cleared and a fresh
+        unrestricted token is issued in the response body and as a cookie, so
+        the caller leaves the restricted context without a second login.
+      operationId: changeOwnPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '200':
+          description: Password changed and a fresh access token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  token:
+                    type: string
+                    description: Fresh unrestricted access token.
+        '400':
+          description: >-
+            INVALID_ARGUMENT or INVALID_REQUEST_BODY. The body is not valid
+            JSON, oldPassword is missing, or newPassword does not satisfy the
+            password policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: FORBIDDEN. oldPassword does not match.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: RESOURCE_NOT_FOUND. The authenticated user has no stored record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/users/me/default-tenant:
+    put:
+      tags: [Tenancy]
+      summary: Set the own default tenant
+      description: >-
+        Records which tenant the caller is placed in when a request carries no
+        X-RLark-Tenant header. The preference is a durable selection, not a
+        grant: the caller must already be able to read the tenant, and the
+        preference is ignored once the membership ends.
+      operationId: setOwnDefaultTenant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DefaultTenantRequest'
+      responses:
+        '200':
+          description: Default tenant recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  defaultTenantId:
+                    type: string
+        '400':
+          description: INVALID_ARGUMENT. tenantId is missing or empty.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The caller lacks the tenant.read capability in the tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist or is not accessible to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/users/by-id/{userId}/reset-password:
+    post:
+      tags: [Tenancy]
+      summary: Reset a user password by immutable user ID
+      description: >-
+        Replaces the user's password with a generated one-time password and
+        marks the account as must-change-password. Only the platform operator
+        may call this route. The temporary password is returned once and is not
+        recoverable afterwards; a lost response requires another reset.
+      operationId: resetUserPasswordById
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          description: Account ID from the users directory or subjectId from the target tenant membership.
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/PasswordResetIssued'
+        '403':
+          description: The caller is not the platform operator.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: RESOURCE_NOT_FOUND. The user ID does not identify an active account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/users/{username}/reset-password:
+    post:
+      tags: [Tenancy]
+      summary: Reset a user password
+      description: >-
+        Replaces the user's password with a generated one-time password and
+        marks the account as must-change-password. Only the platform operator
+        may call this route. The temporary password is returned once and is not
+        recoverable afterwards; a lost response requires another reset.
+      operationId: resetUserPassword
+      parameters:
+        - $ref: '#/components/parameters/username'
+      responses:
+        '200':
+          $ref: '#/components/responses/PasswordResetIssued'
+        '403':
+          description: The caller is not the platform operator.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: RESOURCE_NOT_FOUND. No active directory account matches this username. A tenant-local alias alone cannot select an account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The name matches multiple accounts across directory and membership names. Use the immutable account ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/usage-bindings:
+    get:
+      tags: [Tenancy]
+      summary: List tenant usage bindings
+      description: >-
+        Lists the infrastructure resources allocated to the tenant. Readable by
+        any subject holding the tenant.read capability in the tenant; the
+        platform operator may read any tenant.
+      operationId: listTenantUsageBindings
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      responses:
+        '200':
+          description: Usage bindings of the tenant
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/UsageBinding'
+        '403':
+          description: The subject is not a member of the tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            The tenant does not exist, or the tenant requested through
+            X-RLark-Tenant could not be resolved. In the latter case
+            details.reason is "tenant_unavailable".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: >-
+            NOT_CONFIGURED. The Gateway runs without a PostgreSQL store, so
+            usage bindings are not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            SERVICE_UNAVAILABLE. The PostgreSQL store is configured but
+            currently unreachable; the request is rejected rather than served
+            from an unknown tenancy state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags: [Tenancy]
+      summary: Allocate an infrastructure resource to a tenant
+      description: >-
+        Creates a usage binding. Allocation is a platform decision: only the
+        platform operator may call this route. An exclusive binding for a
+        resource succeeds for at most one tenant at a time; a competing request
+        is rejected with CONFLICT. A shared binding is not limited that way.
+      operationId: createTenantUsageBinding
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UsageBindingRequest'
+      responses:
+        '201':
+          description: Binding created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageBinding'
+        '400':
+          description: >-
+            The body is not valid JSON, or a field is rejected. details.field
+            names the rejected field.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: >-
+            The caller is not the platform operator, or is not a member of the
+            tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The tenant does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFLICT. The resource already has an exclusive binding to another
+            tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/tenants/{id}/usage-bindings/{bindingId}:
+    delete:
+      tags: [Tenancy]
+      summary: Release a tenant usage binding
+      description: >-
+        Releases the binding and makes the resource allocatable again. Only the
+        platform operator may call this route, and only through the route of the
+        tenant that holds the binding. For Nodes, Gateway checks current Pod and
+        Task observations and pending Task reservations under the allocation
+        lock shared with allocation-backed dispatch. A repeated call returns 404. If a response
+        is lost, read the binding list again.
+      operationId: deleteTenantUsageBinding
+      parameters:
+        - $ref: '#/components/parameters/tenantId'
+        - $ref: '#/components/parameters/usageBindingId'
+      responses:
+        '204':
+          description: Binding released
+        '409':
+          description: >-
+            A nonterminal worker or Task occupies or reserves the Node. The
+            binding is retained. The response includes details.reason=node_in_use
+            and details.node. Retry after the workload has released the Node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: >-
+            The caller is not the platform operator, or is not a member of the
+            tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            The tenant does not exist, or the binding does not belong to this
+            tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: NOT_CONFIGURED. The Gateway runs without a PostgreSQL store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE. The PostgreSQL store is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
 components:
+  responses:
+    PasswordResetIssued:
+      description: Temporary password issued
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              temporaryPassword:
+                type: string
+                description: One-time password, returned only in this response.
+              mustChangePassword:
+                type: boolean
+    WorkloadForbidden:
+      description: The caller lacks permission for this workload operation. A platform administrator receives FORBIDDEN even when a tenant is selected.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
   parameters:
+    sshKeyTenant:
+      in: header
+      name: X-RLark-Tenant
+      description: Selected tenant. A member can use their resolved current tenant. A platform operator must select one explicitly.
+      schema: {type: string}
+    tenantId:
+      name: id
+      in: path
+      required: true
+      description: Tenant ID ("te-" + 16 lowercase hex characters, or "default").
+      schema:
+        type: string
+
+    usageBindingId:
+      name: bindingId
+      in: path
+      required: true
+      description: Usage binding ID.
+      schema:
+        type: string
+
     name:
       name: name
       in: path
@@ -1412,7 +3307,110 @@ components:
       schema:
         type: string
 
+    ifMatchRevision:
+      name: If-Match
+      in: header
+      required: false
+      description: >-
+        Optimistic concurrency guard. Send the tenant revision last read (for
+        example "7" or a quoted "7"). When the stored revision differs, the
+        write is rejected with 409 CONFLICT. Omitting the header keeps the
+        last-write-wins behaviour.
+      schema:
+        type: string
+
+    memberId:
+      name: memberId
+      in: path
+      required: true
+      description: Membership ID ("mb-" plus 16 lowercase hex characters).
+      schema:
+        type: string
+
+    username:
+      name: username
+      in: path
+      required: true
+      description: Login name of the user account.
+      schema:
+        type: string
+
   schemas:
+    SSHKeyRecord:
+      allOf:
+        - {$ref: '#/components/schemas/SSHDirectoryEntry'}
+        - type: object
+          required: [status]
+          properties:
+            notes: {type: string}
+            status:
+              type: object
+              readOnly: true
+              required: [fingerprint, keyType]
+              properties:
+                fingerprint: {type: string, description: OpenSSH SHA256 fingerprint}
+                keyType: {type: string}
+                lastAuthenticatedAt: {type: string, format: date-time, description: Last successful bastion authentication visible to the owner}
+                lastAuthenticatedIP: {type: string, description: Source IP observed by Server and visible to the owner}
+    SSHDirectoryEntry:
+      type: object
+      required: [id, ownerId, name, user, public_key, added_at, loginName]
+      properties:
+        loginName: {type: string, description: Opaque login without the tenant suffix}
+        name: {type: string}
+        ownerId: {type: string, description: Stable account ID for personal keys}
+        user: {type: string, deprecated: true, description: Compatibility key label}
+        public_key: {type: string}
+        added_at: {type: string, format: date-time}
+        id: {type: string, description: Stable key ID}
+    CreateNodeServiceClusterRequest:
+      type: object
+      additionalProperties: false
+      required: [cluster_id, tenant_id]
+      properties:
+        cluster_id:
+          type: string
+          minLength: 1
+          maxLength: 57
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          description: Logical client_id; produces the rlark-<cluster_id> scope.
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 63
+          description: Explicit nonempty Kubernetes label value; no implicit default in this Gateway workflow.
+    SignNodeServiceCertificateRequest:
+      type: object
+      additionalProperties: false
+      required: [cluster_id, cluster_uid, tenant_id, node_id, runtime]
+      properties:
+        cluster_id:
+          type: string
+          minLength: 1
+          maxLength: 57
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+        cluster_uid: {type: string, minLength: 1}
+        tenant_id: {type: string, minLength: 1, maxLength: 63}
+        node_id:
+          type: string
+          minLength: 1
+          maxLength: 253
+          description: Stable business ID with no leading or trailing whitespace, not hostname or IP.
+        runtime: {type: string, enum: [Docker, Raw]}
+    SignNodeServiceCertificateResponse:
+      type: object
+      required: [cluster_id, cluster_uid, tenant_id, node_id, runtime, ca_cert, node_cert, node_key, server_addr, serial_number]
+      properties:
+        cluster_id: {type: string}
+        cluster_uid: {type: string}
+        tenant_id: {type: string}
+        node_id: {type: string}
+        runtime: {type: string, enum: [Docker, Raw]}
+        ca_cert: {type: string, description: Trust CA PEM from the configured control plane.}
+        node_cert: {type: string, description: Validated node-service certificate PEM with no namespace-wide Agent permissions.}
+        node_key: {type: string, description: Sensitive Server-generated private key PEM delivered only in this response.}
+        server_addr: {type: string, description: Configured Server HTTPS origin, not caller input.}
+        serial_number: {type: string}
     LogEntry:
       type: object
       additionalProperties: true
@@ -1676,8 +3674,21 @@ components:
       type: object
       required: [id, name, type, region, location, phase, totalNodes, onlineNodes, offlineNodes, cloudNodes, embodiedNodes, robots, gpuModels, robotModels, cpuUsage, gpuUsage, robotUsage, runningJobs, description]
       properties:
-        id: {type: string}
+        id: {type: string, description: Management Cluster metadata.name; not necessarily the signing client_id.}
+        uid: {type: string, description: Management Cluster object-instance identity; not a business Cluster ID.}
+        resourceVersion: {type: string, description: Opaque management API version of the Cluster snapshot.}
+        tenantId: {type: string, description: Owning tenant; absent legacy labels resolve to default independently of namespace.}
         agentNamespace: {type: string, description: Authoritative namespace containing this Cluster's management Nodes.}
+        clientId:
+          type: string
+          pattern: '^[a-z0-9]([a-z0-9-]{0,55}[a-z0-9])?$'
+          maxLength: 57
+          description: >-
+            Logical signing client_id derived from the validated canonical
+            rlark-<client_id> agentNamespace. Omitted when the identity is not
+            canonical or an Agent namespace conflict is reported. Never derive
+            this value from metadata.name (id); id remains the Cluster CR name
+            used for cluster routes.
         managementMode:
           type: string
           enum: [ClusterAgent, NodeOnly]
@@ -1843,6 +3854,46 @@ components:
           type: string
           description: Type of condition in CamelCase or in foo.example.com/CamelCase.
 
+    CreateDirectoryUser:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          pattern: '^[A-Za-z][A-Za-z0-9_]{0,30}$'
+          description: Start with a letter. The names admin and user are reserved.
+        displayName:
+          type: string
+          description: Defaults to the username when omitted or empty.
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 8
+          maxLength: 20
+          pattern: '^[A-Za-z0-9.~!@#$%^&*_+=-]+$'
+          description: Use at least three classes among uppercase letters, lowercase letters, digits and the special characters in the pattern.
+
+    DirectoryUser:
+      type: object
+      required: [id, username, displayName, role, tenantIDs]
+      properties:
+        id:
+          type: string
+          description: Immutable account identifier.
+        username:
+          type: string
+        displayName:
+          type: string
+        role:
+          type: string
+          enum: [user, admin]
+        tenantIDs:
+          type: array
+          items:
+            type: string
+          description: Active user memberships. An ordinary standalone account without tenancy tables receives the default workspace.
+
     ErrorResponse:
       type: object
       description: >-
@@ -1990,6 +4041,12 @@ components:
     JobSpec:
       type: object
       properties:
+        domainId:
+          type: string
+          description: Stable Domain ID. On creation the Gateway resolves this ID to a Domain and fills domain for legacy readers. An unknown ID is rejected.
+        domain:
+          type: string
+          description: Kubernetes lookup name for legacy clients. When both fields are supplied on creation, domainId takes precedence and disagreement produces a Warning response header.
         tasks:
           type: array
           items:
@@ -2403,3 +4460,339 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DataPlaneNodeSummary'
+
+    UsageBinding:
+      type: object
+      description: >-
+        Allocation of a single infrastructure resource to one tenant. Business
+        resources are isolated by their tenant label and never carry a binding.
+      properties:
+        id:
+          type: string
+          description: Binding ID.
+        resourceKind:
+          type: string
+          enum: [Domain, Node, Device]
+        resourceName:
+          type: string
+          description: Name of the bound infrastructure resource.
+        tenantId:
+          type: string
+          description: Tenant that holds the binding.
+        bindingType:
+          type: string
+          enum: [exclusive, shared]
+          description: >-
+            An exclusive binding reserves the resource for one tenant; a shared
+            binding may coexist with other bindings of the same resource.
+        allowedOperations:
+          type: array
+          items:
+            type: string
+            enum: [use, schedule]
+          description: >-
+            Operations the binding grants. An empty array grants visibility
+            only; "schedule" is required before a Job may place a Task on the
+            resource.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Expiry of a shared binding; never set on an exclusive binding.
+        createdBy:
+          type: string
+          description: Stable subject ID of the operator that created the binding.
+        createdAt:
+          type: string
+          format: date-time
+
+    UsageBindingRequest:
+      type: object
+      required: [resourceKind, resourceName]
+      properties:
+        resourceKind:
+          type: string
+          enum: [Domain, Node, Device]
+        resourceName:
+          type: string
+        bindingType:
+          type: string
+          enum: [exclusive, shared]
+          description: Defaults to shared when omitted.
+        allowedOperations:
+          type: array
+          items:
+            type: string
+            enum: [use, schedule]
+        expiresAt:
+          type: string
+          format: date-time
+          description: RFC 3339 timestamp. Rejected with 400 when it is not parseable.
+
+    Tenant:
+      type: object
+      description: >-
+        A business tenant identified by an immutable server-assigned ID.
+        Data-plane namespace placement follows deployment configuration.
+        Creating a tenant does not provision a dedicated Kubernetes namespace.
+      properties:
+        id:
+          type: string
+          description: Immutable tenant ID ("te-" plus 16 lowercase hex characters, or "default").
+        displayName:
+          type: string
+          description: Human readable name, unique among live tenants.
+        name:
+          type: string
+          readOnly: true
+          description: Deprecated read-only alias of displayName, kept for one release.
+        description:
+          type: string
+        status:
+          type: string
+          enum: [Active, Suspended, Deleting, Deleted]
+          description: >-
+            Lifecycle state. Deleting and Deleted are defined by the model but
+            no supported API drives them, so a tenant cannot be deleted over
+            REST.
+        statusReason:
+          type: string
+        settings:
+          type: object
+          additionalProperties: true
+          description: >-
+            Closed whitelist of keys; unknown keys are rejected with 400 rather
+            than ignored. Allowed keys are defaultDomain, defaultRuntime,
+            defaultLabels, defaultImageRegistryID, terminalStateRetentionDays
+            and suspendPolicy.
+        createdBy:
+          type: string
+          description: Stable subject ID of the creating operator.
+        parentId:
+          type: string
+          description: Reserved for a later organization-hierarchy phase.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        revision:
+          type: integer
+          format: int64
+          description: Monotonic revision, usable as the If-Match value of a later write.
+        namespace:
+          type: string
+          description: Default placement namespace when configured. Several tenants may share a namespace.
+        clusterNamespaces:
+          type: object
+          additionalProperties:
+            type: string
+          description: Per-cluster namespace override, keyed by cluster ID.
+
+    TenantMemberRole:
+      type: string
+      enum: [TenantOwner, TenantAdmin, Member, Viewer]
+
+    TenantMember:
+      type: object
+      description: One membership binding a user to a tenant with built-in roles.
+      properties:
+        roleEligible:
+          type: boolean
+          readOnly: true
+          description: Optional Tenant MVP list field. True for an active local account with an active user membership that can hold an administrator role.
+        id:
+          type: string
+          description: Membership ID ("mb-" plus 16 lowercase hex characters).
+        tenantId:
+          type: string
+        subjectId:
+          type: string
+          description: Stable subject ID of the member.
+        username:
+          type: string
+          description: Tenant-local login and display name, unique within this tenant.
+        subjectType:
+          type: string
+          enum: [User, ServiceAccount]
+          description: Only User is supported in this release.
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/TenantMemberRole'
+        status:
+          type: string
+          enum: [Active, Invited, Suspended]
+          description: Always Active; removing a member deletes the row.
+        joinedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          description: Reserved for a later expiring-membership phase.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        revision:
+          type: integer
+          format: int64
+
+    TenantEvent:
+      type: object
+      description: An append-only audit event of a tenant.
+      properties:
+        id:
+          type: integer
+          format: int64
+        tenantId:
+          type: string
+        type:
+          type: string
+          description: Event type, for example tenant.created or member.added.
+        actor:
+          type: string
+          description: Stable subject ID of the acting identity.
+        payload:
+          type: object
+          additionalProperties: true
+          description: Event-specific JSON payload.
+        occurredAt:
+          type: string
+          format: date-time
+
+    TenantOverview:
+      type: object
+      description: >-
+        Aggregated tenant statistics. Served from a short-lived cache, so
+        observedAt can lag the current state by up to the cache TTL.
+      properties:
+        total:
+          type: integer
+          description: Number of active memberships.
+        byRole:
+          type: object
+          additionalProperties:
+            type: integer
+          description: Membership count keyed by role name.
+        jobs:
+          type: integer
+          description: Jobs owned by the tenant in the management API whose deletion has not begun.
+        workflows:
+          type: integer
+          description: Workflows owned by the tenant in the management API whose deletion has not begun.
+        recentEvents:
+          type: array
+          items:
+            $ref: '#/components/schemas/TenantEvent'
+        observedAt:
+          type: string
+          format: date-time
+
+    CreateTenantRequest:
+      type: object
+      required: [displayName, ownerUsername]
+      properties:
+        displayName:
+          type: string
+          description: Must be unique among live tenants.
+        description:
+          type: string
+          maxLength: 200
+        settings:
+          type: object
+          additionalProperties: true
+          description: Same closed whitelist as the Tenant settings field.
+        ownerUsername:
+          type: string
+          description: >-
+            Tenant-local name of the first Owner. When initialPassword is omitted, select an existing non-operator account by an unambiguous name.
+        initialPassword:
+          allOf:
+            - $ref: '#/components/schemas/NewLocalPassword'
+          description: Provision a new local account with an initial password that grants normal access on first sign-in.
+
+    UpdateTenantRequest:
+      type: object
+      description: Partial update; omitted fields keep their stored value.
+      properties:
+        displayName:
+          type: string
+        description:
+          type: string
+          maxLength: 200
+        settings:
+          type: object
+          additionalProperties: true
+
+    SuspendTenantRequest:
+      type: object
+      properties:
+        suspendPolicy:
+          type: string
+          enum: [LetRunningFinish, StopRunning]
+          description: Defaults to LetRunningFinish when omitted.
+        reason:
+          type: string
+          description: Recorded on the tenant as statusReason.
+
+    TenantMemberRequest:
+      type: object
+      required: [username, roles]
+      properties:
+        initialPassword:
+          allOf:
+            - $ref: '#/components/schemas/NewLocalPassword'
+          description: Provision a new member account with an initial password that grants normal access on first sign-in.
+        username:
+          type: string
+          description: Login and display name in the target tenant when provisioning an account.
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/TenantMemberRole'
+
+    UpdateTenantMemberRequest:
+      type: object
+      required: [roles]
+      properties:
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/TenantMemberRole'
+
+    TransferTenantOwnerRequest:
+      type: object
+      required: [username]
+      properties:
+        username:
+          type: string
+          description: Existing non-operator user that becomes the new Owner.
+
+    NewLocalPassword:
+      type: string
+      writeOnly: true
+      minLength: 8
+      maxLength: 20
+      pattern: '^[A-Za-z0-9.~!@#$%^&*_+=-]+$'
+      description: A new local password must contain at least three of uppercase ASCII letters, lowercase ASCII letters, digits and the allowed symbols.
+
+    ChangePasswordRequest:
+      type: object
+      required: [oldPassword, newPassword]
+      properties:
+        oldPassword:
+          type: string
+        newPassword:
+          $ref: '#/components/schemas/NewLocalPassword'
+
+    DefaultTenantRequest:
+      type: object
+      required: [tenantId]
+      properties:
+        tenantId:
+          type: string
+          description: Tenant the caller can already access; recorded as a preference.

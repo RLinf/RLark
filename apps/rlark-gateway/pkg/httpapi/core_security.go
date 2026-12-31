@@ -30,6 +30,10 @@ func (g *Gateway) forwardCoreSecurity(c *gin.Context, path string, body any) {
 	g.coreSecurityError(c, status)
 }
 func (g *Gateway) callCoreSecurity(ctx context.Context, method, path string, query url.Values, body any) ([]byte, int, error) {
+	return g.callVersionedCoreSecurity(ctx, method, path, query, body, "")
+}
+
+func (g *Gateway) callVersionedCoreSecurity(ctx context.Context, method, path string, query url.Values, body any, version string) ([]byte, int, error) {
 	if g.serverTransport == nil {
 		return nil, 0, fmt.Errorf("core transport unavailable")
 	}
@@ -49,6 +53,9 @@ func (g *Gateway) callCoreSecurity(ctx context.Context, method, path string, que
 	req, err := http.NewRequestWithContext(ctx, method, base.String(), bytes.NewReader(payload))
 	if err != nil {
 		return nil, 0, err
+	}
+	if version != "" {
+		req.Header.Set("If-Match", version)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	telemetry.InjectTraceContext(ctx, req)

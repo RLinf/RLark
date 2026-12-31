@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 // TestServeHTTP_Allow verifies that a POST with a valid AdmissionReview is
@@ -145,7 +147,7 @@ func TestNewServer_Validation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := NewServer(tt.cfg); err == nil {
+			if _, err := NewServer(context.Background(), tt.cfg); err == nil {
 				t.Fatalf("expected error mentioning %q, got nil", tt.want)
 			}
 		})
@@ -170,13 +172,18 @@ func TestNewServer_FullCAFlow(t *testing.T) {
 		}),
 		DNSNames: []string{"localhost"},
 	}
-	s, err := NewServer(cfg)
+	s, err := NewServer(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	if s.servingCert == nil || len(s.servingCert.certPEM) == 0 {
 		t.Fatal("serving cert not generated")
 	}
+
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(s.Stop)
 
 	// The webhook's caBundle must now carry our CA cert.
 	got, _ := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().
@@ -257,3 +264,42 @@ func newEmptyWebhookConfig(name string) *admissionregistrationv1.MutatingWebhook
 
 // ptr returns a pointer to s; used to take the address of a PatchType literal.
 func ptr(s string) *string { return &s }
+
+func TestStartRetryPreservesCAAfterPartialPatch(t *testing.T) {
+	cs := fake.NewSimpleClientset(newEmptyWebhookConfig("wh"))
+	cfg := ServerConfig{Addr: "127.0.0.1:0", Path: "/mutate", WebhookName: "wh", Clientset: cs, Handler: HandlerFunc(func(context.Context, *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
+		return &admissionv1.AdmissionResponse{Allowed: true}
+	})}
+	s, err := NewServer(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	cs.PrependReactor("patch", "mutatingwebhookconfigurations", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls != 1 {
+			return false, nil, nil
+		}
+		obj, err := cs.Tracker().Get(admissionregistrationv1.SchemeGroupVersion.WithResource("mutatingwebhookconfigurations"), "", "wh")
+		if err != nil {
+			return true, nil, err
+		}
+		wh := obj.(*admissionregistrationv1.MutatingWebhookConfiguration)
+		wh.Webhooks[0].ClientConfig.CABundle = s.ca.certPEM()
+		if err := cs.Tracker().Update(admissionregistrationv1.SchemeGroupVersion.WithResource("mutatingwebhookconfigurations"), wh, ""); err != nil {
+			return true, nil, err
+		}
+		return true, nil, fmt.Errorf("response lost after successful patch")
+	})
+	if err := s.Start(context.Background()); err == nil {
+		t.Fatal("expected first patch error")
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Stop)
+	wh, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.Background(), "wh", metav1.GetOptions{})
+	if err != nil || !bytes.Equal(wh.Webhooks[0].ClientConfig.CABundle, s.ca.certPEM()) {
+		t.Fatal("partial patch retry changed the CA")
+	}
+}

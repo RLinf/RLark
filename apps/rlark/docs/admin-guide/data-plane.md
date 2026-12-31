@@ -2,7 +2,7 @@
 
 ## Overview
 
-Onboarding a Kubernetes data plane requires an Agent certificate and a `DeployConfig` for `rlarkadm`. The current admin form signs certificates; it does not ask for a cluster type or region and does not generate a shell installation command.
+Onboarding a Kubernetes data plane requires a Cluster, an Agent certificate and a `DeployConfig` for `rlarkadm`. Cluster creation only declares an empty scope; it does not issue credentials or load deployment defaults. Credential issuance is an explicit action in Access management, separate from connection observation.
 
 `rlarkadm` still installs separate cluster/node workloads with canonical `--agent-type=kubernetes`; node startup responsibility defaults to external. A manual Agent startup file is a different schema, not this DeployConfig. For local embedded composition and startup-only validation/diagnostics, see the [Agent guide](agent.md) and [configuration reference](../reference/configuration.md#agent-startup-file-and-validation). managed deployment and Docker/Raw execution remain unsupported.
 
@@ -11,9 +11,14 @@ Onboarding a Kubernetes data plane requires an Agent certificate and a `DeployCo
 ### Step 1: Sign the Cluster Certificate
 
 1. Sign in to the administrator console at `http://<host>:5173/admin`.
-2. Open **Cluster Management** → **Create Cluster**.
-3. Enter the cluster ID, for example `my-cluster-01`: 1–57 lowercase letters, digits or hyphens, starting and ending with a letter or digit.
-4. Choose **Sign Certificate**.
+2. Open the cluster list in **Cluster Management**, then choose **Create Cluster**.
+3. In the floating dialog, select **Cluster-wide access (Kubernetes)** and enter
+   a cluster ID, for example `my-cluster-01`: 1–57 lowercase letters, digits or hyphens,
+   starting and ending with a letter or digit.
+4. Choose **Create cluster**, then open the created cluster. No credential is issued.
+5. In **Access management**, choose **Add credential**, confirm the read-only cluster ID,
+   then choose **Issue deployment text**. Save the masked YAML using its copy or reveal
+   controls before closing. Deployment-default failures affect signing, not creation.
 
 This value is the Agent's certificate identity, not a free-form display name. Both unified Agent and
 NodeOnly creation validate it; the backend also rejects invalid IDs before signing. See the
@@ -25,9 +30,12 @@ certificate or rely on automatic case conversion.
 
 ![Create Cluster](../images/ui/admin-create-cluster.jpg)
 
-After signing, the page displays the cluster name, Server address, and a complete deploy YAML. It also adds the name to **Signed Clusters**, where the YAML can be opened and copied again.
+Issuance does not confirm connection. In an existing cluster's **Access management**
+table, use **View material** on its saved Cluster Agent record to reopen deployment
+YAML. Credential record and lifecycle limitations are described in
+[node service access](node-service-access.md).
 
-Administrators can set the generated YAML defaults under **System Configuration > Deployment**. These settings follow the `rlarkadm` `DeployConfig` structure. The configured control-plane and SSH addresses override generated values; TLS verification, kubeconfig, Agent image, shared RLark image, image pull policy, image pull Secrets, and containerd socket are also applied when present. Existing signed-cluster entries use the current defaults whenever their YAML is opened.
+Administrators can set the generated YAML defaults under **System Configuration > Deployment**. These settings follow the `rlarkadm` `DeployConfig` structure. The configured control-plane and SSH addresses override generated values; TLS verification, kubeconfig, Agent image, shared RLark image, image pull policy, image pull Secrets, and containerd socket are also applied when present. Existing saved Cluster Agent records use the current defaults whenever their YAML is opened.
 
 !!! warning "Protect the YAML"
     The displayed `agent-key` is a private key. Store the copied YAML securely and never reuse it for another cluster.
@@ -109,6 +117,7 @@ Create a small Job from the platform console, choose the onboarded cluster for i
 
 | Symptom | Check |
 |---------|-------|
+| Worker WebTerminal reports that the Cluster Agent disconnected | Check the Cluster Agent Deployment and its tunnel to Server. The Cluster Agent service account needs `create` on `pods/exec` in the workload namespace. Reopen the terminal after the tunnel recovers. |
 | Agent not connecting | Server address, CA/Agent certificate pair, outbound connectivity |
 | Cluster shows offline | Agent deployment logs and certificate validity |
 | Nodes not appearing | Agent mode, local RBAC, and node-controller logs |

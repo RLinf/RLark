@@ -25,7 +25,7 @@ test("node management select all only targets the current page", () => {
 
   assert.match(browserSource, /const pagedKeys = pagedNodes\.map\(nodeKey\)/);
   assert.match(browserSource, /pagedKeys\.forEach/);
-  assert.match(browserSource, /onSelectFiltered\?\.\(pagedKeys\)/);
+  assert.match(browserSource, /onSelectFiltered\(pagedKeys\)/);
   assert.doesNotMatch(
     browserSource,
     /const filteredKeys = filteredNodes\.map\(nodeKey\)/,

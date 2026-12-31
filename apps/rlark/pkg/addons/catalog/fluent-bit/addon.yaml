@@ -1,10 +1,10 @@
 name: fluent-bit
 displayName: Fluent Bit 日志采集
 category: logging
-version: v0.1.0
+version: v0.2.0
 description: |
-  部署 Fluent Bit DaemonSet，采集集群内 Pod 的 stdout/stderr 日志并写入外部日志后端。
-  日志会自动带上 cluster_id / job / task / pod / namespace 等标签，便于在 rlark 平台或后端控制台查询。
+  部署 Fluent Bit DaemonSet，采集 rlark-system 和租户任务 Pod 的 stdout/stderr 日志并写入外部日志后端。
+  日志会自动带上 cluster_id / tenant / job / task / pod / namespace 等标签，便于在 rlark 平台或后端控制台查询。
   目前支持阿里云 SLS，后续会扩展到 Loki / Elasticsearch 等后端。
 icon: file-text
 

@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
+import { getGPUResourceKey } from "../dist/test/utils/nodeResources.js";
+import { managementValue } from "../dist/test/utils/nodeMetadata.js";
+import * as nodeState from "../dist/test/utils/nodeState.js";
+import { nodeAvailabilityState } from "../dist/test/utils/nodeState.js";
+import { availableResource } from "../dist/test/utils/resourceAvailability.js";
+import { parseNodeSelectorStr, selectorToStr } from "../dist/test/utils/job.js";
 import { generateJobCRD } from "../dist/test/utils/job.js";
 import { crdToJob } from "../dist/test/utils/crd.js";
 
@@ -10,23 +21,194 @@ const pickerSource = await readFile(
 );
 
 test("lists nodes without discovered device resources", () => {
-  assert.match(pickerSource, /else if \(resources\.length === 0\)/);
+  assert.match(pickerSource, /if \(resources\.length === 0\)/);
   assert.match(pickerSource, /model: "__undiscovered_device__"/);
   assert.match(pickerSource, /resourceKey: ""/);
   assert.match(pickerSource, /"未分类"/);
   assert.match(pickerSource, /"未发现设备"/);
 });
 
-test("shows a truthful placeholder when a device resource has no model", () => {
-  assert.match(
-    pickerSource,
-    /const deviceModel = getNodeDeviceModel\(fullNode\)/,
-  );
-  assert.match(pickerSource, /resourceKey: deviceModel \? deviceKey : ""/);
-  assert.match(pickerSource, /configured: Boolean\(deviceModel\)/);
-  assert.match(pickerSource, /"未设置设备型号"/);
-  assert.match(pickerSource, /仅按未设置设备型号的节点调度，不申请设备资源/);
-  assert.match(pickerSource, /resourceAmount} × \$\{displayModel}/);
+const pickerAST = ts.createSourceFile(
+  "ResourcePlacementPicker.tsx", pickerSource, ts.ScriptTarget.Latest, true,
+  ts.ScriptKind.TSX,
+);
+function findNode(predicate) {
+  let found;
+  function visit(node) {
+    if (found) return;
+    if (predicate(node)) found = node;
+    else ts.forEachChild(node, visit);
+  }
+  visit(pickerAST);
+  assert.ok(found);
+  return found;
+}
+function initializer(name) {
+  return findNode(node => ts.isVariableDeclaration(node) &&
+    node.name.getText(pickerAST) === name).initializer;
+}
+function evaluate(expression, scope = {}) {
+  const code = ts.transpileModule(`const value = (${expression.getText(pickerAST)});`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return new Function(...Object.keys(scope), `${code}\nreturn value;`)(...Object.values(scope));
+}
+const isAvailable = evaluate(initializer("isAvailable"), { nodeAvailabilityState });
+const nodeResources = evaluate(
+  findNode(node => ts.isFunctionDeclaration(node) && node.name?.text === "nodeResources"),
+  {
+    quantity: evaluate(initializer("quantity")), availableResource, getGPUResourceKey,
+    getNodeGPUModel: node => managementValue(node, "rlark.io/gpu-model"),
+    UNLABELED_GPU: "__unlabeled_gpu__",
+  },
+);
+const makeNode = (name, capacity, model = "", used = {}) => ({
+  metadata: { name, namespace: "cluster-a", annotations: { "rlark.io/device-model": model } },
+  status: { capacity, allocatable: capacity, used,
+    conditions: [{ type: "Schedulable", status: "True" }] },
+});
+function optionsFor(nodes, reclaimable = {}) {
+  const resources = nodes.flatMap(node => nodeResources(node, reclaimable));
+  return evaluate(initializer("resourceOptions").arguments[0], { resources, isAvailable })();
+}
+
+test("a device resource without model metadata keeps its real capacity and request key", () => {
+  const a = makeNode("a", { "rlinf.io/device": "1" });
+  delete a.metadata.annotations;
+  const [option] = optionsFor([a]);
+  assert.equal(option.id, "device:rlinf.io/device");
+  assert.equal(option.freeDevices, 1);
+  assert.equal(option.totalDevices, 1);
+  assert.equal(option.availableNodes, 1);
+  assert.equal(option.totalNodes, 1);
+  assert.equal(option.resources[0].configured, true);
+  assert.equal(option.resources[0].resourceKey, "rlinf.io/device");
+  assert.doesNotMatch(pickerSource, /getNodeDeviceModel|__unset_device_model__|未设置设备型号/);
+});
+
+test("device pools group by resource key regardless of device model metadata", () => {
+  const options = optionsFor([
+    makeNode("a", { "rlinf.io/device": "1" }, "franka"),
+    makeNode("b", { "rlinf.io/device": "1" }, "unitree"),
+  ]);
+  assert.equal(options.length, 1);
+  assert.equal(options[0].totalDevices, 2);
+  assert.equal(options[0].freeDevices, 2);
+  assert.equal(options[0].totalNodes, 2);
+  assert.equal(options[0].availableNodes, 2);
+});
+
+test("distinct device resources stay separate even with the same model or node", () => {
+  const options = optionsFor([
+    makeNode("a", { "rlinf.io/device-franka": "1", "rlinf.io/device": "1" }, "same-model"),
+    makeNode("b", { "rlinf.io/device-unitree": "2" }, "same-model"),
+  ]);
+  assert.deepEqual(options.map(option => option.id).sort(), [
+    "device:rlinf.io/device", "device:rlinf.io/device-franka", "device:rlinf.io/device-unitree",
+  ]);
+  for (const option of options) {
+    assert.equal(option.totalNodes, 1);
+    assert.ok(option.resources.every(resource => `device:${resource.resourceKey}` === option.id));
+  }
+});
+
+test("device statistics account for usage, reclaimable resources and unavailable nodes", () => {
+  const a = makeNode("a", { "rlinf.io/device": "1" }, "", { "rlinf.io/device": "1" });
+  const b = makeNode("b", { "rlinf.io/device": "1" });
+  b.status.conditions[0].status = "False";
+  let [option] = optionsFor([a, b]);
+  assert.equal(option.totalDevices, 2);
+  assert.equal(option.freeDevices, 0);
+  assert.equal(option.totalNodes, 2);
+  assert.equal(option.availableNodes, 0);
+  [option] = optionsFor([a, b], { "cluster-a/a": { "rlinf.io/device": 1 } });
+  assert.equal(option.freeDevices, 1);
+  assert.equal(option.availableNodes, 1);
+});
+
+test("device discovery handles allocatable-only resources and excludes zero or unrelated resources", () => {
+  const a = makeNode("a", { "rlinf.io/device-zero": "0", "example.com/other": "4" });
+  a.status.allocatable = { ...a.status.capacity, "rlinf.io/device": "1" };
+  const [resource] = nodeResources(a, {});
+  assert.equal(resource.resourceKey, "rlinf.io/device");
+  assert.equal(resource.total, 1);
+  assert.equal(resource.free, 1);
+  delete a.status.capacity;
+  assert.equal(nodeResources(a, {}).length, 1);
+  const [missing] = nodeResources(makeNode("missing", {}, "franka"), {});
+  assert.equal(missing.model, "__undiscovered_device__");
+  assert.equal(missing.resourceKey, "");
+  assert.equal(missing.total, 0);
+  assert.equal(missing.configured, false);
+});
+
+test("device display names use resources while GPU models keep their existing behavior", () => {
+  const label = evaluate(initializer("deviceResourceLabel"));
+  assert.equal(label("rlinf.io/device", true), "端侧设备");
+  assert.equal(label("rlinf.io/device", false), "Edge device");
+  assert.equal(label("rlinf.io/device-franka", true), "rlinf.io/device-franka");
+  assert.equal(label("rlinf.io/device-franka", false), "rlinf.io/device-franka");
+  const a = makeNode("a", { "nvidia.com/gpu": "4", "rlinf.io/device": "1" }, "not-a-gpu");
+  a.metadata.annotations["rlark.io/gpu-model"] = "A100";
+  const [gpu, device] = nodeResources(a, {});
+  assert.equal(gpu.model, "A100");
+  assert.equal(gpu.total, 4);
+  assert.equal(gpu.resourceKey, "nvidia.com/gpu");
+  assert.equal(device.model, "rlinf.io/device");
+});
+
+test("device pool commits request the exact resource in both placement modes", () => {
+  const options = optionsFor([
+    makeNode("a", { "rlinf.io/device": "1", "rlinf.io/device-franka": "1" }),
+    makeNode("b", { "rlinf.io/device": "1" }),
+  ]);
+  for (const option of options) {
+    let actual;
+    const scope = {
+      candidates: option.resources, isAvailable, kind: "device", resourceAmount: 1,
+      setSelected() {}, selectorToStr, onChange: (placement, mode) => { actual = { placement, mode }; },
+    };
+    evaluate(initializer("commitModel"), scope)(1, 1);
+    assert.equal(actual.mode, "model");
+    assert.deepEqual(actual.placement.devices, [{ name: option.model, quantity: "1" }]);
+    assert.equal(actual.placement.gpu, "0");
+    assert.equal(actual.placement.nodeSelector,
+      selectorToStr({ "kubernetes.io/hostname": option.resources.map(resource => resource.node.metadata.name).join(",") }));
+    evaluate(initializer("commitSelection"), scope)(new Set(["a"]));
+    assert.equal(actual.mode, "manual");
+    assert.deepEqual(actual.placement.devices, [{ name: option.model, quantity: "1" }]);
+    assert.equal(actual.placement.nodeSelector, "kubernetes.io/hostname=a");
+  }
+});
+
+test("the real picker renders generic device and node capacity as 1/1 in both languages", () => {
+  const require = createRequire(import.meta.url);
+  const exports = {};
+  runInNewContext(ts.transpileModule(pickerSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText, {
+    exports,
+    require: name => {
+      if (name === "../utils/nodes") return {
+        getGPUResourceKey, getNodeGPUModel: node => managementValue(node, "rlark.io/gpu-model"),
+        getNodeLocation: () => "",
+      };
+      if (name === "../utils/nodeState") return nodeState;
+      if (name === "../utils/job") return { parseNodeSelectorStr, selectorToStr };
+      if (name === "../utils/resourceAvailability") return { availableResource };
+      return require(name);
+    },
+  });
+  for (const zh of [true, false]) {
+    const html = renderToStaticMarkup(createElement(exports.ResourcePlacementPicker, {
+      zh, cluster: "cluster-a", nodes: [makeNode("a", { "rlinf.io/device": "1" })],
+      loading: false, nodeSelector: "", replicas: 1, gpu: "0", devices: [], onChange() {},
+    }));
+    assert.match(html, /value="device:rlinf.io\/device"/);
+    assert.equal((html.match(/<strong>1<\/strong><small>\/ 1<\/small>/g) ?? []).length, 2);
+    assert.match(html, zh ? /端侧设备/ : /Edge device/);
+    assert.doesNotMatch(html, /未设置设备型号|Device model not set/);
+  }
 });
 
 test("unconfigured devices constrain nodes without requesting fake resources", () => {
@@ -36,7 +218,7 @@ test("unconfigured devices constrain nodes without requesting fake resources", (
   );
   assert.match(pickerSource, /candidates\[0\]\?\.resourceKey/);
   assert.match(pickerSource, /disabled=\{isUnconfiguredDevice\}/);
-  assert.match(pickerSource, /仅按未分类节点调度，不申请未发现的设备资源/);
+  assert.match(pickerSource, /仅按未分类节点调度，设备申请以高级配置为准/);
 });
 
 test("edit mode restores the original resource and selected nodes", () => {
@@ -249,4 +431,14 @@ test("the placement annotation coexists with the display name annotation", () =>
     "rlark.io/display-name": "训练任务",
     "rlark.io/placement-modes": '{"actor":"model"}',
   });
+});
+
+test("only GPU specifications expose quantity input while devices use fixed requests", () => {
+  assert.match(pickerSource, /kind === "gpu" && \(\s*<label className="placement-field">/);
+  assert.match(pickerSource, /"单 Worker GPU 数量" : "GPUs per worker"/);
+  assert.equal(pickerSource.match(/quantity: "1"/g)?.length, 4);
+  assert.doesNotMatch(pickerSource, /quantity: String\(/);
+  assert.match(pickerSource, /usingDevices \? "使用设备" : "不使用设备"/);
+  assert.match(pickerSource, /"model",\s*\);/);
+  assert.match(pickerSource, /"manual",\s*\);/);
 });

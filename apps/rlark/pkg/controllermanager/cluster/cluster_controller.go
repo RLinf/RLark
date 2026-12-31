@@ -22,6 +22,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodehealth"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
 )
 
@@ -190,15 +191,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 		statusChangeTime := metav1.NewTime(now)
 		cluster.Status.LastStatusChangeTime = &statusChangeTime
 	}
-	cluster.Status.TotalNodes = summary.totalNodes
-	cluster.Status.OnlineNodes = summary.readyNodes
-	cluster.Status.ReadyNodes = summary.readyNodes
-	cluster.Status.ConnectedNodes = summary.connectedNodes
-	cluster.Status.HealthyServiceNodes = 0
-	cluster.Status.DegradedNodes = summary.degradedNodes
-	cluster.Status.DisconnectedNodes = summary.disconnectedNodes
-	cluster.Status.UnschedulableNodes = summary.unschedulableNodes
-	cluster.Status.DominantFailureReason = summary.dominantFailureReason
+	summary.Apply(&cluster.Status)
 	connected := !heartbeat.Expired()
 	connectionReason := rlarkv1alpha1.ConditionReasonLeaseValid
 	switch heartbeat.State {
@@ -207,7 +200,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	case sharedreconcile.HeartbeatExpired:
 		connectionReason = rlarkv1alpha1.ConditionReasonLeaseExpired
 	}
-	readyStatus, reason := clusterReadyCondition(phase, summary.dominantFailureReason)
+	readyStatus, reason := clusterReadyCondition(phase, summary.DominantFailureReason)
 	// Both conditions are observation-driven: they summarise the heartbeat Lease
 	// and the registered Nodes, neither of which is derived from this Cluster's
 	// Spec. Passing generation 0 keeps them from claiming an ObservedGeneration
@@ -500,88 +493,16 @@ func (r *Reconciler) drainTasks(ctx context.Context, cluster *rlarkv1alpha1.Clus
 	return complete, pendingTasks, nil
 }
 
-type nodeSummary struct {
-	totalNodes            int32
-	readyNodes            int32
-	connectedNodes        int32
-	degradedNodes         int32
-	disconnectedNodes     int32
-	unschedulableNodes    int32
-	dominantFailureReason string
-}
-
-func conditionStatus(conditions []metav1.Condition, conditionType string) (metav1.ConditionStatus, string) {
-	condition := apimeta.FindStatusCondition(conditions, conditionType)
-	if condition == nil {
-		return metav1.ConditionUnknown, ""
-	}
-	return condition.Status, condition.Reason
-}
-
-func dominantReason(reasons map[string]int) string {
-	var dominant string
-	for reason, count := range reasons {
-		if count > reasons[dominant] || (count == reasons[dominant] && (dominant == "" || reason < dominant)) {
-			dominant = reason
-		}
-	}
-	return dominant
-}
-
-func summarizeNodes(nodes []rlarkv1alpha1.Node) nodeSummary {
-	summary := nodeSummary{}
-	failureReasons := map[string]int{}
-	for _, node := range nodes {
-		summary.totalNodes++
-		connection, _ := conditionStatus(node.Status.Conditions, rlarkv1alpha1.ConditionTypeAgentConnected)
-		if connection == metav1.ConditionTrue {
-			summary.connectedNodes++
-		}
-		if node.Spec.Unschedulable {
-			summary.unschedulableNodes++
-			continue
-		}
-
-		connected, connectedReason := conditionStatus(node.Status.Conditions, rlarkv1alpha1.ConditionTypeAgentConnected)
-		ready, readyReason := conditionStatus(node.Status.Conditions, rlarkv1alpha1.ConditionTypeReady)
-		degraded, degradedReason := conditionStatus(node.Status.Conditions, rlarkv1alpha1.ConditionTypeDegraded)
-		if connected == metav1.ConditionTrue && ready == metav1.ConditionTrue {
-			summary.readyNodes++
-			if degraded == metav1.ConditionTrue {
-				summary.degradedNodes++
-			}
-			continue
-		}
-		if connected != metav1.ConditionTrue {
-			summary.disconnectedNodes++
-			if connectedReason != "" {
-				failureReasons[connectedReason]++
-			}
-			continue
-		}
-		summary.degradedNodes++
-		if readyReason != "" {
-			failureReasons[readyReason]++
-		} else if degradedReason != "" {
-			failureReasons[degradedReason]++
-		} else {
-			failureReasons["NodeNotReady"]++
-		}
-	}
-	summary.dominantFailureReason = dominantReason(failureReasons)
-	return summary
-}
-
-func (r *Reconciler) observe(ctx context.Context, cluster *rlarkv1alpha1.Cluster, now time.Time, drainComplete bool) (rlarkv1alpha1.ClusterPhase, sharedreconcile.HeartbeatObservation, nodeSummary, error) {
+func (r *Reconciler) observe(ctx context.Context, cluster *rlarkv1alpha1.Cluster, now time.Time, drainComplete bool) (rlarkv1alpha1.ClusterPhase, sharedreconcile.HeartbeatObservation, nodehealth.WorkerSummary, error) {
 	var nodes rlarkv1alpha1.NodeList
 	if err := r.List(ctx, &nodes, client.InNamespace(cluster.Spec.AgentNamespace)); err != nil {
-		return "", sharedreconcile.HeartbeatObservation{}, nodeSummary{}, fmt.Errorf("list Nodes in agent namespace: %w", err)
+		return "", sharedreconcile.HeartbeatObservation{}, nodehealth.WorkerSummary{}, fmt.Errorf("list Nodes in agent namespace: %w", err)
 	}
-	summary := summarizeNodes(nodes.Items)
+	summary := nodehealth.SummarizeWorkers(nodes.Items)
 
 	heartbeat, err := r.observeHeartbeat(ctx, cluster, now)
 	if err != nil {
-		return "", sharedreconcile.HeartbeatObservation{}, nodeSummary{}, err
+		return "", sharedreconcile.HeartbeatObservation{}, nodehealth.WorkerSummary{}, err
 	}
 	if cluster.Spec.Delisted {
 		return rlarkv1alpha1.ClusterDelisted, heartbeat, summary, nil
@@ -598,13 +519,7 @@ func (r *Reconciler) observe(ctx context.Context, cluster *rlarkv1alpha1.Cluster
 	if cluster.Spec.Cordoned {
 		return rlarkv1alpha1.ClusterCordoned, heartbeat, summary, nil
 	}
-	if summary.readyNodes == 0 {
-		return rlarkv1alpha1.ClusterOffline, heartbeat, summary, nil
-	}
-	if summary.readyNodes != summary.totalNodes || summary.degradedNodes != 0 || summary.disconnectedNodes != 0 || summary.unschedulableNodes != 0 {
-		return rlarkv1alpha1.ClusterDowngraded, heartbeat, summary, nil
-	}
-	return rlarkv1alpha1.ClusterOnline, heartbeat, summary, nil
+	return summary.Phase(), heartbeat, summary, nil
 }
 
 // observeHeartbeat classifies the agent heartbeat Lease through the shared

@@ -136,7 +136,19 @@ func (r *Reconciler) dispatchTasks(
 	job *rlarkv1alpha1.Job,
 	logger logr.Logger,
 ) (bool, error) {
-	return r.dispatchTasksWithTemplates(ctx, job, logger, legacyTaskNames(job))
+	if r.NodeAllocations == nil {
+		return r.dispatchTasksWithTemplates(ctx, job, logger, legacyTaskNames(job), nil)
+	}
+	var changed bool
+	err := r.NodeAllocations.WithNodeAllocations(ctx, tenant.IDOf(job), func(grants NodeGrants) error {
+		if grants == nil {
+			return fmt.Errorf("node allocation reader returned no snapshot")
+		}
+		var dispatchErr error
+		changed, dispatchErr = r.dispatchTasksWithTemplates(ctx, job, logger, legacyTaskNames(job), grants)
+		return dispatchErr
+	})
+	return changed, err
 }
 
 // legacyTaskNames are the Task names this Job could have created before the
@@ -155,9 +167,9 @@ func (r *Reconciler) dispatchTasksWithTemplates(
 	ctx context.Context,
 	job *rlarkv1alpha1.Job,
 	logger logr.Logger,
-	legacyNames []string,
+	legacyNames []string, grants NodeGrants,
 ) (bool, error) {
-	namespaces, err := r.resolveJobTaskNamespaces(ctx, job)
+	namespaces, err := r.resolveJobTaskNamespaces(ctx, job, grants)
 	if err != nil {
 		// Draining cordons the target Cluster or Node, so placement resolution
 		// can fail. Honour drain-owned Task stops before surfacing that error;
@@ -183,7 +195,7 @@ func (r *Reconciler) dispatchTasksWithTemplates(
 	for i, t := range job.Spec.Tasks {
 		ts := statusMap[t.Name]
 
-		task, err := r.reconcileTaskInNamespace(ctx, job, t, namespaces[i], logger)
+		task, err := r.reconcileTaskInNamespace(ctx, job, t, namespaces[i], logger, grants)
 		if err != nil {
 			return false, err
 		}
@@ -206,13 +218,13 @@ func (r *Reconciler) reconcileTask(
 		return nil, err
 	}
 	if current := owned[t.Name]; current != nil {
-		return r.reconcileTaskInNamespace(ctx, job, t, current.Namespace, logger)
+		return r.reconcileTaskInNamespace(ctx, job, t, current.Namespace, logger, nil)
 	}
-	taskNamespace, err := r.resolveTaskNamespace(ctx, &t)
+	nodes, err := r.taskCandidates(ctx, &t, tenant.IDOf(job), nil)
 	if err != nil {
 		return nil, err
 	}
-	return r.reconcileTaskInNamespace(ctx, job, t, taskNamespace, logger)
+	return r.reconcileTaskInNamespace(ctx, job, t, nodes[0].Namespace, logger, nil)
 }
 
 func (r *Reconciler) reconcileTaskInNamespace(
@@ -220,7 +232,7 @@ func (r *Reconciler) reconcileTaskInNamespace(
 	job *rlarkv1alpha1.Job,
 	t rlarkv1alpha1.JobTaskTemplate,
 	taskNamespace string,
-	logger logr.Logger,
+	logger logr.Logger, grants NodeGrants,
 ) (*rlarkv1alpha1.Task, error) {
 	taskName := utils.ChildName(job.Name, t.Name)
 	var task rlarkv1alpha1.Task
@@ -252,7 +264,7 @@ func (r *Reconciler) reconcileTaskInNamespace(
 			}
 		} else if (!taskTerminal(&task) || resuming) && !stoppedByDrain {
 			var err error
-			t, err = r.compileTaskPlacement(ctx, job, t, taskNamespace)
+			t, err = r.compileTaskPlacement(ctx, job, t, taskNamespace, grants)
 			if err != nil {
 				return nil, err
 			}
@@ -284,7 +296,7 @@ func (r *Reconciler) reconcileTaskInNamespace(
 		return nil, fmt.Errorf("get Task %s/%s: %w", taskNamespace, taskName, err)
 	}
 
-	t, err = r.compileTaskPlacement(ctx, job, t, taskNamespace)
+	t, err = r.compileTaskPlacement(ctx, job, t, taskNamespace, grants)
 	if err != nil {
 		return nil, err
 	}
@@ -368,14 +380,14 @@ func (r *Reconciler) ensureTaskOwnership(ctx context.Context, job *rlarkv1alpha1
 }
 
 func (r *Reconciler) pruneTasks(ctx context.Context, job *rlarkv1alpha1.Job) (bool, error) {
-	namespaces, err := r.resolveJobTaskNamespaces(ctx, job)
+	namespaces, err := r.resolveJobTaskNamespaces(ctx, job, nil)
 	if err != nil {
 		return false, err
 	}
 	return r.pruneTasksInNamespaces(ctx, job, namespaces, legacyTaskNames(job))
 }
 
-func (r *Reconciler) resolveJobTaskNamespaces(ctx context.Context, job *rlarkv1alpha1.Job) ([]string, error) {
+func (r *Reconciler) resolveJobTaskNamespaces(ctx context.Context, job *rlarkv1alpha1.Job, grants NodeGrants) ([]string, error) {
 	owned, err := r.findOwnedTasksByTemplate(ctx, job)
 	if err != nil {
 		return nil, err
@@ -390,7 +402,7 @@ func (r *Reconciler) resolveJobTaskNamespaces(ctx context.Context, job *rlarkv1a
 			namespaces[i] = task.Namespace
 			continue
 		}
-		nodes, err := r.taskCandidates(ctx, t, tenant.IDOf(job))
+		nodes, err := r.taskCandidates(ctx, t, tenant.IDOf(job), grants)
 		if err != nil {
 			return nil, err
 		}
@@ -571,12 +583,16 @@ func (r *Reconciler) reconcileWithStateMachine(
 		changed = true
 	}
 
-	event := r.evaluateJobEvent(job)
-	if event != "" && f.Can(event) {
+	// Re-entering Pending resets the run timestamps. The same Task snapshot
+	// can already establish the next phase, even if no further watch event arrives.
+	for event := r.evaluateJobEvent(job); event != "" && f.Can(event); event = r.evaluateJobEvent(job) {
 		if err := f.Event(ctx, event, job); err != nil {
 			return false, err
 		}
 		changed = true
+		if event != EventTasksPending {
+			break
+		}
 	}
 
 	if markJobProgress(job) {

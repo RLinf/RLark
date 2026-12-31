@@ -1,0 +1,969 @@
+/* Detail tabs reuse the shared sub-tab chrome. */
+.resource-section-tabs {
+  align-self: flex-start;
+}
+.cluster-detail-page .resource-section-tabs {
+  max-width: 100%;
+  flex-wrap: wrap;
+  height: auto;
+}
+@media (max-width: 620px) {
+  .cluster-detail-page .resource-section-tabs {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cluster-detail-page .resource-section-tabs button {
+    padding: 0 4px;
+  }
+}
+.service-access-unavailable {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 48px 20px;
+  text-align: center;
+}
+.service-access-unavailable h3 {
+  font-size: 16px;
+  margin: 6px 0 0;
+  color: var(--ink);
+}
+.service-access-unavailable p {
+  font-size: 13px;
+  margin: 0;
+  color: var(--muted);
+}
+
+/* Cluster detail */
+.cluster-detail-state {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  text-align: right;
+}
+.cluster-detail-state small {
+  max-width: 260px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.cluster-detail-overview {
+  display: grid;
+  gap: 14px;
+}
+.cluster-facts-panel {
+  padding: 22px;
+}
+.cluster-facts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.cluster-facts-head h3 {
+  margin: 6px 0 0;
+  font-size: 17px;
+}
+.cluster-fact-list {
+  display: grid;
+  margin: 0;
+}
+.cluster-fact-list > div {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 16px;
+  min-width: 0;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.cluster-fact-list > div:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.cluster-fact-list dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.cluster-fact-list dd {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.cluster-fact-list dd code {
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 600;
+}
+.cluster-fact-list dd small {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.cluster-fact-list dd small[role="alert"] {
+  color: var(--danger);
+}
+
+/* Enrollment / creation forms */
+.enrollment-create-panel {
+  max-width: 860px;
+  padding: 28px;
+}
+.cert-form,
+.enrollment-create-panel .cert-form {
+  display: grid;
+  gap: 18px;
+}
+.enrollment-create-panel .cert-form {
+  gap: 20px;
+}
+.enrollment-create-panel .cert-form > button {
+  justify-self: start;
+}
+.enrollment-created {
+  border-top: 1px solid var(--line);
+  margin-top: 20px;
+  padding-top: 18px;
+}
+.enrollment-created h3 {
+  margin: 0 0 8px;
+  font-size: 17px;
+}
+.enrollment-created p {
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.cert-error.config-error-retry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.cert-error.config-error-retry .secondary-button {
+  color: var(--ink);
+}
+.enrollment-ack {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.65;
+  cursor: pointer;
+}
+.enrollment-ack input {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.cert-form label.enrollment-ack {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.cert-form fieldset {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--canvas);
+}
+.cert-form fieldset legend {
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Access management: compact summary + single credential table */
+.cluster-routing {
+  container-type: inline-size;
+}
+.routing-actions,
+.routing-title,
+.routing-title small,
+.routing-meta,
+.routing-meta span,
+.routing-delete,
+.routing-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.routing-actions {
+  gap: 10px;
+}
+.routing-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.routing-mode {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 18px;
+  border-radius: 16px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--ink);
+}
+.routing-mode.is-current {
+  border-color: var(--blue-2);
+  background: linear-gradient(
+    110deg,
+    color-mix(in srgb, var(--blue) 8%, var(--panel)),
+    var(--panel)
+  );
+}
+.routing-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  background: var(--canvas);
+  border-radius: 12px;
+  color: var(--muted);
+}
+.is-current .routing-icon,
+.routing-title small {
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+.routing-title {
+  font-weight: 650;
+  font-size: 14px;
+  gap: 9px;
+}
+.routing-meta,
+.routing-description,
+.routing-upload span,
+.routing-notice {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.routing-title small {
+  font-size: 11px;
+  border-radius: 20px;
+  padding: 4px 9px;
+  gap: 4px;
+}
+.routing-copy {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.routing-description {
+  margin: 6px 0 0;
+  line-height: 1.6;
+  color: color-mix(in srgb, var(--muted) 78%, var(--ink));
+}
+.routing-switch,
+.routing-delete {
+  border: 0;
+  background: transparent;
+  color: var(--blue);
+  margin-left: auto;
+  padding: 6px 0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.routing-switch:hover,
+.routing-delete:hover {
+  text-decoration: underline;
+}
+.routing-delete {
+  color: var(--danger);
+  font-weight: 500;
+}
+.routing-meta span {
+  color: color-mix(in srgb, var(--green) 65%, var(--ink));
+  margin-left: 10px;
+}
+.routing-form {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.routing-form .sub-tabs {
+  justify-self: start;
+}
+.routing-form textarea,
+.routing-upload {
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--canvas);
+  color: var(--ink);
+  width: 100%;
+  padding: 16px;
+  font: 13px/1.6 monospace;
+  resize: vertical;
+}
+.routing-upload {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  align-content: center;
+  min-height: 160px;
+  font: inherit;
+  font-size: 14px;
+  color: var(--blue);
+  border: 1px dashed var(--blue-2);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.routing-upload:hover {
+  background: var(--hover);
+}
+.routing-notice {
+  line-height: 1.6;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+.routing-notice svg {
+  flex-shrink: 0;
+  color: var(--orange);
+  margin-top: 2px;
+}
+@container (max-width: 900px) {
+  .routing-modes {
+    grid-template-columns: 1fr;
+  }
+}
+@container (max-width: 540px) {
+  .cluster-routing .cluster-access-head {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .routing-mode {
+    padding: 14px;
+    gap: 10px;
+  }
+  .routing-icon {
+    display: none;
+  }
+}
+.cluster-access {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  min-width: 0;
+}
+.cluster-access-strip {
+  display: grid;
+  gap: 12px;
+}
+.cluster-access-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.cluster-access-head strong {
+  display: block;
+  margin-top: 5px;
+  color: var(--ink);
+  font-size: 17px;
+}
+.cluster-access-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+.cluster-access-summary > div {
+  background: var(--canvas);
+  border-radius: 12px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+.cluster-access-summary dt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: color-mix(in srgb, var(--muted) 80%, var(--ink));
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+.cluster-access-summary dt svg {
+  color: var(--blue);
+  flex-shrink: 0;
+}
+.cluster-access-summary dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.cluster-access-notes {
+  display: grid;
+  gap: 8px;
+}
+.cluster-access-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.node-access-panel,
+.credential-management-panel {
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel);
+}
+.credential-management-heading,
+.credential-management-toolbar,
+.credential-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.credential-management-heading {
+  justify-content: space-between;
+}
+.credential-management-heading h3 {
+  margin: 6px 0 0;
+  color: var(--ink);
+  font-size: 17px;
+}
+.credential-management-toolbar {
+  padding: 16px 0;
+  font-size: 13px;
+}
+.credential-management-toolbar select,
+.credential-search {
+  height: 38px;
+  box-sizing: border-box;
+  font-size: 13px;
+}
+.credential-search input {
+  min-width: 0;
+}
+.credential-add-button {
+  margin-left: auto;
+}
+.credential-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  flex: 1 1 220px;
+  min-width: 0;
+  color: var(--muted);
+  background: var(--panel);
+}
+.credential-search input {
+  border: 0;
+  outline: 0;
+  width: 100%;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+}
+.credential-search:focus-within,
+.credential-management-toolbar select:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--blue) 45%, transparent);
+  outline-offset: 2px;
+}
+.credential-management-toolbar select {
+  flex: 0 1 156px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 6px 12px;
+  background: var(--panel);
+  color: var(--ink);
+}
+.credential-table-region {
+  position: relative;
+  min-width: 0;
+}
+.credential-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+.credential-management-table,
+.node-metadata-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+.credential-management-table {
+  min-width: 960px;
+}
+.credential-management-table.is-empty {
+  min-width: 0;
+}
+.credential-management-table.is-empty thead {
+  display: none;
+}
+.credential-management-table.is-empty td {
+  border: 0;
+  padding: 0;
+}
+.credential-management-table th:first-child {
+  border-radius: 10px 0 0 10px;
+}
+.credential-management-table th:last-child {
+  border-radius: 0 10px 10px 0;
+}
+.credential-management-table
+  .credential-row-actions
+  .plain-button:not(:disabled) {
+  color: var(--blue);
+}
+.credential-management-table th,
+.credential-management-table td {
+  padding: 16px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.credential-management-table th,
+.node-metadata-table th {
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.credential-management-table td small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+.credential-management-table td,
+.node-metadata-table td {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.credential-row-actions .plain-button,
+.node-metadata-table .row-actions .plain-button {
+  color: var(--ink);
+}
+.credential-row-actions button:disabled,
+.node-metadata-table .row-actions .plain-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.credential-status-unknown {
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.credential-capability-note {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 12px 0 0;
+  line-height: 1.6;
+}
+.credential-capability-note summary {
+  width: fit-content;
+  cursor: pointer;
+}
+.credential-capability-note summary:hover {
+  color: var(--blue);
+}
+.credential-capability-note p {
+  margin: 6px 0 0;
+}
+.credential-table-empty {
+  min-height: 158px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  color: var(--muted);
+}
+.credential-table-empty svg {
+  color: var(--blue);
+  background: var(--blue-bg);
+  padding: 10px;
+  border-radius: 14px;
+  box-sizing: content-box;
+  width: 20px;
+  height: 20px;
+}
+.credential-table-empty h4 {
+  font-size: 14px;
+  color: var(--ink);
+  margin: 0;
+}
+.credential-table-empty p {
+  max-width: 640px;
+  margin: 0;
+  line-height: 1.7;
+}
+
+/* Dialogs / secret delivery */
+.enrollment-text {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 16px 0;
+  overflow: hidden;
+  background: var(--panel);
+}
+.enrollment-text-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+}
+.enrollment-text-head > :first-child {
+  margin: 0;
+  margin-right: auto;
+}
+.enrollment-text pre,
+.enrollment-command {
+  padding: 16px;
+  overflow: auto;
+  max-height: 360px;
+  font-size: 12px;
+  line-height: 1.6;
+  background: var(--canvas);
+  margin: 0;
+}
+.enrollment-text > [role="status"] {
+  display: block;
+  padding: 0 16px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.enrollment-text > [role="status"]:empty {
+  display: none;
+}
+.enrollment-modal {
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.enrollment-modal .job-lifecycle-head,
+.enrollment-modal .job-lifecycle-actions {
+  flex-shrink: 0;
+}
+.enrollment-modal .job-lifecycle-body {
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.enrollment-modal .job-lifecycle-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.enrollment-modal .job-lifecycle-head h2 {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  margin: 0;
+  font-size: 20px;
+}
+.enrollment-modal .job-lifecycle-head > .icon-button {
+  flex-shrink: 0;
+}
+.enrollment-modal .section-heading {
+  margin-bottom: 14px;
+}
+.enrollment-modal .section-heading p {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.65;
+}
+.enrollment-modal .cert-form > label:not(.enrollment-ack) {
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.enrollment-modal .cert-form select {
+  padding-inline: 12px 36px;
+}
+.enrollment-modal .cert-form > p.muted {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--canvas);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.enrollment-modal .cert-form .enrollment-ack {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  line-height: 1.6;
+}
+.enrollment-modal .admin-node-batch-fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.enrollment-modal .job-lifecycle-actions > .admin-node-batch-actions {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.enrollment-modal .admin-node-batch-head > .icon-button {
+  display: none;
+}
+.enrollment-modal button[hidden] {
+  display: none;
+}
+.enrollment-modal .enrollment-create-panel {
+  border: 0;
+  box-shadow: none;
+  padding: 8px 0;
+  background: transparent;
+}
+.docker-deployment-panel {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--canvas);
+}
+.docker-deployment-head h4 {
+  margin: 0 0 6px;
+  color: var(--ink);
+  font-size: 15px;
+}
+.docker-deployment-head p,
+.docker-deployment-panel > p.muted {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.docker-deployment-field {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.docker-deployment-field input {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 400;
+}
+.docker-deployment-warning {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.docker-deployment-block {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--panel);
+}
+.docker-deployment-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.docker-deployment-block-head strong {
+  color: var(--ink);
+  font-size: 13px;
+}
+.docker-deployment-block pre {
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  max-height: 280px;
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.docker-deployment-block > [role="status"] {
+  display: block;
+  padding: 6px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.docker-deployment-block > [role="status"]:empty {
+  display: none;
+}
+.confirm-dialog {
+  width: min(480px, calc(100vw - 32px));
+}
+.confirm-dialog .job-lifecycle-body p {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.confirm-dialog .primary-button.danger,
+.enrollment-modal .primary-button.danger {
+  border-color: var(--danger);
+  background: linear-gradient(180deg, #ef6b86 0%, var(--danger) 100%);
+  color: #fff;
+  box-shadow: 0 10px 22px rgba(224, 82, 112, 0.22);
+}
+.cluster-action-confirm-dialog {
+  width: min(520px, calc(100vw - 32px));
+}
+
+@media (max-width: 1100px) {
+  .credential-management-table th:last-child,
+  .credential-management-table td:last-child:not([colspan]) {
+    position: sticky;
+    right: 0;
+    min-width: 220px;
+    background: var(--panel);
+    border-left: 1px solid var(--line);
+  }
+  .credential-management-table th:last-child {
+    background: var(--canvas);
+  }
+  .cluster-access-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .credential-management-toolbar .credential-search {
+    flex-basis: 100%;
+  }
+  .credential-management-toolbar .credential-add-button {
+    margin-left: 0;
+  }
+  .credential-management-toolbar > select {
+    flex: 1 1 160px;
+  }
+}
+
+@media (max-width: 700px) {
+  .node-access-panel,
+  .credential-management-panel {
+    padding: 14px;
+  }
+  .cluster-access-summary > div {
+    padding: 10px;
+  }
+  .credential-management-toolbar > select {
+    flex-basis: 100%;
+  }
+  .credential-management-toolbar button {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+  .credential-management-table,
+  .credential-management-table tbody,
+  .credential-management-table tr {
+    display: block;
+    min-width: 0;
+  }
+  .credential-management-table thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    overflow: hidden;
+  }
+  .credential-management-table td[data-label] {
+    display: block;
+    padding: 8px 0;
+    text-align: right;
+    font-size: 12px;
+  }
+  .credential-management-table td[data-label]::before {
+    content: attr(data-label);
+    float: left;
+    color: var(--muted);
+    margin-right: 8px;
+  }
+  .credential-management-table .credential-row-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .credential-management-panel
+    .credential-management-table
+    td:last-child:not([colspan]) {
+    display: block;
+    border-left: 0;
+    padding: 10px 0;
+    position: static;
+    min-width: 0;
+  }
+  .credential-management-table.is-empty td {
+    display: block;
+  }
+  .cluster-fact-list > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .cluster-access-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .cluster-facts-head,
+  .cluster-access-head {
+    align-items: flex-start;
+  }
+  .credential-add-button {
+    margin-left: 0;
+  }
+  .enrollment-create-panel,
+  .credential-management-panel {
+    padding: 16px;
+  }
+}

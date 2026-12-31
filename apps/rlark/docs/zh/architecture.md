@@ -61,6 +61,8 @@ Job 的阶段（phase）语义见[概念页](concepts.md)。
 
 控制面 Task Host 使用共享执行框架及类型化 UniversalPod Provider，其职责止于期望资源及其观测状态；节点分发与 Docker 执行不属于此装配。参见[共享执行包](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/execution/README.md)及[预览能力边界](api/reference.md)。
 
+Server 提供限域节点访问；显式启用的 Docker 节点 Agent 装配共享 Runner 和本机 Driver。Driver 拥有 Engine effects 与观察，不编译 Task 或全局调度。参见[节点执行包](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/execution/node/README.md)。
+
 分散节点健康聚合属于控制面职责，不是提供任务执行的 Cluster Agent 替代品。
 边界见 [Cluster 控制器](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/controllermanager/cluster/README.md)。
 
@@ -88,7 +90,7 @@ RLark 以批量方式升级数据面集群。`UpgradeJob` 表达运维人员对�
 
 ### 4.1 Agent
 
-相同二进制也提供开发中的 Docker/Raw 分散节点管理，不包含 Kubernetes 业务或
+相同二进制也提供开发中的 Docker/Raw 分散节点管理及显式启用的本机 Docker 执行，不包含 Kubernetes 业务或
 NodeServer 组件。边界和依赖见 [Agent 包](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.md)。
 
 Agent 部署在每个数据面集群中，有两种运行模式：
@@ -236,12 +238,18 @@ graph TD
 | ----------- | -------------------------------- |
 | `agent`     | 接入 Server 隧道，代理 K8s API 请求       |
 | `domain`    | 访问同 Domain 下的 Pod，建立跨集群网络连接      |
-| `ssh-guest` | 通过用户公钥认证后访问 SSH 堡垒机；尚未实现按 Pod 授权 |
+| `ssh-guest` | 使用租户登记的公钥认证，通过堡垒机访问本租户的 Worker |
 | `admin`     | 证书签发/吊销和 Kubernetes impersonation |
 
-### 6.3 用户 SSH 访问
+### 6.3 租户边界
 
-Gateway 暴露用户 SSH 公钥管理；核心拥有数据库安全服务，Server 负责 SSH 会话认证。指向 Pod 的转发通过所属 Agent 中继。SSH 密钥管理契约见 [API 参考](api/reference.md)。
+**租户系统。** Gateway 从应用库解析租户成员关系、租户角色和基础设施分配，按租户范围处理业务请求，并为新资源记录所属租户和创建者。Controller Manager 与 Agent 将归属信息从 Workflow 传递到 Job、Task 和 Pod。租户 ID 标识跨集群的资源所有者，Kubernetes 命名空间标识工作负载的运行位置。见[用户、租户与业务命名空间](developer-guide/tenancy.md)。
+
+**用户身份。** Gateway 从身份提供者获取稳定的用户 ID 和平台角色，从租户存储读取成员角色，并结合任务仅限创建者启停等资源规则授权。见[接入用户系统](developer-guide/user-system.md)。
+
+### 6.4 用户 SSH 访问
+
+Gateway 管理个人 SSH 公钥并向 Core 发布访问策略。Server 验证凭据，授权经所属 Agent 打开的 Pod 通道。详见 [API 参考](api/reference.md)与 [Server 实现契约](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/server/README.md)。
 
 ## 7. CRD 资源模型
 

@@ -271,7 +271,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, logger logr.Logger, 
 		}, nil
 	case lifecycleCleanup:
 		for _, peer := range decision.Delete {
-			if err := r.Delete(ctx, peer); client.IgnoreNotFound(err) != nil {
+			if err := r.Delete(ctx, peer, client.Preconditions{UID: &peer.UID, ResourceVersion: &peer.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 				return controller.Result{Reason: decision.Reason},
 					fmt.Errorf("delete DomainPeer %s/%s: %w", peer.Namespace, peer.Name, err)
 			}

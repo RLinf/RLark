@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -14,14 +15,13 @@ import (
 	"github.com/charmbracelet/wish"
 	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
-	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	"github.com/rlinf/rlark/apps/rlark/pkg/security"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func (s *Server) runSSHServer(ctx context.Context) error {
@@ -30,6 +30,7 @@ func (s *Server) runSSHServer(ctx context.Context) error {
 		wish.WithAddress(fmt.Sprintf(":%d", s.config.SSHPort)),
 		wish.WithHostKeyPEM(s.tlsCA.KeyPEM),
 		s.channelOption,
+		s.authOption,
 		ssh.PublicKeyAuth(s.sshPublicKeyAuth()),
 		wish.WithMiddleware(s.sshMiddleware()),
 	)
@@ -59,7 +60,11 @@ func (s *Server) sshMiddleware() wish.Middleware {
 				if !isPty {
 					_, _ = fmt.Fprintf(sess, "Welcome to RLark, @%v!\n", sess.User())
 				} else {
-					meta, _ := cert.GetSSHCertMeta(&gossh.Certificate{Permissions: *sess.Permissions().Permissions})
+					permissions := sess.Permissions()
+					if permissions.Permissions == nil {
+						return
+					}
+					meta, _ := cert.GetSSHCertMeta(&gossh.Certificate{Permissions: *permissions.Permissions})
 					js := NewJumperStub(s, sess, sess.User(), meta)
 					if js.JumperAvailable() {
 						js.Serve(sess.Context(), pty, sizeCh)
@@ -129,26 +134,6 @@ func (s *Server) sshPublicKeyAuth() ssh.PublicKeyHandler {
 			logger.V(1).Info("Certificate revocation check result", "serial", cert.Serial, "keyID", cert.KeyId, "revoked", ret)
 			return ret
 		},
-		UserKeyFallback: func(conn gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
-			logger.V(1).Info("UserKeyFallback: checking user key store for public key", "user", conn.User())
-			keyID, err := s.authenticateUserKey(conn.User(), key)
-			if err != nil {
-				return nil, fmt.Errorf("public key authentication failed for user %s: %w", conn.User(), err)
-			}
-			if keyID == "" {
-				return nil, fmt.Errorf("public key not found for user %s", conn.User())
-			}
-
-			realUser := conn.User()
-
-			_, meta, err := s.certificateIdentity(security.CertificateIssue{Profile: "ssh-guest", SSHGuest: &security.SSHGuestCertificate{Subject: realUser, KeyID: keyID}})
-			if err != nil {
-				return nil, err
-			}
-			sshCert := &gossh.Certificate{}
-			cert.SetSSHCertMeta(sshCert, meta)
-			return &sshCert.Permissions, nil
-		},
 	}
 
 	return func(ctx ssh.Context, key ssh.PublicKey) bool {
@@ -182,27 +167,89 @@ func (s *Server) sshPublicKeyAuth() ssh.PublicKeyHandler {
 					return false
 				}
 			}
+		} else {
+			user, tenantID, err := splitBastionLogin(ctx.User())
+			if err != nil {
+				return false
+			}
+			// CertChecker calls UserKeyFallback only for a bare public key. Keep
+			// the concrete connection context so cancellation reaches the backend.
+			perConnection := *cc
+			perConnection.UserKeyFallback = func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+				lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				keyID, err := s.authenticateUserKey(lookupCtx, tenantID, user, key)
+				if err != nil {
+					return nil, err
+				}
+				if keyID == "" {
+					return nil, errors.New("unrecognized registered key")
+				}
+				_, meta, err := s.certificateIdentity(security.CertificateIssue{Profile: security.ProfileSSHGuest, SSHGuest: &security.SSHGuestCertificate{Subject: user, KeyID: keyID}})
+				if err != nil {
+					return nil, err
+				}
+				meta[sshGuestTenantKey] = tenantID
+				meta[sshGuestFingerprintKey] = gossh.FingerprintSHA256(key)
+				guest := &gossh.Certificate{}
+				cert.SetSSHCertMeta(guest, meta)
+				return &guest.Permissions, nil
+			}
+			checker = &perConnection
 		}
 		perm, err := checker.Authenticate(wrapSSHMetadata{ctx}, key)
 		if err != nil || perm == nil {
-			metrics.IncSSHConnection(ctx.User(), "auth_failed")
 			logger.Error(err, "SSH public key authentication failed", "user", ctx.User())
 			return false
 		}
-		metrics.IncSSHConnection(ctx.User(), "auth_ok")
+		// A CA-signed guest credential is a distinct mechanism. Its admission
+		// never uses a tenant suffix or a legacy arbitrary metadata extension.
+		if certificate, ok := key.(*gossh.Certificate); ok {
+			if meta, valid := cert.GetSSHCertMeta(certificate); valid && meta[apis.MetaCertRole] == security.ProfileSSHGuest {
+				delete(meta, sshGuestTenantKey)
+				delete(meta, sshGuestFingerprintKey)
+				guest := &gossh.Certificate{Permissions: *perm}
+				guest.Extensions = maps.Clone(perm.Extensions)
+				cert.SetSSHCertMeta(guest, meta)
+				perm = &guest.Permissions
+			}
+		}
+
 		ctx.Permissions().Permissions = perm
-		logger.V(1).Info("SSH public key authenticated", "permissions", perm.Extensions)
 		return true
 	}
 }
 
 func (s *Server) channelOption(srv *ssh.Server) error {
+
 	if srv.ChannelHandlers == nil {
 		srv.ChannelHandlers = make(map[string]ssh.ChannelHandler)
 	}
 	srv.ChannelHandlers["direct-tcpip"] = s.handleSSHChannel
-	srv.ChannelHandlers["session"] = ssh.DefaultSessionHandler
+	srv.ChannelHandlers["session"] = s.handleSSHSession
 	return nil
+}
+
+func (s *Server) handleSSHSession(srv *ssh.Server, conn *gossh.ServerConn, ch gossh.NewChannel, ctx ssh.Context) {
+	if conn.Permissions == nil {
+		s.rejectSSHChannel(ctx, ch, "missing_permissions", "No permissions found")
+		return
+	}
+	meta, ok := cert.GetSSHCertMeta(&gossh.Certificate{Permissions: *conn.Permissions})
+	if !ok {
+		s.rejectSSHChannel(ctx, ch, "missing_metadata", "No credential metadata")
+		return
+	}
+	if _, registered := meta[sshGuestTenantKey]; registered {
+		check, cancel := context.WithTimeout(ctx, 5*time.Second)
+		k, err := s.currentSSHKey(check, meta)
+		cancel()
+		if err != nil || k.AccessPolicy.LoginPodSelector == nil {
+			s.rejectSSHChannel(ctx, ch, "login_denied", "SSH session unavailable")
+			return
+		}
+	}
+	ssh.DefaultSessionHandler(srv, conn, ch, ctx)
 }
 
 func (s *Server) rejectSSHChannel(ctx ssh.Context, newChan gossh.NewChannel, reason, message string) {
@@ -377,44 +424,78 @@ func (s *Server) handleSSHChannel(srv *ssh.Server, conn *gossh.ServerConn, newCh
 	utils.RelayStreams(ch, c)
 }
 
-func (s *Server) authenticateUserKey(username string, key gossh.PublicKey) (string, error) {
-	if s.securityKeys != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return s.securityKeys.Authenticate(ctx, username, key)
+func splitBastionLogin(login string) (user, tenantID string, err error) {
+	user, tenantID, ok := strings.Cut(login, "@")
+	if !ok || !security.ValidLogin(user) || !tenant.ValidID(tenantID) {
+		return "", "", security.ErrInvalid
 	}
-
-	return s.authenticateUserKeyFromSecret(username, key)
+	return user, tenantID, nil
 }
 
-func (s *Server) authenticateUserKeyFromSecret(username string, key gossh.PublicKey) (string, error) {
-	if s.kubeClient == nil {
-		return "", fmt.Errorf("kubernetes client not available")
+func (s *Server) authenticateUserKey(ctx context.Context, scope, login string, key gossh.PublicKey) (string, error) {
+	if s.securityKeys == nil {
+		return "", security.ErrNotFound
 	}
+	return s.securityKeys.Authenticate(ctx, scope, login, key)
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	secret, err := s.kubeClient.CoreV1().Secrets(s.config.KubeClientConfig.DefaultNamespace()).Get(ctx, common.SSHUserKeySecretName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
-	}
-
-	for name, raw := range secret.Data {
-		for i, line := range strings.Split(string(raw), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
+// sshAuthConfig runs once per connection. The public-key probe is unsigned.
+// Bind observations to the permissions returned for the verified signature.
+func (s *Server) sshAuthConfig(ctx ssh.Context) *gossh.ServerConfig {
+	var meta map[string]string
+	return &gossh.ServerConfig{
+		VerifiedPublicKeyCallback: func(conn gossh.ConnMetadata, key gossh.PublicKey, perms *gossh.Permissions, _ string) (*gossh.Permissions, error) {
+			if perms == nil {
+				return nil, security.ErrInvalid
 			}
-
-			pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
-			if err == nil && ssh.KeysEqual(key, pubKey) {
-				return fmt.Sprintf("%s-%d", name, i), nil
+			meta, _ = cert.GetSSHCertMeta(&gossh.Certificate{Permissions: *perms})
+			if _, signed := key.(*gossh.Certificate); !signed {
+				login, scope, err := splitBastionLogin(conn.User())
+				if err != nil || meta[sshGuestTenantKey] != scope || meta[apis.MetaUserID] != login || meta[sshGuestFingerprintKey] != gossh.FingerprintSHA256(key) {
+					return nil, security.ErrInvalid
+				}
 			}
-		}
+			ctx.Permissions().Permissions = perms
+			return perms, nil
+		},
+		AuthLogCallback: func(conn gossh.ConnMetadata, method string, authErr error) {
+			if method != "publickey" {
+				return
+			}
+			logger := log.FromContext(ctx)
+			if authErr != nil {
+				metrics.IncSSHConnection("publickey", "auth_failed")
+				logger.Info("SSH authentication audit", "result", "denied", "remote", conn.RemoteAddr().String())
+				return
+			}
+			metrics.IncSSHConnection("publickey", "auth_ok")
+			scope, id, fp := meta[sshGuestTenantKey], meta[apis.MetaUserKeyID], meta[sshGuestFingerprintKey]
+			logger.Info("SSH authentication audit", "result", "accepted", "tenant", scope, "keyID", id, "remote", conn.RemoteAddr().String())
+			if scope == "" || fp == "" || id == "" {
+				return
+			}
+			ip, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+			if err != nil {
+				logger.Error(err, "Cannot read SSH source IP")
+				return
+			}
+			at := time.Now().UTC()
+			writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			for attempt := 0; attempt < 3; attempt++ {
+				if err = s.securityKeys.RecordAuthentication(writeCtx, scope, id, fp, at, ip); err == nil {
+					return
+				}
+				if writeCtx.Err() != nil {
+					break
+				}
+			}
+			logger.Error(err, "Cannot save SSH authentication summary", "tenant", scope, "keyID", id)
+		},
 	}
+}
 
-	return "", nil
+func (s *Server) authOption(srv *ssh.Server) error {
+	srv.ServerConfigCallback = s.sshAuthConfig
+	return nil
 }

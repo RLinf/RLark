@@ -58,14 +58,18 @@ test-docs-nav: ## Run the documentation navigation checker tests
 
 ##@ Go targets
 
-.PHONY: build test-go test-web test-e2e test-e2e-rlark test-e2e-rlark-node-pressure go-tidy verify-go-modules test-go-modules
+.PHONY: build test-go test-tenancy test-web test-e2e test-e2e-rlark test-e2e-rlark-node-pressure go-tidy verify-go-modules test-go-modules
 
 build: ## Build all delivered binaries (core, Gateway, and administration tools)
 	$(MAKE) -C apps/rlark build $(MAKEOVERRIDES)
 
+test-tenancy: ## Run tenancy-focused tests against a real PostgreSQL container (requires Docker)
+	$(MAKE) -C apps/rlark test-tenancy $(MAKEOVERRIDES)
+	$(MAKE) -C apps/rlark-gateway test-tenancy $(MAKEOVERRIDES)
+
 test-go: ## Run Go unit tests with coverage
 	@mkdir -p coverage/go
-	@for module in api apps/rlark apps/rlark-gateway apps/rlarkadm apps/embodied-runtime test/e2e; do \
+	@for module in api apps/rlark apps/rlark-gateway apps/rlarkadm apps/embodied-runtime apps/embodied-runtime/charts test/e2e; do \
 		name=$$(echo $$module | tr '/' '-'); \
 		coverage="$(CURDIR)/coverage/go/$$name.out"; \
 		(cd $$module && go test ./... -v -count=1 -short -covermode=atomic -coverprofile=$$coverage) || exit $$?; \
@@ -101,13 +105,12 @@ test-go-modules: ## Test Go dependency drift and command failure checks without 
 
 .PHONY: generate generate-crd generate-crd-chart generate-crd-schema-docs generate-web-models verify-generated proto proto-embodied-runtime proto-execution protoc-install proto-breaking verify-proto-generated
 
-generate: generate-crd-chart generate-crd-schema-docs generate-web-models ## Generate CRD manifests, clients, docs, web models, and bundled chart copies
+generate: generate-crd-chart generate-crd-schema-docs generate-web-models ## Generate CRD manifests, clients, docs, and web models
 
 generate-crd: ## Generate CRD manifests and clients
 	$(MAKE) -C api generate-crd $(MAKEOVERRIDES)
 
-generate-crd-chart: generate-crd ## Sync the CRD copies bundled in the Helm chart
-	cp api/config/crd/bases/*.yaml charts/rlark-control-plane/files/crds/
+generate-crd-chart: generate-crd ## Generate CRDs used by the Helm chart via the files/crds symlink
 
 generate-crd-schema-docs: generate-crd ## Generate CRD schema reference docs
 	go run ./apps/rlark/cmd/crd-api-docgen api/config/crd/bases apps/rlark/docs/reference/crd.md
@@ -116,16 +119,15 @@ generate-web-models: generate-crd ## Generate TypeScript models from CRD manifes
 	npm ci --prefix apps/rlark-ui
 	npm run generate:crd-models --prefix apps/rlark-ui
 
-GENERATED_PATHS = api/config/crd/bases api/kubeclients 'api/rlark.io/**/zz_generated.deepcopy.go' apps/rlark/docs/reference/crd.md apps/rlark-ui/src/generated/rlark charts/rlark-control-plane/files/crds
+GENERATED_PATHS = api/config/crd/bases api/kubeclients 'api/rlark.io/**/zz_generated.deepcopy.go' apps/rlark/docs/reference/crd.md apps/rlark-ui/src/generated/rlark
 
 verify-generated: ## Fail if generated code/manifests/docs are out of date
 	@$(MAKE) generate $(MAKEOVERRIDES)
 	@if ! git diff --exit-code --stat -- $(GENERATED_PATHS); then \
 		echo ""; \
 		echo "ERROR: generated artifacts are out of date."; \
-		echo "The CRD manifests, deepcopy funcs, typed Go/TypeScript clients, CRD reference docs,"; \
-		echo "or the CRD copies bundled in the Helm chart do not match the Go types in"; \
-		echo "api/rlark.io/. Run 'make generate' and commit the result."; \
+		echo "The CRD manifests, deepcopy funcs, typed Go/TypeScript clients, or CRD reference docs"; \
+		echo "do not match the Go types in api/rlark.io/. Run 'make generate' and commit the result."; \
 		exit 1; \
 	fi
 	@if [ -n "$$(git ls-files --others --exclude-standard -- $(GENERATED_PATHS))" ]; then \

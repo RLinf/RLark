@@ -1,5 +1,19 @@
 # 配置项参考
 
+## Gateway 直连地址
+
+`--cluster-access-endpoints` 默认为 `*`，允许使用任意有效端口访问全局单播 IP 的 HTTPS 服务，包括私网地址。回环、链路本地、未指定和组播地址不在允许范围内。Gateway 为每个客户端固定一个符合规则的 IP。此策略不会将集群从 Relay 自动切换到 Direct。
+
+显式参数替换默认值。可重复传入 `--cluster-access-endpoints=api.example.com:6443=192.0.2.10` 指定多组主机、端口和 IP。IP 必须匹配当前 DNS 解析结果。规则中包含 `*` 时仍允许其他地址。`--cluster-access-endpoints=` 禁止直连。`rlarkadm` 的 `gateway-cluster-access-endpoints` 每项对应一个参数，省略或填写 `[]` 使用 Gateway 默认值，`[""]` 禁止直连。
+
+## Gateway 租户 MVP 模式
+
+Gateway 的布尔参数 `--tenant-mvp` 默认为 `false`。设为 `true` 时，成员使用带租户名称的登录账号，令牌仅适用于登录时选择的租户。启用时，已有成员会话需重新登录。租户成员和租户管理员即使只属于一个租户，也必须使用 `用户名@租户名` 登录。只有内置成员（`u-user`）可用 `user` 简写 `user@default`，且须在 `default` 租户拥有有效成员关系。运营账号继续使用管理后台。
+
+不同租户的成员和管理员可以使用相同的登录名。新开通的账号具有独立的凭据和用户 ID。所有租户均保留名称 `admin`。全局目录和 `default` 租户保留名称 `user`。其他租户中名为 `user` 的成员使用完整账号登录，例如 `user@Robotics`。改名和密码重置行为见[账号与成员名称](../api/reference.md)。
+
+创建租户管理员或成员需要设置新账号的初始密码。首次登录后，账号可直接按其角色权限进入租户工作区。新成员初始角色为普通成员，租户管理员可以将成员设为管理员，或撤销已委派的管理员角色。MVP 接口提供账号与成员列表、创建成员以及管理员角色管理。暂停及恢复租户、修改租户信息、移除成员、转让所有者、设置默认租户、租户用量和事件查询接口关闭。已有成员关系、租户状态和审计记录保留。
+
 ## 数据库配置
 
 Server 和 Controller Manager 通过 `--db-config` 加载核心 PostgreSQL 配置。Gateway 使用核心 HTTPS 服务；
@@ -37,10 +51,21 @@ connMaxIdleTime: 5m
 debug: false
 ```
 
+## 租户默认网络
+
+| 组件 | 选项 | 含义 |
+| --- | --- | --- |
+| Gateway | `--tenant-domain-pool-cidr` / `RLARK_TENANT_DOMAIN_POOL_CIDR` | 可选的 IPv4 预留网段，支持 /16 至 /24，用于在租户数据库中初始化 /24 子网。 |
+| Gateway | `--tenant-domain-writer` / `RLARK_TENANT_DOMAIN_WRITER` | 现有的数据库角色。Gateway 初始化时为其授予建域权限。 |
+| Controller Manager | `--tenant-domain-db-config` / `RLARK_TENANT_DOMAIN_DB_CONFIG` | 专用的租户数据库连接配置。路径非空时启用调和。 |
+| Controller Manager | `--global-domain-cidr` / `RLARK_GLOBAL_DOMAIN_CIDR` | 平台预留网段，默认 `10.240.0.0/24`。 |
+
+详见[网络管理](../admin-guide/network-security.md)。
+
 ## Gateway 应用数据库
 
 Gateway 通过 `--application-db-config` 选择 PostgreSQL 存储系统设置及默认登录账号。
-独立进程兼容模式允许空路径并使用 Secret；正式部署必须配置独立于核心的应用数据库，并启用核心归档及安全服务。
+Gateway 提供 HTTP 服务前必须装配租户存储并通过路由租户语义校验。正式部署使用独立于核心的应用数据库，并启用核心归档及安全服务。
 
 应用连接文件接受上表字段及 `sslMode`（`disable`、`require`、`verify-ca` 或 `verify-full`，默认 `disable`）。
 未知字段、无效端口或连接池参数，以及空主机、数据库、用户或密码均被拒绝。`debug` 可用于兼容旧文件，
@@ -59,6 +84,33 @@ sslMode: require
 迁移账号负责 schema/表创建；运行账号仅需应用数据读写权限，不需要 DDL 权限。
 部署及迁移步骤见[升级指南](../admin-guide/upgrade.md)。
 
+该库同时承载租户系统：租户、成员关系、用户租户偏好、配额、租户事件以及基础设施资源的租户归属绑定。
+Gateway 在应用数据初始化阶段创建这些表及保留租户 `default`；配置了 `--application-db-migration-config`
+时由其执行 DDL。配置应用库后，Gateway 在监听 HTTP 前必须连接该库并完成租户存储初始化。故障排查见[租户生命周期运维](../admin-guide/tenant-operations.md)。
+
+示例 Compose 部署 `apps/rlark/docs/examples/docker-compose.yml` 将 `app-db-config.yaml` 挂载到
+`/etc/rlark/app-db-config.yaml`，同时传入 `--application-db-config=/etc/rlark/app-db-config.yaml` 与
+`--use-database-user-system`，并通过 `APP_DB_CONFIG` 指定宿主机文件路径。默认文件对 Compose 的 PostgreSQL
+服务使用上述 camelCase 字段与 `sslMode: disable`。`KCP_IMAGE` 与 `POSTGRES_IMAGE` 覆盖 `kcp` 和
+`postgresql` 服务镜像。
+
+支持租户节点调度的配套镜像读取以下 Compose 配置。仅支持数据库用户系统的镜像会忽略这些环境变量，无法按节点分配调度。
+
+| Compose 变量 | 默认值 | 容器内用途 |
+| --- | --- | --- |
+| `DB_CONFIG` | `./compose-db-config.yaml` | 容器通过服务名 `postgresql` 连接核心库。宿主机开发使用 `db-config.yaml` |
+| `TENANT_DOMAIN_DB_CONFIG` | `./tenant-domain-db.yaml` | 控制器访问 Gateway 库的专用连接。Gateway 向 `TENANT_DOMAIN_WRITER`（默认 `rlark_domain_writer`）授予建域权限 |
+| `TENANT_DOMAIN_POOL_CIDR` | `10.241.0.0/16` | 按 /24 切分的租户 IPv4 地址池。使用未被其他基础设施占用、网络地址对齐的 /16 至 /24 网段 |
+| `GLOBAL_DOMAIN_CIDR` | `10.240.0.0/24` | 单独保留的平台网络 |
+| `NODE_ALLOCATION_DB_CONFIG` | `./node-allocation-db.yaml` | 只读挂载到 Controller Manager 的 `/etc/rlark/node-allocation-db.yaml`。`RLARK_NODE_ALLOCATION_DB_CONFIG` 指向该路径 |
+| `NODE_ALLOCATION_READER` | `rlark_node_reader` | Gateway 通过 `RLARK_NODE_ALLOCATION_READER` 获取要授予调度视图 SELECT 权限的角色名。显式设置为空表示由数据库管理员授权 |
+
+## 容器镜像构建参数
+
+`rlark`、`rlark-gateway` 与 `rlarkadm` Dockerfile 的构建阶段接受 `GOPROXY`（默认
+`https://proxy.golang.org,direct`）与 `GOSUMDB`（默认 `sum.golang.org`）。各应用 Makefile 在其镜像构建目标中
+暴露同名变量；快速开始脚本默认传入 `https://goproxy.cn,direct` 与 `sum.golang.org`。
+
 ## 托管控制面存储
 
 `rlarkadm` 控制面安装/升级和控制面 Helm Chart 强制使用 PostgreSQL。自动化控制面存储部署仅支持 Kubernetes；
@@ -71,6 +123,7 @@ Docker/Raw 安装器因存储引导生命周期不完整而拒绝控制面配置
 | `gateway-db` | `gatewayDB` | Gateway 运行连接；数据库及用户均与核心不同 |
 | `db-migration` | `dbMigration` | 核心 schema 所有者；host/port/database/TLS 模式与 `db` 相同 |
 | `gateway-db-migration` | `gatewayDBMigration` | Gateway schema 所有者，连接 Gateway 数据库 |
+| `node-allocation-db` | `nodeAllocationDB` | 可选的节点调度只读连接。使用与 Gateway 相同的主机、端口、数据库和 TLS 模式，账号独立于四个应用账号和引导账号 |
 | `postgresql.enabled` | `postgresql.enabled` | 显式部署安装器管理的 PostgreSQL；false/缺省表示外部数据库 |
 | `postgresql.user`、`postgresql.password` | 相同 | 独立于全部应用账号的引导凭据；仅内置实例必填 |
 
@@ -84,7 +137,7 @@ Docker/Raw 安装器因存储引导生命周期不完整而拒绝控制面配置
 重命名数据库、转移归属或迁移已填充的数据卷。
 
 Kubernetes 凭据分为 `rlark-core-db`、`rlark-gateway-db`、`rlark-core-db-migration`、`rlark-gateway-db-migration` 四个
-Secret。Server/Gateway 挂载自己的运行及初始化凭据，初始化后关闭所有者连接；Controller Manager 仅挂载核心运行凭据。
+Secret。Server/Gateway 挂载自己的运行及初始化凭据，初始化后关闭所有者连接；Controller Manager 挂载核心运行凭据。配置节点调度连接时，仅 Controller Manager 额外挂载独立的 `rlark-node-allocation-db` Secret。
 引导凭据供 PostgreSQL 使用，不提供给应用容器。
 仍需配置 Kubernetes RBAC、静态加密及受限运维访问；使用 Secret 不等同于授权体系重构。
 
@@ -92,17 +145,41 @@ Secret。Server/Gateway 挂载自己的运行及初始化凭据，初始化后�
 初始化自己的数据库，Controller Manager 校验核心迁移状态。Gateway 还要求 `--core-security`、`--core-archive`。`/readyz` 使用两秒超时检查
 已配置数据库；数据库故障使 readiness 不可用，不改变 liveness，也不回退到 Secret。
 
-Server 使用 `--db-migration-config=<owner-file>` 初始化核心表；已有公钥表直接使用，不合并旧 Secret，只有缺少表时才建表并导入旧公钥。Gateway 使用
+Server 使用 `--db-migration-config=<owner-file>` 初始化核心表；SSH 公钥初始化保留稳定 ID 并记录租户归属，操作步骤见[核心安全存储切换](../admin-guide/upgrade.md)。Gateway 使用
 `--application-db-migration-config=<owner-file>` 只在缺少 settings 表时建表并导入旧设置和固定账号密码哈希。已有表不再读取旧数据，即使表为空；没有旧数据
 时创建初始状态。缺少 `rlark-ui-auth` 时 Gateway 创建随机初始凭据。读取失败或冲突阻止启动，修复后可重试，不当作空数据处理。
 已有核心数据库原地保留，不复制数据库，不设应用初始化标记。不提供所有者连接参数时，独立进程使用配置的
 数据库账号初始化。
 
-Gateway 只使用 `rlark_gateway_settings`：`key`（text 主键）、`value`（JSONB）、`revision`（bigint，默认 1）。
+Gateway 使用 `rlark_gateway_settings`：`key`（text 主键）、`value`（JSONB）、`revision`（bigint，默认 1）。
 每个具体配置项使用点分 key，例如 `ssh.jumpHost`；数组、null 和空对象保留为 JSON 值，非空对象递归拆分。
-字段名不接受字面点号或空字符串。只支持代码固定的 `admin`、`user` 身份；密码哈希存为
+字段名不接受字面点号或空字符串。预置 `admin`、`user` 的引导密码哈希存为
 `auth.admin.passwordHash`、`auth.user.passwordHash`。普通系统配置接口不暴露或写入 auth 命名空间。
-缺少或损坏密码哈希会阻止启动或登录，已有表不通过旧 Secret 自动修复。不提供用户表或用户管理功能。
+缺少或损坏密码哈希会阻止启动或登录，已有表不通过旧 Secret 自动修复。
+
+Gateway 还拥有构成其用户目录的 `users` 与 `user_credentials` 两张表。`users` 保存 `id`、`username`（全局唯一）、
+`login_tenant_id`、`username_changed_at`、`display_name`、`platform_role`、`status` 与时间戳；`user_credentials` 保存 `subject_id`、`password_hash`、
+`must_change_password` 与 `updated_at`。两张表由 Gateway 启动初始化以 `IF NOT EXISTS` 创建。已有
+`rlark_gateway_settings` 但没有这两张表的部署会在下次启动时补建，并从已存密码哈希播种；重复启动不改写已有行。
+没有 `user_credentials` 行的账号可以被列出，但不能用本地密码认证。
+
+配置应用库后，Gateway 默认通过租户存储管理本地账号。启用 `--use-database-user-system` 后，数据库插件负责登录、账号校验和改密，租户存储仍负责成员关系和角色。详见[接入用户系统](../developer-guide/user-system.md)。
+
+RLark 自带官方数据库用户系统插件，在上述表之上实现完整的账号生命周期：账号的创建与
+删除、密码策略与临时密码重置、账号 ID 规则、平台登录流程，以及控制台中的账号管理与
+访问控制页面。用户 Provider 接口仍是库层面的扩展点，供需要替换该实现的部署使用；这些
+flag 不提供插件配置。
+
+数据库用户提供方为平台运营账号返回空的 `tenantIDs` 数组，即使数据库中仍有该账号的旧成员记录。内置 `admin` 使用不带租户后缀的用户名登录管理后台。租户管理员使用独立账号登录用户平台。
+
+带租户后缀的数据库登录先按租户名称或 ID 匹配一个可见租户，再从该租户的有效用户成员中定位账号并校验密码。租户内按成员关系上的用户名登录，不同租户可以使用相同的成员名。目录中的全局用户名和成员名可以不同。旧版成员表没有用户名列时使用目录名。对于绑定了登录租户的账号，或短用户名匹配多个有效账号时，裸用户名登录返回 `401`。独立部署且没有租户表时，租户后缀可使用 `default` 或 `Default`。独立用户管理接口创建账号时要求用户名未被占用。删除账号须提供全局目录用户名。如果该名称在目录和有效成员关系中对应多个活跃账号，接口返回 `409`。仅匹配成员名无法删除账号。
+
+租户 MVP 通过租户成员表单同时创建账号和成员关系，不开放独立目录账号的创建和删除接口，也不开放成员移除和所有权转移接口。普通账号须有有效成员关系才能登录。
+
+未启用租户 MVP 时，创建独立目录账号不会授予成员关系。配置租户系统时，尚未加入租户的账号在创建、列表和详情中均返回空的 `tenantIDs` 数组。仅当独立目录的两张租户表均不存在时才使用默认工作区。租户表不完整时请求失败。删除仍有有效成员关系的账号返回 `409`。请先按需转移所有权，再通过租户管理移除成员关系后重试。请求与错误说明见[账号接口](../../api/swagger.yaml)。
+
+数据库用户提供方在验证密码成功后，将该凭据的强制改密标记传给会话签发方。
+数据库账号会话以不可变的账号 ID 标识用户。新账号首次登录后可以使用已分配的权限。标记为必须改密的会话可查看本人资料并修改密码，改密后的会话保留账号 ID 和原租户绑定。若使用用户名作为主体的旧会话无法读取资料，请重新登录。
 
 ## rlark-server
 
@@ -153,9 +230,14 @@ API 网关。处理所有 REST API 请求，包括集群管理、任务管理和
 | `--addr` | string | `:8080` | API 网关绑定地址；`rlarkadm` 会覆盖为 `:8090` |
 | `--db-config` | string | `""` | 旧归档标记；非空选择核心服务，不读取文件 |
 | `--application-db-config` | string | `""` | Gateway 独立 PostgreSQL 连接；独立进程兼容启动导入旧应用 Secret |
+| `--registry-self-service` | bool | `true` | 允许具备写权限的成员维护本租户镜像凭据。设为 false 可关闭租户维护入口。后台运营始终只读。 |
+| `--storage-url-ttl-seconds` | int | `300` | 单个对象 GET URL 的最大有效期，1–300 秒 |
 | `--storage-managed` | bool | `false` | 要求应用 PostgreSQL 及核心服务 |
 | `--application-db-migration-config` | string | 空 | 启动时使用并关闭的 Gateway 所有者连接 |
-| `--core-security` | bool | `false` | SSH 公钥接口转发至 Server；要求核心数据库及旧公钥导入完成 |
+| `--node-allocation-reader` | string | `RLARK_NODE_ALLOCATION_READER` 或空 | 需要 `--application-db-config`。初始化时向指定的已有角色授予调度视图 SELECT 权限。仅支持小写 PostgreSQL 标识符，禁止 `public` |
+| `--tenant-mvp` | bool | `false` | 将成员会话绑定到单个工作区，租户管理范围见本页的 Gateway 租户 MVP 模式 |
+| `--use-database-user-system` | bool | `false` | 已配置应用库时选用数据库用户插件 |
+| `--core-security` | bool | `false` | 使用管理员双向 TLS 通过 Server 管理 SSH 公钥。使用 PostgreSQL 时必须启用。关闭时 Gateway 直接使用租户登记 Secret。 |
 | `--core-archive` | bool | `false` | 使用核心快照查询与持久化 Job 恢复服务；要求 Server PostgreSQL |
 | `--server-address` | string | `https://rlark-server.rlark-system.svc:8443` | 证书签名的 RLark Server 地址 |
 | `--kubeconfig` | string | `$KUBECONFIG` | kubeconfig 文件路径 |
@@ -177,6 +259,8 @@ rlark-gateway \
 
 ## rlark-controller-manager
 
+Controller Manager 可通过 `--node-allocation-db-config=<file>` 从 Gateway 应用数据库读取版本化视图 `rlark_node_scheduling_v1`。配置文件应使用具有数据库 CONNECT、模式 USAGE 和该视图 SELECT 权限的账号。先启动 Gateway 初始化视图，再启用按分配调度。启用该视图后，只有当前有效的调度授权允许新派发，包括默认租户的历史节点。空授权集不允许派发。视图不可用时控制器停止新派发，在重新调谐时重试。命令行和环境变量都未提供连接时，控制器仅调度到任务所属租户拥有的节点。其他租户独占预留的节点不会入选；共享分配只在有效且具有 schedule 权限时生效。多个集群有同名节点时，按名称匹配的分配不能用于调度。
+
 控制器管理器。调和 Job 和 Domain 资源。
 
 | 参数 | 类型 | 默认值 | 说明 |
@@ -186,6 +270,7 @@ rlark-gateway \
 | `--storage-managed` | bool | `false` | 要求已迁移的 PostgreSQL 并拒绝 Secret 持久化；启动不执行 DDL |
 | `--leader-election` | bool | `true` | 启用 Leader Election（高可用） |
 | `--leader-election-key` | string | `rlark-controller-manager` | Leader Election 锁键（`name` 或 `namespace/name`） |
+| `--node-allocation-db-config` | string | `RLARK_NODE_ALLOCATION_DB_CONFIG` 或空 | 节点调度只读连接文件。命令行参数优先于环境变量 |
 | `--leader-election-id` | string | `""` | 预留的参与者标识；controller-runtime 当前自行生成标识 |
 | `--metrics-bind-address` | string | `:8080` | Metrics 端点绑定地址 |
 | `--health-probe-bind-address` | string | `:8081` | 健康检查端点绑定地址 |
@@ -241,9 +326,10 @@ rlark-controller-manager \
 | `--client-key` | string | `""` | 客户端 TLS 私钥路径 |
 | `--ca-cert` | string | `""` | CA 证书路径 |
 | `--insecure-skip-tls-verify` | bool | `false` | 跳过 TLS 证书验证 |
-| `--agent-type` | string | `kubernetes` | 启动 Runtime：kubernetes/docker/raw；兼容旧大小写输入；Docker/Raw 有开发中的 node-only 服务路径，不支持工作负载执行 |
+| `--agent-type` | string | `kubernetes` | 启动 Runtime：kubernetes/docker/raw；兼容旧大小写输入；Docker/Raw 节点管理与显式启用 Docker 执行具有不同[合同](../api/reference.md) |
 | `--node-state-dir` | string | `/var/lib/rlark/agent` | Docker/Raw 私有持久标签目录（0700），仅 Linux 服务进程 |
 | `--docker-endpoint` | string | `""` | Docker 专用可选本机 `unix:///path` 端点，用于有界只读版本探测，不代表执行能力 |
+| `--docker-execution-enabled` | bool | `false` | 显式启用 UniversalPod 节点执行 preview；要求 Docker node 模式和本机 unix Docker 端点，见[执行合同](../api/reference.md) |
 | `--mode` | string | `cluster` | Agent 角色：cluster 或 node |
 | `--node-startup` | string | `external` | cluster 专属节点部署责任：external 或 embedded；managed 不支持 |
 | `--embedded-node-metrics-bind-address` | string | `:8082` | 仅 cluster+embedded；节点健康/metrics/pprof，与 cluster metrics 使用独立端口；`0` 禁用 |
@@ -345,7 +431,7 @@ options:
   task-runtime-resync-period: 0s
 ```
 
-执行 `rlark-agent check-config --config agent.yaml` 做本地校验，或 `rlark-agent print-config --config agent.yaml` 校验并输出脱敏有效选项及来源。两个子命令接受与正常启动相同的配置参数，可放在子命令前后；均不连接或启动 worker。旧诊断 flag 不再接受。文件路径相对于配置目录解析，CLI/环境路径相对于启动工作目录解析。不做 Shell/环境插值或文件热更新，配置变化需要重启。本加载器不支持 managed 部署、文件监听和共享 rollout desired 状态。
+执行 `rlark-agent check-config --config agent.yaml` 做本地校验，或 `rlark-agent print-config --config agent.yaml` 校验并输出脱敏有效选项及来源。两个子命令接受与正常启动相同的配置参数，可放在子命令前后；均不连接或启动 worker。旧诊断 flag 不再接受。`rlark-agent healthcheck --url http://127.0.0.1:8081/readyz` 用于容器健康检查，以有界超时（默认 2 秒）访问本地 Agent `/livez` 或 `/readyz` 端点；不加载凭据、不连接控制面，连接失败或非 200 响应返回非零退出码。文件路径相对于配置目录解析，CLI/环境路径相对于启动工作目录解析。不做 Shell/环境插值或文件热更新，配置变化需要重启。本加载器不支持 managed 部署、文件监听和共享 rollout desired 状态。
 
 优先级为显式 CLI > 文件 > 下列兼容环境默认来源 > 内置默认值。诊断显示来源层，任意字符串（包括路径、身份和 SSH 密钥材料）脱敏；仅显示已校验角色/Runtime 枚举和 typed 数字/bool/duration。输出不能作为可复用配置文件。
 
@@ -455,7 +541,7 @@ Gateway 使用的对象存储后端配置。
 | `plane` | string | — | 必填：`control`（控制面）或 `data`（数据面） |
 | `control-plane-address` | string | `""` | Server HTTPS/WSS 地址；数据面部署时必填 |
 | `server-address` | string | `https://rlark-server.<命名空间>.svc:8443` | Gateway 与 Controller Manager 访问 Server 使用的地址；默认指向部署命名空间内的 Server Service |
-| `db` | DBConfig | 未设置 | 数据库配置；在 `rlarkadm` 部署中启用 PostgreSQL 组件 |
+| `db` | DBConfig | 未设置 | 核心运行连接。完整的连接字段见本页「托管控制面存储」 |
 | `kubernetes` | KubernetesEnv | 未设置 | Kubernetes 部署环境 |
 | `docker` | DockerEnv | 未设置 | Docker 部署环境 |
 | `raw` | RawEnv | 未设置 | Raw 部署环境 |
@@ -608,3 +694,5 @@ kubernetes:
   agent-image: ghcr.io/rlinf/rlark:v0.1.1
   image: ghcr.io/rlinf/rlark:v0.1.1
 ```
+
+新建本地账号获得稳定的 `u-` 标识，可使用初始密码登录。更换密码后，后续请求使用改密返回的新令牌。

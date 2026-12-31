@@ -1,4 +1,6 @@
 import type { Activity, LayoutDashboard } from "lucide-react";
+import type { Copy } from "./i18n";
+import type { TenantCapability } from "./utils/tenant";
 import type { MountType, PullProgressEntry } from "./data";
 import type { CRDVolume } from "./crdModels";
 
@@ -11,12 +13,21 @@ export type Page =
   | "storageClass"
   | "files"
   | "api"
-  | "ssh-keys";
+  | "ssh-keys"
+  | "image-registries"
+  | "users"
+  | "tenant-settings"
+  | "no-tenant";
 
 export type NavParent = {
   id: Page;
   icon: typeof LayoutDashboard;
-  children?: { id: Page; icon: typeof LayoutDashboard }[];
+  children?: {
+    section: string;
+    label: keyof Copy["nav"];
+    icon: typeof LayoutDashboard;
+    capability?: TenantCapability;
+  }[];
 };
 
 export interface ResourceRow {
@@ -28,6 +39,9 @@ export interface ResourceRow {
 
 export interface ClusterSummary {
   id: string;
+  clientId?: string;
+  uid?: string;
+  tenantId?: string;
   agentNamespace: string;
   name: string;
   type: "Cloud" | "Embodied" | "Hybrid" | string;
@@ -111,6 +125,9 @@ export interface RoleResource {
   memory: string;
   gpu: string;
   devices: Array<{ name: string; quantity: string }>;
+  placementDevice?: string;
+  automaticDevice?: string;
+  deviceSelectionEdited?: boolean;
   image: string;
   prepareScript: string;
   envs: Array<{ key: string; value: string }>;
@@ -193,6 +210,8 @@ export interface CRDNode {
   kind: string;
   metadata: {
     name: string;
+    uid?: string;
+    resourceVersion?: string;
     namespace?: string;
     // metadata.labels on the management Node CR only receives RLark system
     // labels written by the Agent; it is not a complete mirror of the
@@ -250,6 +269,15 @@ export interface CRDNode {
     observedNodeLabels?: Record<string, string>;
     // Backend observation, never a fallback for control-plane administrator metadata.
     observedNodeAnnotations?: Record<string, string>;
+    nodeLabelsStatus?: {
+      observedGeneration?: number;
+      desiredRevision?: string;
+      appliedRevision?: string;
+      state: "Pending" | "Applied" | "Conflict" | "Failed";
+      reason?: string;
+      message?: string;
+      observedAt: string;
+    };
     nodeAnnotationsStatus?: {
       observedGeneration?: number;
       desiredRevision?: string;

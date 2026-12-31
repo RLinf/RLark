@@ -31,11 +31,13 @@ import (
 
 func universalPodFixture() (*api.Task, *api.Cluster, *api.Node) {
 	cluster := &api.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-c", UID: "cluster-uid"}, Spec: api.ClusterSpec{AgentNamespace: "rlark-c", ManagementMode: api.ClusterManagementModeNodeOnly}}
-	tenant.SetIdentity(cluster, "tenant-a", "")
+	tenant.SetIdentity(cluster, "tenant-a", "", "")
 	node := &api.Node{ObjectMeta: metav1.ObjectMeta{Namespace: "rlark-c", Name: "node-a", UID: "node-uid", OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Cluster", Name: cluster.Name, UID: cluster.UID}}}, Spec: api.NodeSpec{Identity: api.NodeIdentity{ID: "node-business-id", Tenant: "tenant-a"}, Runtime: api.NodeRuntimeReference{Type: api.AgentTypeDocker}}}
-	tenant.SetIdentity(node, "tenant-a", "")
+	tenant.SetIdentity(node, "tenant-a", "", "")
+	node.Status.NodeServiceSessionID = "session"
+	node.Status.AgentService = &api.NodeAgentService{SessionID: "session", ExecutionSupported: true, ExecutionReason: "UniversalPodDockerPreview", ReceivedAt: metav1.Now()}
 	task := &api.Task{ObjectMeta: metav1.ObjectMeta{Namespace: "rlark-c", Name: "demo", UID: "task-uid", Generation: 1}, Spec: api.TaskSpec{Role: "worker", Runtime: api.TaskRuntimeSpec{Kind: "Docker"}, Workload: api.TaskWorkloadSpec{Kind: "rlinf.io/universal-pod", Version: "v1", Carrier: api.TaskWorkloadCarrier{Type: "rlinf.io/universal-pod", Version: "v1", Parameters: ext.JSON{Raw: []byte(`{"replicas":2}`)}}, Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{{Name: "main", Image: "busybox"}, {Name: "sidecar", Image: "busybox"}}}}}}}
-	tenant.SetIdentity(task, "tenant-a", "")
+	tenant.SetIdentity(task, "tenant-a", "", "")
 	task.Spec.Workload.Template.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080}}
 	return task, cluster, node
 }
@@ -110,6 +112,68 @@ func memoryUnitAPI(t *testing.T) *generatedfake.Clientset {
 		return true, nil, c.Tracker().Update(gvr, p, p.Namespace)
 	})
 	return c
+}
+
+func TestUniversalPodScaleDownRetainsCompletedReplica(t *testing.T) {
+	ctx := t.Context()
+	task, cluster, node := universalPodFixture()
+	s := runtime.NewScheme()
+	if err := api.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&api.Task{}).WithObjects(task, cluster, node).Build()
+	store, err := universalpod.NewStore(memoryUnitAPI(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Reconciler{Client: c, Scheme: s, UniversalPods: store}
+	key := client.ObjectKeyFromObject(task)
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	pods, err := store.List(ctx, task.Namespace)
+	if err != nil || len(pods) != 2 {
+		t.Fatalf("initial replicas: %v %+v", err, pods)
+	}
+	for i := range pods {
+		p := &pods[i]
+		o := &api.UniversalPodObservation{ObjectUID: string(p.UID), ObservedGeneration: p.Generation, ExecutionID: p.Spec.Execution.ID, Version: p.Spec.Execution.Version, ReceivedAt: metav1.Now(), Phase: api.PodPhaseRunning}
+		if p.Spec.Unit == "replica-0" {
+			o.Phase, o.Terminal = api.PodPhaseSucceeded, true
+		}
+		p.Status.Observation = o
+		if _, err := store.UpdateStatus(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Get(ctx, key, task); err != nil {
+		t.Fatal(err)
+	}
+	task.Spec.Workload.Carrier.Parameters.Raw = []byte(`{"replicas":1}`)
+	task.Generation++
+	if err := c.Update(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		reconcile()
+	}
+	for _, old := range pods {
+		p, err := store.Get(ctx, old.Namespace, old.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if old.Spec.Unit == "replica-0" {
+			if !reflect.DeepEqual(p.Spec, old.Spec) || !universalpod.CurrentObservation(p) || !universalpod.TerminalRun(p) {
+				t.Fatal("completed replica changed")
+			}
+		} else if !p.Spec.Execution.Stopped || p.DeletionTimestamp.IsZero() {
+			t.Fatal("running surplus replica not stopped")
+		}
+	}
 }
 
 func TestUniversalPodControlLifecycle(t *testing.T) {
@@ -244,6 +308,12 @@ func TestUniversalPodPlacementDeniesUnprovenBindings(t *testing.T) {
 			c.Spec.ManagementMode = api.ClusterManagementModeClusterAgent
 		}},
 		{"ownership", func(_ *api.Task, _ *api.Cluster, n *api.Node) { n.OwnerReferences = nil }},
+		{"disabled", func(_ *api.Task, _ *api.Cluster, n *api.Node) { n.Status.AgentService.ExecutionSupported = false }},
+		{"unobserved-label", func(t *api.Task, _ *api.Cluster, n *api.Node) {
+			n.Spec.NodeLabels = map[string]string{"zone": "new"}
+			n.Status.ObservedNodeLabels = map[string]string{"zone": "old"}
+			t.Spec.Workload.Template.Spec.NodeSelector = map[string]string{"zone": "new"}
+		}},
 		{"cordoned", func(_ *api.Task, _ *api.Cluster, n *api.Node) { n.Spec.Unschedulable = true }},
 		{"raw", func(_ *api.Task, _ *api.Cluster, n *api.Node) { n.Spec.Runtime.Type = api.AgentTypeRaw }},
 		{"no-explicit-node", func(t *api.Task, _ *api.Cluster, _ *api.Node) { t.Spec.Workload.Template.Spec.NodeName = "" }},

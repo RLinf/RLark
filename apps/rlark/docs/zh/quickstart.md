@@ -14,7 +14,7 @@ Compose 使用 `CORE_IMAGE` 和 `GATEWAY_IMAGE`，不再使用共享 `IMAGE`，
 | 方式 | 说明 | 适合 |
 |------|------|------|
 | [**A: 一键部署（CLI）**](#a-cli) | 一个脚本完成所有部署：控制面、数据面、跨集群测试 | 快速体验、CI/CD |
-| [**B: UI 交互式**](#b-ui) | 启动控制面 + UI，通过管理平台纳管集群、下发任务 | 理解流程、演示 |
+| [**B: UI 交互式**](#b-ui) | 启动控制面 + UI，在管理后台纳管集群，在业务平台提交任务 | 理解流程、演示 |
 
 ---
 
@@ -27,7 +27,7 @@ Compose 使用 `CORE_IMAGE` 和 `GATEWAY_IMAGE`，不再使用共享 `IMAGE`，
 | kubectl | >= 1.28 | 与集群交互 |
 | jq | >= 1.6 | 解析 JSON |
 | curl | >= 7.68 | 调用 Gateway REST API |
-| python3 | >= 3.8 | 处理 kubeconfig |
+| python3 | >= 3.8 + PyYAML | 处理 kubeconfig |
 | node + npm | >= 18 | UI 开发服务器（仅方式 B） |
 
 无需 root 权限，但当前用户必须有权访问 Docker daemon（例如加入系统的 Docker 用户组，或使用 Docker Desktop）。开始前请验证：
@@ -40,14 +40,14 @@ docker info
 
 ### 失败后恢复
 
-脚本再次启动时会清理由上一次运行遗留的资源。修复报错原因后，重新运行同一脚本即可。如果自动清理无法继续，请先手动清理本地环境：
+首次运行请使用空目录的绝对路径。两个控制面脚本都会在目录内写入 `.rlark-quickstart` 标记。再次运行会覆盖生成的文件并重建本地 Compose 数据卷，其他文件会保留。目录缺少标记、包含符号链接或属于其他用户时，请换用新的空目录。手动删除旧文件前请先备份需要保留的凭据。修复报错原因后，重新运行同一脚本即可。如果自动清理无法继续，请先手动清理本地环境：
 
 ```bash
 docker compose -f apps/rlark/docs/examples/docker-compose.yml down -v
 kind delete cluster --name rlark-data-1
 kind delete cluster --name rlark-data-2
 docker rm -f local-registry
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-*
+# 核对运行目录中的文件，仅手动移除不再需要的快速开始文件。
 ```
 
 清理时提示资源不存在可以安全忽略。上述命令会删除快速开始环境的状态，包括本地 PostgreSQL 数据卷；需要保留数据的环境请勿执行。
@@ -57,7 +57,7 @@ rm -rf /tmp/rlark /tmp/kind-kubeconfig-*
 <a name="a"></a>
 ## A: 一键部署（CLI）
 
-一个脚本构建镜像、启动控制面、创建 kind 集群、部署 Agent 并执行跨集群连通性测试。
+一个脚本构建镜像、启动控制面、创建 kind 集群、部署 Agent 并执行跨集群连通性测试。请先克隆 RLark 代码仓库，并在克隆后的仓库目录内运行：脚本会以脚本自身所在路径的仓库为源码，编译二进制并构建容器镜像。
 
 ### 1. 运行脚本
 
@@ -70,7 +70,7 @@ bash apps/rlark/docs/examples/quickstart.sh
 | 步骤 | 说明 |
 |------|------|
 | 0 | 检查前置依赖 |
-| 1 | 创建运行时目录 `/tmp/rlark` |
+| 1 | 创建运行时目录 `~/.rlark/quickstart`（或 `$RLARK_RUNTIME_DIR`） |
 | 2 | 启动本地 Docker Registry |
 | 3 | 编译 5 个二进制文件，构建 Docker 镜像并推送到本地 Registry |
 | 4 | 确保 kind 节点镜像可用 |
@@ -79,7 +79,7 @@ bash apps/rlark/docs/examples/quickstart.sh
 | 7 | 启动控制面组件（server、gateway、controller-manager） |
 | 8 | 创建 kind 集群（`rlark-data-1`、`rlark-data-2`） |
 | 9 | 部署 Agent（签发证书、RBAC、集群 Agent Deployment 与节点 Agent DaemonSet） |
-| 10 | 验证节点注册 |
+| 10 | 核对 kind 节点身份并确认默认租户的独占调度授权 |
 | 11 | 创建跨集群测试资源（Workspace、Domain、Job） |
 | 12 | 验证跨集群网络连通性 |
 
@@ -100,9 +100,22 @@ CLUSTER_COUNT=3 KIND_IMAGE=kindest/node:v1.32.0 \
 
 # 为示例工作负载镜像指定其他 Ray 版本（默认：2.9.0）
 RAY_VERSION=2.9.3 bash apps/rlark/docs/examples/quickstart.sh
+
+# 将生成文件和 kubeconfig 存放到其他目录（默认：~/.rlark/quickstart）
+RLARK_RUNTIME_DIR="$HOME/rlark-quickstart" bash apps/rlark/docs/examples/quickstart.sh
+
+# 从其他镜像仓库拉取 kcp 或 PostgreSQL（Compose 默认：ghcr.io/kcp-dev/kcp:v0.30.0、postgres:15）
+KCP_IMAGE=registry.example.com/kcp:v0.30.0 POSTGRES_IMAGE=registry.example.com/postgres:15 \
+  bash apps/rlark/docs/examples/quickstart.sh
 ```
 
-`CLUSTER_COUNT` 控制创建多少个 `rlark-data-N` 集群。`KIND_IMAGE` 必须是 kind 兼容的节点镜像；脚本会先检查本地 Docker 镜像缓存，再尝试从 Docker Hub 和配置的镜像源拉取。`RAY_VERSION` 决定示例跨集群工作负载使用的 `rayproject/ray` 标签；脚本会追加 `-py310`（ARM 主机上追加 `-py310-aarch64`），并以 `localhost:5555/ray:quickstart` 推送到本地 registry。该镜像有数 GB，首次运行需要预留磁盘空间和拉取时间。
+`CLUSTER_COUNT` 控制创建多少个 `rlark-data-N` 集群。`KIND_IMAGE` 必须是 kind 兼容的节点镜像；脚本会先检查本地 Docker 镜像缓存，再尝试从 Docker Hub 和配置的镜像源拉取。`RLARK_RUNTIME_DIR` 把所有生成文件（kubeconfig、kind 配置、数据库与应用配置文件、证书）集中在一个目录下；默认值位于 `$HOME` 下，因为 Docker Desktop 只与容器共享 `$HOME`，`/tmp` 中的文件无法挂载。`APP_DB_CONFIG` 指定 Compose 挂载的 Gateway 应用数据库配置文件，默认为 `docker-compose.yml` 同目录的 `app-db-config.yaml`。`KCP_IMAGE` 与 `POSTGRES_IMAGE` 用于在无法访问默认镜像仓库的受限网络中覆盖 Compose 镜像。`RAY_VERSION` 决定示例跨集群工作负载使用的 `rayproject/ray` 标签；脚本会追加 `-py310`（ARM 主机上追加 `-py310-aarch64`），并以 `localhost:5555/ray:quickstart` 推送到本地 registry。该镜像有数 GB，首次运行需要预留磁盘空间和拉取时间。
+
+两个控制面启动脚本都将节点调度读账号文件复制到 `$RLARK_RUNTIME_DIR/node-allocation-db.yaml`（默认位于 `$HOME/.rlark/quickstart`）。使用支持节点分配的配套镜像时，Controller Manager 通过该账号读取 Gateway 的调度视图。直接运行 Compose 或复用已有数据卷时，参见[控制面部署](admin-guide/control-plane.md)。
+
+示例为平台预留 `10.240.0.0/24`，并从 `10.241.0.0/16` 为租户逐个分配 /24 网段。复用 PostgreSQL 数据卷时，启动租户版本镜像前须创建建域专用账号，授予数据库 CONNECT 和 schema USAGE 权限。详见[配置参考](reference/configuration.md)。
+
+镜像构建期间的 Go 模块下载通过 `GOPROXY` 与 `GOSUMDB` 构建参数控制。快速开始脚本默认传入 `GOPROXY=https://goproxy.cn,direct` 与 `GOSUMDB=sum.golang.org`。在受限网络环境中可通过同名环境变量显式覆盖。直接在各应用 Makefile 中运行 `make docker-build` / `make docker-push` 时，也可以用 `GOPROXY=... GOSUMDB=...` 传入相同值。
 
 ### 2. 登录 UI
 
@@ -129,7 +142,7 @@ docker compose -f apps/rlark/docs/examples/docker-compose.yml down
 kind delete cluster --name rlark-data-1
 kind delete cluster --name rlark-data-2
 docker rm -f local-registry
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-*
+# 核对运行目录中的文件，仅手动移除不再需要的快速开始文件。
 ```
 
 ---
@@ -185,9 +198,9 @@ bash apps/rlark/docs/examples/quickstart-cp.sh --no-ui
 ### 2. 在管理平台创建集群
 
 1. 打开 `http://localhost:5173/admin`，以 `admin` 登录
-2. 进入**集群管理** → **创建集群**
-3. 输入集群名称（如 `my-cluster`）
-4. 点击**签发证书** — UI 会显示 Server 地址和完整 `DeployConfig` YAML
+2. 打开**集群管理**中的集群列表，选择**创建集群**
+3. 在浮动面板中选择**集群统一接入（Kubernetes）**并输入集群 ID（如 `my-cluster`）
+4. 点击**创建集群** — 仅创建空集群，不签发凭据。手工部署时在**接入管理 → 添加接入凭据**显式签发并安全复制部署文本；下方脚本会自行申请凭据
 5. 记下输入的集群名称（如 `my-cluster`），供下一步使用
 
 ### 3. 部署数据面
@@ -230,11 +243,13 @@ KIND_IMAGE=kindest/node:v1.32.0 \
   bash apps/rlark/docs/examples/quickstart-dp.sh --cluster-id my-cluster
 ```
 
+分步部署时，控制面与数据面脚本使用相同的 `RLARK_RUNTIME_DIR`。控制面脚本在该目录根部生成 `kcp-kubeconfig.yaml`，供数据面 Agent 使用。
+
 `CLUSTER_COUNT` 不是 `quickstart-dp.sh` 的输入；该脚本会根据传入的集群 ID 在内部计算它。仅在运行一键脚本 `quickstart.sh` 时设置 `CLUSTER_COUNT`。
 
 ### 4. 验证集群和节点
 
-**通过 UI：** 管理平台 → 集群与节点。确认两个集群均在线且节点已同步。
+**通过 UI：** 管理平台 → 集群与节点。确认两个集群均在线且节点已同步。在**节点管理**中将示例节点分配给默认租户，再提交任务。一键脚本会自动执行此步骤，无法确认授权时会停止。
 
 **通过 API：** 除 `/api/v1/auth/login` 外，所有 `/api/v1` 路由都需要 JWT，因此需先登录，并把返回的 token 作为 bearer token 发送。`admin` 密码由 quickstart 脚本打印，同时保存在 `rlark-ui-auth` Secret 中。
 
@@ -303,14 +318,14 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
 
 #### 6.3 验证跨集群连通性
 
-任务运行后，检查 client pod 日志确认可访问 server：
+此示例使用默认租户。两个负载运行后，在 `ns-default` 中找到客户端 Pod，从该 Pod 向服务端发送请求。使用业务租户时，两个数据面均使用 `ns-<租户 ID>`。
 
 ```bash
 # 查找 client pod
-kubectl --kubeconfig /tmp/kind-kubeconfig-2 get pods -n rlark-system
+kubectl --kubeconfig ~/.rlark/quickstart/kind-kubeconfig-2 get pods -n ns-default
 
 # 从 client pod 测试连通性
-kubectl --kubeconfig /tmp/kind-kubeconfig-2 exec -n rlark-system \
+kubectl --kubeconfig ~/.rlark/quickstart/kind-kubeconfig-2 exec -n ns-default \
   <client-pod名称> -c main -- \
   python -c "import urllib.request; print(urllib.request.urlopen('http://<server-pod名称>.rlark-domain:8000').status)"
 ```
@@ -340,8 +355,7 @@ kind delete cluster --name rlark-data-2
 # 删除本地 Registry
 docker rm -f local-registry
 
-# 清理运行时文件
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-*
+# 核对运行目录中的文件，仅手动移除不再需要的快速开始文件。
 ```
 
 ---

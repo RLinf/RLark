@@ -1,7 +1,15 @@
 # Platform User Guide
 
-This guide assumes an administrator has deployed the control plane and onboarded at least one data-plane cluster. Platform users can then discover available resources, submit jobs, inspect Workers, use WebTerminal, and manage storage and SSH keys.
+## Tenants and users
 
-Choose a task from the sidebar. Each guide gives the shortest UI path for completing its task and an **API equivalent** that links to the reference. Request bodies and curl commands are maintained centrally in [API Examples](../api/examples.md).
+| Your role | Common tasks | Guide |
+| --- | --- | --- |
+| Tenant member | Sign in, switch workspaces, change your username or password, and check your role | [Tenant workspaces and accounts](tenant-accounts.md) |
+| Tenant administrator | Create users and grant or remove administrator access | [Account and access management](tenant-accounts.md#manage-access-within-a-tenant) |
+| Platform operator | Provision a tenant and its first administrator, allocate nodes and reclaim them | [Tenant lifecycle operations](../admin-guide/tenant-operations.md) |
 
-This section covers only what a platform user can do with their own credentials: discovering compute, submitting and inspecting jobs, attaching storage, and connecting over SSH or WebTerminal. Deploying the control plane, onboarding clusters, and managing nodes or Agents are administrator tasks and belong in the [Administrator Guide](../admin-guide/index.md). Exact API paths, fields, and CLI flags belong in the [Reference](../reference/index.md).
+## Use your workspace
+
+After signing in, check your tenant in the [console](console.md), find [available nodes](clusters-nodes.md), then [submit and manage Jobs](jobs.md). Before cloning a Job, check its [storage mounts](storage.md) and your [personal SSH keys](ssh-keys.md).
+
+These guides assume an administrator has deployed the control plane and onboarded at least one data-plane cluster. See the [Administrator Guide](../admin-guide/index.md) for deployment and operations, the [Reference](../reference/index.md) for API paths and fields, and [API Examples](../api/examples.md) for sample requests.

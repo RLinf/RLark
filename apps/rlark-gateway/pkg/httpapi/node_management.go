@@ -50,7 +50,7 @@ func (g *Gateway) listDataPlaneNodes(c *gin.Context) {
 
 	clusters, err := g.kubeClient.RlinfV1alpha1().Clusters().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		respondKubeError(c, err.Error(), err)
+		respondKubeError(c, "list Clusters", err)
 		return
 	}
 
@@ -73,7 +73,7 @@ func (g *Gateway) listDataPlaneNodes(c *gin.Context) {
 		}
 		nodes, err := g.fetchDataPlaneNodes(ctx, agentID)
 		if err != nil {
-			result.Error = err.Error()
+			result.Error = inventoryUnavailable(c)
 		} else {
 			result.Nodes = nodes
 		}
@@ -81,6 +81,12 @@ func (g *Gateway) listDataPlaneNodes(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"clusters": results})
+}
+
+func inventoryUnavailable(c *gin.Context) string {
+	return localizedMessage(requestLanguage(c),
+		"暂时无法获取节点，请检查集群 Agent 连接和权限后重试。",
+		"Node list unavailable. Check the cluster Agent connection and permissions, then retry.")
 }
 
 // fetchDataPlaneNodes GET /api/v1/nodes from one data-plane cluster.
@@ -92,12 +98,12 @@ func (g *Gateway) fetchDataPlaneNodes(ctx context.Context, agentID string) ([]da
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("agent returned HTTP %d", resp.StatusCode)
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read response body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("agent returned HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
 	var nodeList corev1.NodeList
@@ -309,18 +315,29 @@ func (g *Gateway) setDataPlaneNodeLabel(c *gin.Context, enable bool) {
 	}
 	resp, err := g.proxyKubeRequestWithHeaders(ctx, http.MethodPatch, agentID, kubePath, patchBody, headers)
 	if err != nil {
-		respondError(c, http.StatusBadGateway, CodeUpstreamUnavailable, fmt.Sprintf("proxy request: %v", err))
+		respondError(c, http.StatusBadGateway, CodeUpstreamUnavailable, "node enrollment request failed; reread before retrying")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 		respondError(c, http.StatusBadGateway, CodeUpstreamUnavailable, "read enrollment response failed; reread before retrying")
 		return
 	}
 	if resp.StatusCode >= 300 {
-		c.Data(resp.StatusCode, resp.Header.Get("Content-Type"), body)
+		// Native Status messages can contain the Agent identity and internal
+		// cluster details. Preserve common retry and authorization semantics.
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			respondError(c, http.StatusForbidden, CodeForbidden, localizedMessage(requestLanguage(c),
+				"节点标签变更被拒绝，请检查集群 Agent 权限。", "Node label change denied. Check cluster Agent permissions."))
+		case http.StatusConflict:
+			respondError(c, http.StatusConflict, CodeResourceConflict, localizedMessage(requestLanguage(c),
+				"节点状态冲突，请刷新并检查调度状态和任务。", "Node conflict. Refresh and check scheduling and tasks."))
+		default:
+			respondError(c, resp.StatusCode, CodeUpstreamUnavailable, localizedMessage(requestLanguage(c),
+				"无法确认节点标签变更结果，请刷新核对。", "Node label change unconfirmed. Refresh to verify."))
+		}
 		return
 	}
 
@@ -343,7 +360,7 @@ func (g *Gateway) listDataPlaneNodesForCluster(c *gin.Context) {
 
 	nodes, err := g.fetchDataPlaneNodes(ctx, agentID)
 	if err != nil {
-		respondError(c, http.StatusBadGateway, CodeUpstreamUnavailable, err.Error())
+		respondError(c, http.StatusBadGateway, CodeUpstreamUnavailable, inventoryUnavailable(c))
 		return
 	}
 

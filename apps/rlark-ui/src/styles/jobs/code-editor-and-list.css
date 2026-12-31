@@ -839,7 +839,7 @@
   background: #111a29;
 }
 
-.theme-dark .sub-tabs button.active,
+.theme-dark .sub-tabs :is(button, a).active,
 .theme-dark .metrics-scope-toggle button.active {
   background: #202b3d;
   color: #c4b5fd;

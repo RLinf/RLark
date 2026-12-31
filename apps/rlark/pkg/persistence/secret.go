@@ -181,6 +181,10 @@ func (b *SecretBackend) List(ctx context.Context, kind string, opts db.ListOptio
 			continue
 		}
 
+		if !matchesVisibility(item, opts.Visibility) {
+			continue
+		}
+
 		items = append(items, item)
 	}
 
@@ -224,6 +228,39 @@ func matchesLabelSelectors(item map[string]any, selectors []db.LabelSelector) bo
 		}
 	}
 	return true
+}
+
+// matchesVisibility reports whether an object is visible through ownership or
+// by name. It mirrors the database backed path: the two conditions are ORed,
+// and an absent or empty ownership label reads as the default tenant so an
+// object stored before tenant labelling stays attributed to the default tenant.
+func matchesVisibility(item map[string]any, visibility *db.VisibilitySelector) bool {
+	if visibility == nil {
+		return true
+	}
+	if len(visibility.LabelValues) == 0 && len(visibility.Names) == 0 {
+		return true
+	}
+
+	value, _ := labelOf(item, visibility.LabelKey)
+	if visibility.LabelKey == tenant.IDLabel && value == "" {
+		value = tenant.DefaultID
+	}
+	if slices.Contains(visibility.LabelValues, value) {
+		return true
+	}
+	name, _ := itemName(item)
+	return slices.Contains(visibility.Names, name)
+}
+
+// itemName reads metadata.name off a decoded object.
+func itemName(item map[string]any) (string, bool) {
+	metadata, ok := item["metadata"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	name, ok := metadata["name"].(string)
+	return name, ok
 }
 
 // labelOf reads one label off a decoded object.

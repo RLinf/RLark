@@ -72,7 +72,7 @@ embodied-runtime 最常见场景的端到端部署与使用样例。每个场景
 
 C1–R3 使用 embodied-runtime 的原生能力，业务 Pod 需要申请 `rlinf.io/device`（设置了 `config.model` 时为 `rlinf.io/device-<model>`）。device plugin 的 `Allocate` 随后注入：
 
-- socket 目录 `/var/run/rlark`（只读）—— 控制器 gRPC socket。
+- socket 目录 `/var/run/rlark`（读写）—— 控制器 gRPC socket。
 - CLI 目录 `/opt/rlinf/bin`（只读）—— `rosctr`、`camctr`。
 - `RLINF_EMBODIED_*` 环境变量，告知 Pod 哪些运行时可用及其 socket 路径。CLI 与 SDK 会自动读取，因此通常无需 `--socket-path`。
 

@@ -120,7 +120,7 @@ The PR description should include:
 
 * After you have submitted your PR, it will be assigned to maintainers for review.
 
-* Reviewers will provide feedback every 1-2 business days. If the PR is not reviewed within 3 business days, please feel free to ping the maintainers in the PR thread.
+* Review timing varies during active development. See [Project Status and Community Participation](README.md#project-status-and-community-participation) for the current review policy. You are welcome to follow up in the PR thread.
 
 * After the review, if changes are required, the contributor should address the comments and ping the reviewer to re-review the PR.
 

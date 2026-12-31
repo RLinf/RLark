@@ -9,6 +9,13 @@ set +H  # disable history expansion (warn/err use !)
 
 CLUSTER_COUNT="${CLUSTER_COUNT:-2}"
 KIND_IMAGE="${KIND_IMAGE:-kindest/node:v1.31.0}"
+# Runtime scratch files live under $HOME by default so Docker Desktop on macOS
+# can bind-mount the generated config files (it shares $HOME, not /tmp).
+RUNTIME_DIR="${RLARK_RUNTIME_DIR:-$HOME/.rlark/quickstart}"
+# Go module proxy and checksum settings passed to image builds, so builds work
+# behind restricted networks (defaults use the public mirror).
+GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
+GOSUMDB="${GOSUMDB:-sum.golang.org}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 
@@ -30,6 +37,32 @@ IMAGE="localhost:5555/rlark:latest"
 GATEWAY_IMAGE="localhost:5555/rlark-gateway:latest"
 
 # =============================================================================
+# Step 0: Prerequisites
+# =============================================================================
+log "Step 0: Checking prerequisites..."
+[ -f "$PROJECT_ROOT/api/go.mod" ] && [ -f "$PROJECT_ROOT/apps/rlark/Makefile" ] || \
+  err "Run this script from inside a clone of the RLark repository. Clone https://github.com/RLinf/RLark and run it from apps/rlark/docs/examples/."
+command -v docker  >/dev/null 2>&1 || err "docker is required"
+command -v kind    >/dev/null 2>&1 || err "kind is required"
+command -v kubectl >/dev/null 2>&1 || err "kubectl is required"
+command -v jq      >/dev/null 2>&1 || err "jq is required"
+command -v curl    >/dev/null 2>&1 || err "curl is required"
+command -v python3 >/dev/null 2>&1 || err "python3 is required"
+python3 -c 'import yaml' || err "PyYAML is required"
+docker compose version >/dev/null || err "Docker Compose is required"
+docker info >/dev/null || err "Docker is not running"
+ok "All prerequisites satisfied"
+
+# =============================================================================
+# Step 1: Create runtime directories
+# =============================================================================
+log "Step 1: Creating runtime directories..."
+umask 077
+RUNTIME_DIR=$(python3 "$SCRIPT_DIR/quickstart-runtime.py" "$RUNTIME_DIR")
+CRD_DIR=$(mktemp -d "$RUNTIME_DIR/crds.XXXXXXXX")
+ok "Directories created: $RUNTIME_DIR"
+
+# =============================================================================
 # Cleanup previous run
 # =============================================================================
 log "Cleaning up previous run (if any)..."
@@ -38,33 +71,19 @@ for i in $(seq 1 $CLUSTER_COUNT); do
   kind delete cluster --name "rlark-data-$i" 2>/dev/null || true
 done
 docker rm -f local-registry 2>/dev/null || true
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-* /tmp/kind-config.yaml /tmp/rlark-bin 2>/dev/null || true
 ok "Cleanup complete"
-
-# =============================================================================
-# Step 0: Prerequisites
-# =============================================================================
-log "Step 0: Checking prerequisites..."
-command -v docker  >/dev/null 2>&1 || err "docker is required"
-command -v kind    >/dev/null 2>&1 || err "kind is required"
-command -v kubectl >/dev/null 2>&1 || err "kubectl is required"
-command -v jq      >/dev/null 2>&1 || err "jq is required"
-command -v curl    >/dev/null 2>&1 || err "curl is required"
-command -v python3 >/dev/null 2>&1 || err "python3 is required"
-ok "All prerequisites satisfied"
-
-# =============================================================================
-# Step 1: Create runtime directories
-# =============================================================================
-log "Step 1: Creating runtime directories..."
-mkdir -p /tmp/rlark
-ok "Directories created: /tmp/rlark"
 
 # =============================================================================
 # Step 2: Start local registry
 # =============================================================================
 log "Step 2: Starting local Docker registry..."
 docker rm -f local-registry 2>/dev/null || true
+if ! docker pull registry:2 2>/dev/null; then
+  if docker pull docker.m.daocloud.io/library/registry:2 2>/dev/null; then
+    docker tag docker.m.daocloud.io/library/registry:2 registry:2
+    docker rmi docker.m.daocloud.io/library/registry:2 2>/dev/null
+  fi
+fi
 docker run -d --name local-registry --restart=always -p 5555:5000 registry:2
 REGISTRY_IP=$(container_ip local-registry)
 [ -n "$REGISTRY_IP" ] || err "Cannot determine the local registry IP address"
@@ -76,7 +95,7 @@ ok "Local registry: localhost:5555 (IP: $REGISTRY_IP)"
 log "Step 3: Building and pushing Docker images..."
 
 cd "$PROJECT_ROOT/apps/rlark"
-mkdir -p /tmp/rlark-bin
+mkdir -p "$RUNTIME_DIR/rlark-bin"
 
 # Pull busybox for sample workloads (try Docker Hub, then mirror).
 if ! docker pull busybox:latest 2>/dev/null; then
@@ -118,8 +137,10 @@ case "$(uname -m)" in
   arm64|aarch64) IMAGE_PLATFORM=linux/arm64 ;;
   *) IMAGE_PLATFORM=linux/amd64 ;;
 esac
-make docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM"
-make -C ../rlark-gateway docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM"
+make docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM" \
+  GOPROXY="$GOPROXY" GOSUMDB="$GOSUMDB"
+make -C ../rlark-gateway docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM" \
+  GOPROXY="$GOPROXY" GOSUMDB="$GOSUMDB"
 
 ok "Images pushed: $IMAGE, $GATEWAY_IMAGE, localhost:5555/busybox:latest, localhost:5555/ray:quickstart"
 
@@ -143,6 +164,7 @@ fi
 # Step 5: Start kcp and PostgreSQL
 # =============================================================================
 log "Step 5: Starting kcp and PostgreSQL..."
+KCP_IMAGE="${KCP_IMAGE:-}" POSTGRES_IMAGE="${POSTGRES_IMAGE:-}" \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d kcp postgresql
 log "Waiting for kcp to be healthy..."
 for i in $(seq 1 60); do
@@ -159,12 +181,14 @@ ok "kcp and PostgreSQL are running"
 # =============================================================================
 log "Step 6: Configuring kubeconfig..."
 
-docker cp kcp:/.kcp/admin.kubeconfig /tmp/rlark/kcp-raw.kubeconfig
+docker cp kcp:/.kcp/admin.kubeconfig "$RUNTIME_DIR/kcp-raw.kubeconfig"
 
 # Docker-internal kubeconfig (shard-admin + root cluster for full permissions)
 python3 -c "
-import yaml
-with open('/tmp/rlark/kcp-raw.kubeconfig') as f:
+import sys, yaml
+from pathlib import Path
+root = Path(sys.argv[1])
+with open(root / 'kcp-raw.kubeconfig') as f:
     cfg = yaml.safe_load(f)
 new_clusters, new_users = [], []
 for cluster in cfg.get('clusters', []):
@@ -180,14 +204,16 @@ cfg['clusters'] = new_clusters
 cfg['users'] = new_users
 cfg['contexts'] = [{'context': {'cluster': 'root', 'user': 'shard-admin'}, 'name': 'root'}]
 cfg['current-context'] = 'root'
-with open('/tmp/rlark/kcp-kubeconfig.yaml', 'w') as f:
+with open(root / 'kcp-kubeconfig.yaml', 'w') as f:
     yaml.dump(cfg, f)
-"
+" "$RUNTIME_DIR"
 
 # User-facing kubeconfig (localhost)
 python3 -c "
-import yaml
-with open('/tmp/rlark/kcp-raw.kubeconfig') as f:
+import sys, yaml
+from pathlib import Path
+root = Path(sys.argv[1])
+with open(root / 'kcp-raw.kubeconfig') as f:
     cfg = yaml.safe_load(f)
 for cluster in cfg.get('clusters', []):
     if cluster['name'] == 'root':
@@ -203,22 +229,18 @@ cfg['contexts'].append({
     'context': {'cluster': 'root', 'user': 'shard-admin'},
     'name': 'root-shard'
 })
-with open('/tmp/rlark/admin.kubeconfig', 'w') as f:
+with open(root / 'admin.kubeconfig', 'w') as f:
     yaml.dump(cfg, f)
-"
+" "$RUNTIME_DIR"
 
-# DB config
-cat > /tmp/rlark/db-config.yaml << 'EOF'
-host: postgresql
-port: 5432
-user: postgres
-password: postgres
-database: rlark
-sslmode: disable
-EOF
+# Use the same disposable database connections as the Compose example.
+install -m 600 "$SCRIPT_DIR/compose-db-config.yaml" "$RUNTIME_DIR/db-config.yaml"
+install -m 600 "$SCRIPT_DIR/app-db-config.yaml" "$RUNTIME_DIR/app-db-config.yaml"
+install -m 600 "$SCRIPT_DIR/tenant-domain-db.yaml" "$RUNTIME_DIR/tenant-domain-db.yaml"
+install -m 600 "$SCRIPT_DIR/node-allocation-db.yaml" "$RUNTIME_DIR/node-allocation-db.yaml"
 
 # Install CRDs: regenerate with maxDescLen=0 to fit kcp's 256KB annotation limit,
-# then install from /tmp to avoid modifying committed CRD files.
+# then install from the runtime directory to avoid modifying committed CRD files.
 # Use the pinned generator from api/bin instead of whatever sits in GOPATH/bin,
 # so these CRDs match the committed manifests.
 log "Installing pinned controller-gen..."
@@ -227,14 +249,14 @@ CONTROLLER_GEN="$(make -s -C "$PROJECT_ROOT/api" print-controller-gen)"
 log "Regenerating CRDs for kcp (maxDescLen=0)..."
 "$CONTROLLER_GEN" crd:maxDescLen=0,allowDangerousTypes=true \
   paths="$PROJECT_ROOT/api/rlark.io/..." \
-  output:crd:artifacts:config=/tmp/rlark/crds
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
-  apply -f /tmp/rlark/crds/ --validate=false
+  output:crd:artifacts:config="$CRD_DIR"
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
+  apply -f "$CRD_DIR/" --validate=false
 # The controller manager builds field indexes for these kinds at startup and
 # exits if a CRD is not yet served, so block until the API server accepts them.
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   wait --for=condition=Established --timeout=120s \
-  -f /tmp/rlark/crds/
+  -f "$CRD_DIR/"
 
 # Local quickstart credentials. Production installs use rlarkadm-generated
 # random credentials and must not reuse these ephemeral values.
@@ -242,12 +264,12 @@ ADMIN_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
 USER_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
 # The Gateway refuses to start unless jwt-signing-key holds at least 32 bytes.
 JWT_SIGNING_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   create namespace default --dry-run=client -o yaml 2>/dev/null | \
-  kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard apply --validate=false -f - 2>/dev/null || true
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard apply --validate=false -f - 2>/dev/null || true
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   delete secret rlark-ui-auth -n default --ignore-not-found 2>/dev/null || true
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   create secret generic rlark-ui-auth -n default \
   --from-literal="admin-password=$ADMIN_PASSWORD" \
   --from-literal="user-password=$USER_PASSWORD" \
@@ -260,21 +282,22 @@ ok "kubeconfig, DB config, CRDs, and UI credentials ready"
 # =============================================================================
 log "Step 7: Starting control plane..."
 
-KCP_KUBECONFIG=/tmp/rlark/kcp-kubeconfig.yaml \
-DB_CONFIG=/tmp/rlark/db-config.yaml \
+KCP_KUBECONFIG="$RUNTIME_DIR/kcp-kubeconfig.yaml" \
+DB_CONFIG="$RUNTIME_DIR/db-config.yaml" \
+APP_DB_CONFIG="$RUNTIME_DIR/app-db-config.yaml" \
 CORE_IMAGE="$IMAGE" GATEWAY_IMAGE="$GATEWAY_IMAGE" \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d --force-recreate rlark-server
 
 log "Waiting for Server to initialize Gateway certificates..."
 CERTS_READY=false
 for i in $(seq 1 60); do
-  ADMIN_CERT=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  ADMIN_CERT=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
     get secret rlark-admin-cert -n default \
     -o jsonpath='{.data.client\.crt}' 2>/dev/null || true)
-  ADMIN_KEY=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  ADMIN_KEY=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
     get secret rlark-admin-cert -n default \
     -o jsonpath='{.data.client\.key}' 2>/dev/null || true)
-  TLS_CA=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  TLS_CA=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
     get secret rlark-tls-ca -n default \
     -o jsonpath='{.data.ca\.crt}' 2>/dev/null || true)
   if [ -n "$ADMIN_CERT" ] && [ -n "$ADMIN_KEY" ] && [ -n "$TLS_CA" ]; then
@@ -285,17 +308,22 @@ for i in $(seq 1 60); do
 done
 $CERTS_READY || err "Server did not initialize Gateway certificates"
 
-KCP_KUBECONFIG=/tmp/rlark/kcp-kubeconfig.yaml \
-DB_CONFIG=/tmp/rlark/db-config.yaml \
+KCP_KUBECONFIG="$RUNTIME_DIR/kcp-kubeconfig.yaml" \
+DB_CONFIG="$RUNTIME_DIR/db-config.yaml" \
+APP_DB_CONFIG="$RUNTIME_DIR/app-db-config.yaml" \
 CORE_IMAGE="$IMAGE" GATEWAY_IMAGE="$GATEWAY_IMAGE" \
+TENANT_DOMAIN_DB_CONFIG="$RUNTIME_DIR/tenant-domain-db.yaml" \
+NODE_ALLOCATION_DB_CONFIG="$RUNTIME_DIR/node-allocation-db.yaml" NODE_ALLOCATION_READER=rlark_node_reader \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d --no-deps --force-recreate rlark-gateway rlark-controller-manager
 
 log "Waiting for Gateway..."
 # Every /api/v1 route except the login endpoint requires a JWT, so an anonymous
 # probe always returns 401. Log in instead: a successful login proves the
 # Gateway is serving and yields the token used by the rest of this script.
+# The Gateway runs database migrations and imports default accounts on first
+# start, so allow a longer readiness window than a simple HTTP probe would need.
 RLARK_TOKEN=""
-for i in $(seq 1 30); do
+for i in $(seq 1 90); do
   RLARK_TOKEN=$(jq -n --arg password "$ADMIN_PASSWORD" '{username:"admin",password:$password}' | \
     curl -fsS --connect-timeout 5 --max-time 15 \
       -H 'Content-Type: application/json' --data-binary @- \
@@ -318,7 +346,7 @@ ok "Control plane is running"
 # =============================================================================
 log "Step 8: Creating kind clusters..."
 
-cat > /tmp/kind-config.yaml << KEOF
+cat > "$RUNTIME_DIR/kind-config.yaml" << KEOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 containerdConfigPatches:
@@ -335,7 +363,7 @@ for i in $(seq 1 $CLUSTER_COUNT); do
   if kind get clusters 2>/dev/null | grep -q "$CLUSTER_NAME"; then
     warn "Cluster '$CLUSTER_NAME' already exists"
   else
-    kind create cluster --name "$CLUSTER_NAME" --image "$KIND_IMAGE" --config /tmp/kind-config.yaml &
+    kind create cluster --name "$CLUSTER_NAME" --image "$KIND_IMAGE" --config "$RUNTIME_DIR/kind-config.yaml" &
   fi
 done
 wait
@@ -343,7 +371,7 @@ wait
 # Extract kubeconfigs and connect networks
 for i in $(seq 1 $CLUSTER_COUNT); do
   CLUSTER_NAME="rlark-data-$i"
-  kind get kubeconfig --name "$CLUSTER_NAME" > "/tmp/kind-kubeconfig-$i"
+  kind get kubeconfig --name "$CLUSTER_NAME" > "$RUNTIME_DIR/kind-kubeconfig-$i"
   docker network connect "$COMPOSE_NETWORK" "${CLUSTER_NAME}-control-plane" 2>/dev/null || true
 done
 
@@ -366,30 +394,30 @@ for i in $(seq 1 $CLUSTER_COUNT); do
   jq -n --arg cluster_id "$CID" '{cluster_id:$cluster_id}' | \
     gateway_curl -X POST "http://localhost:9000/api/v1/certificates/agent" \
       -H "Content-Type: application/json" \
-      --data-binary @- > "/tmp/rlark/agent-cert-$i.json" || \
+      --data-binary @- > "$RUNTIME_DIR/agent-cert-$i.json" || \
     err "Agent certificate request failed for $CID"
   jq -e 'all(.ca_cert, .agent_cert, .agent_key; type == "string" and length > 0)' \
-    "/tmp/rlark/agent-cert-$i.json" >/dev/null || err "Incomplete agent certificate response for $CID"
-  jq -r .ca_cert "/tmp/rlark/agent-cert-$i.json" > "/tmp/rlark/ca-$i.pem"
-  jq -r .agent_cert "/tmp/rlark/agent-cert-$i.json" > "/tmp/rlark/cert-$i.pem"
-  jq -r .agent_key "/tmp/rlark/agent-cert-$i.json" > "/tmp/rlark/key-$i.pem"
+    "$RUNTIME_DIR/agent-cert-$i.json" >/dev/null || err "Incomplete agent certificate response for $CID"
+  jq -r .ca_cert "$RUNTIME_DIR/agent-cert-$i.json" > "$RUNTIME_DIR/ca-$i.pem"
+  jq -r .agent_cert "$RUNTIME_DIR/agent-cert-$i.json" > "$RUNTIME_DIR/cert-$i.pem"
+  jq -r .agent_key "$RUNTIME_DIR/agent-cert-$i.json" > "$RUNTIME_DIR/key-$i.pem"
 done
 
 # Deploy agents in parallel
 deploy_agent() {
   local i=$1
-  local KC="/tmp/kind-kubeconfig-$i"
+  local KC="$RUNTIME_DIR/kind-kubeconfig-$i"
   local CID="agent-my-cluster-$i"
 
   kubectl --kubeconfig "$KC" create namespace rlark-system 2>/dev/null || true
   kubectl --kubeconfig "$KC" create configmap kcp-kubeconfig \
-    -n rlark-system --from-file=kubeconfig.yaml=/tmp/rlark/kcp-kubeconfig.yaml \
+    -n rlark-system --from-file=kubeconfig.yaml="$RUNTIME_DIR/kcp-kubeconfig.yaml" \
     --dry-run=client -o yaml | kubectl --kubeconfig "$KC" apply -f -
 
   kubectl --kubeconfig "$KC" create secret generic agent-certs -n rlark-system \
-    --from-file=ca-cert.pem="/tmp/rlark/ca-$i.pem" \
-    --from-file=cert.pem="/tmp/rlark/cert-$i.pem" \
-    --from-file=key.pem="/tmp/rlark/key-$i.pem" \
+    --from-file=ca-cert.pem="$RUNTIME_DIR/ca-$i.pem" \
+    --from-file=cert.pem="$RUNTIME_DIR/cert-$i.pem" \
+    --from-file=key.pem="$RUNTIME_DIR/key-$i.pem" \
     --dry-run=client -o yaml | kubectl --kubeconfig "$KC" apply -f -
 
   kubectl --kubeconfig "$KC" apply -f "$SCRIPT_DIR/agent-rbac.yaml"
@@ -413,7 +441,7 @@ deploy_agent() {
   echo -e "\033[1;32m[$(date +%H:%M:%S)] ✓\033[0m Agent $i deployed"
 }
 export -f deploy_agent err
-export SCRIPT_DIR IMAGE
+export SCRIPT_DIR IMAGE RUNTIME_DIR
 
 for i in $(seq 1 $CLUSTER_COUNT); do
   deploy_agent "$i" &
@@ -423,23 +451,52 @@ wait
 # =============================================================================
 # Step 10: Verify nodes
 # =============================================================================
-log "Step 10: Verifying node registration..."
-for attempt in $(seq 1 30); do
-  REGISTERED=0
-  for i in $(seq 1 $CLUSTER_COUNT); do
-    CID="rlark-agent-my-cluster-$i"
+# Verify the exact kind Node instance before granting its name. A binding
+# cannot distinguish Nodes with the same name in different clusters.
+ensure_default_grant() {
+  local node="$1" url="http://localhost:9000/api/v1/tenants/default/usage-bindings"
+  local bindings
+  bindings=$(gateway_curl "$url") || err "Cannot read default tenant grants"
+  jq -e '.items | type == "array"' <<<"$bindings" >/dev/null || err "Invalid default tenant grants"
+  if ! jq -e --arg node "$node" 'any(.items[]; .resourceKind == "Node" and .resourceName == $node)' \
+      <<<"$bindings" >/dev/null; then
+    # Re-read even after a failed POST. The server may have committed it.
+    jq -n --arg node "$node" '{resourceKind:"Node",resourceName:$node,
+      bindingType:"exclusive",allowedOperations:["use","schedule"]}' | \
+      gateway_curl -X POST "$url" -H 'Content-Type: application/json' --data-binary @- >/dev/null || \
+      warn "Checking allocation after an uncertain response for $node"
+    bindings=$(gateway_curl "$url") || err "Cannot confirm allocation for $node"
+  fi
+  jq -e --arg node "$node" 'any(.items[];
+    .tenantId == "default" and .resourceKind == "Node" and .resourceName == $node
+    and .bindingType == "exclusive" and .expiresAt == null
+    and (.allowedOperations | index("schedule") != null))' <<<"$bindings" >/dev/null || \
+    err "No exclusive default tenant scheduling grant for $node. Check node assignments."
+}
+
+log "Step 10: Verifying node registration and default tenant allocations..."
+for i in $(seq 1 "$CLUSTER_COUNT"); do
+  CID="rlark-agent-my-cluster-$i"
+  NATIVE=$(kubectl --kubeconfig "$RUNTIME_DIR/kind-kubeconfig-$i" get nodes -o json)
+  NODE_NAME=$(jq -er '.items | select(length == 1) | .[0].metadata.name | strings | select(length > 0)' <<<"$NATIVE") || \
+    err "Expected one kind Node for $CID"
+  NODE_UID=$(jq -er '.items[0].metadata.uid | strings | select(length > 0)' <<<"$NATIVE") || \
+    err "Missing kind Node UID for $CID"
+  for attempt in $(seq 1 30); do
     if gateway_curl "http://localhost:9000/api/v1/rlinf.io/v1alpha1/nodes" | \
-      jq -e --arg cid "$CID" '.items[] | select(.metadata.labels["rlark.io/cluster-id"] == $cid)' >/dev/null; then
-      REGISTERED=$((REGISTERED + 1))
+      jq -e --arg cid "$CID" --arg node "$NODE_NAME" --arg uid "$NODE_UID" '
+        [.items[] | select(.metadata.name == $node)] |
+        length == 1 and .[0].metadata.namespace == $cid and .[0].metadata.deletionTimestamp == null
+        and .[0].status.kubernetesNodeUID == $uid
+        and .[0].status.observedNodeLabels["rlark.io/cluster-id"] == $cid' >/dev/null; then
+      break
     fi
+    [ "$attempt" -lt 30 ] || err "Cannot verify a unique registered Node for $CID"
+    sleep 2
   done
-  [ "$REGISTERED" -eq "$CLUSTER_COUNT" ] && break
-  sleep 2
+  ensure_default_grant "$NODE_NAME"
+  ok "Verified $NODE_NAME in $CID and its default tenant scheduling grant"
 done
-[ "${REGISTERED:-0}" -eq "$CLUSTER_COUNT" ] || err "Only ${REGISTERED:-0}/$CLUSTER_COUNT expected nodes registered"
-gateway_curl "http://localhost:9000/api/v1/rlinf.io/v1alpha1/nodes" | \
-  jq -r '.items[] | "  \(.metadata.name)  cluster-id=\(.metadata.labels["rlark.io/cluster-id"])"'
-ok "All $CLUSTER_COUNT nodes verified"
 
 # =============================================================================
 # Step 11: Create workspace, domain, and cross-cluster test Job
@@ -449,7 +506,7 @@ if [ "$CLUSTER_COUNT" -ge 2 ]; then
 
   # Create workspace for each agent
   for i in $(seq 1 $CLUSTER_COUNT); do
-    kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root create -f - <<EOF
+    kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root create -f - <<EOF
 apiVersion: tenancy.kcp.io/v1alpha1
 kind: Workspace
 metadata:
@@ -460,22 +517,22 @@ EOF
 
   # Create namespace for each agent in root workspace (agent's cache namespace)
   for i in $(seq 1 $CLUSTER_COUNT); do
-    kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root \
+    kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root \
       create namespace rlark-agent-my-cluster-$i 2>/dev/null || true
   done
 
   # Create Domain
-  kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root apply -f "$SCRIPT_DIR/domain.yaml"
+  kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root apply -f "$SCRIPT_DIR/domain.yaml"
 
   # Create Jobs (controller-manager will create Tasks from them)
-  kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root apply -f "$SCRIPT_DIR/cross-cluster-ping.yaml"
+  kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root apply -f "$SCRIPT_DIR/cross-cluster-ping.yaml"
 
   # Wait for controller-manager to create one Task in each agent namespace.
   log "Waiting for controller-manager to create Tasks..."
   for attempt in $(seq 1 30); do
-    SERVER_TASK=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root \
+    SERVER_TASK=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root \
       get task cross-cluster-server-app -n rlark-agent-my-cluster-1 --ignore-not-found -o name 2>/dev/null)
-    CLIENT_TASK=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root \
+    CLIENT_TASK=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root \
       get task cross-cluster-client-app -n rlark-agent-my-cluster-2 --ignore-not-found -o name 2>/dev/null)
     [ -n "$SERVER_TASK" ] && [ -n "$CLIENT_TASK" ] && break
     sleep 2
@@ -490,24 +547,24 @@ EOF
     local kubeconfig=$1 name=$2
     for _ in $(seq 1 60); do
       if [ -n "$(kubectl --kubeconfig "$kubeconfig" get deployment "$name" \
-        -n rlark-system --ignore-not-found -o name 2>/dev/null)" ]; then
+        -n ns-default --ignore-not-found -o name 2>/dev/null)" ]; then
         return 0
       fi
       sleep 2
     done
     return 1
   }
-  wait_for_workload /tmp/kind-kubeconfig-1 cross-cluster-server-app || \
+  wait_for_workload "$RUNTIME_DIR/kind-kubeconfig-1" cross-cluster-server-app || \
     err "Agent did not create the server Deployment"
-  wait_for_workload /tmp/kind-kubeconfig-2 cross-cluster-client-app || \
+  wait_for_workload "$RUNTIME_DIR/kind-kubeconfig-2" cross-cluster-client-app || \
     err "Agent did not create the client Deployment"
   # The Ray image is large and the Ray head start plus readiness check adds
   # startup time on top of the image pull, so allow a generous timeout.
-  kubectl --kubeconfig /tmp/kind-kubeconfig-1 rollout status \
-    deployment/cross-cluster-server-app -n rlark-system --timeout=600s >/dev/null || \
+  kubectl --kubeconfig "$RUNTIME_DIR/kind-kubeconfig-1" rollout status \
+    deployment/cross-cluster-server-app -n ns-default --timeout=600s >/dev/null || \
     err "Server workload did not become ready"
-  kubectl --kubeconfig /tmp/kind-kubeconfig-2 rollout status \
-    deployment/cross-cluster-client-app -n rlark-system --timeout=600s >/dev/null || \
+  kubectl --kubeconfig "$RUNTIME_DIR/kind-kubeconfig-2" rollout status \
+    deployment/cross-cluster-client-app -n ns-default --timeout=600s >/dev/null || \
     err "Client workload did not become ready"
 
   ok "Cross-cluster test workloads are ready"
@@ -517,7 +574,7 @@ EOF
   # =============================================================================
   log "Step 12: Verifying cross-cluster network connectivity..."
 
-  SERVER_POD=$(kubectl --kubeconfig /tmp/kind-kubeconfig-1 get pods -n rlark-system \
+  SERVER_POD=$(kubectl --kubeconfig "$RUNTIME_DIR/kind-kubeconfig-1" get pods -n ns-default \
     -l app=cross-cluster-server-app -o jsonpath='{.items[0].metadata.name}')
   log "Server pod: $SERVER_POD"
 
@@ -525,7 +582,7 @@ EOF
   # sidecar syncs peer names into /etc/hosts periodically, so retry.
   RESULT=""
   for _ in $(seq 1 30); do
-    RESULT=$(kubectl --kubeconfig /tmp/kind-kubeconfig-2 exec -n rlark-system \
+    RESULT=$(kubectl --kubeconfig "$RUNTIME_DIR/kind-kubeconfig-2" exec -n ns-default \
       deploy/cross-cluster-client-app -c main -- \
       python -c "import urllib.request; print(urllib.request.urlopen('http://${SERVER_POD}.rlark-domain:8000/', timeout=5).read().decode())" 2>&1) || true
     echo "$RESULT" | grep -q "hello from server" && break
@@ -567,9 +624,9 @@ echo "  admin / $ADMIN_PASSWORD"
 echo "  user  / $USER_PASSWORD"
 echo ""
 echo "Kubeconfigs:"
-echo "  kcp:  /tmp/rlark/admin.kubeconfig"
+echo "  kcp:  $RUNTIME_DIR/admin.kubeconfig"
 for i in $(seq 1 $CLUSTER_COUNT); do
-echo "  cluster-$i: /tmp/kind-kubeconfig-$i"
+echo "  cluster-$i: $RUNTIME_DIR/kind-kubeconfig-$i"
 done
 echo ""
 echo "Cleanup:"

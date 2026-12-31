@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/access"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/configs"
 	corev1 "k8s.io/api/core/v1"
@@ -35,7 +36,7 @@ func TestManagementSecretsUseConfiguredNamespace(t *testing.T) {
 		),
 	}
 
-	provider := secretUserProvider{client: gateway.rawClient, namespace: gateway.managementNamespace()}
+	provider := access.NewSecretUserProvider(gateway.rawClient, gateway.managementNamespace())
 	users, err := provider.List(context.Background())
 	if err != nil {
 		t.Fatalf("List() error = %v", err)

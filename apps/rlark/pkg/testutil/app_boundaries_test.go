@@ -75,11 +75,15 @@ func TestApplicationPackageBoundaries(t *testing.T) {
 		packages map[string][]string
 	}{
 		{"rlark-gateway", map[string][]string{
-			"gateway":    {"httpapi", "access", "proxy", "appdata"},
-			"httpapi":    {"access", "resources", "storage", "proxy", "appdata", "coreclient"},
-			"coreclient": {},
-			"appdata":    {"access"},
-			"access":     {}, "resources": {}, "storage": {}, "restore": {}, "proxy": {},
+			"gateway":         {"httpapi", "access", "proxy", "appdata", "tenantstore"},
+			"httpapi":         {"access", "clusteraccess", "resources", "storage", "proxy", "appdata", "coreclient", "tenant"},
+			"clusteraccess":   {},
+			"coreclient":      {},
+			"appdata":         {"access", "clusteraccess", "directoryschema"},
+			"directoryschema": {"tenant"},
+			"tenant":          {},
+			"tenantstore":     {"tenant", "directoryschema"},
+			"access":          {"tenant", "directoryschema"}, "resources": {}, "storage": {}, "restore": {}, "proxy": {},
 		}},
 		{"rlarkadm", map[string][]string{
 			"administration":  {"certificate", "component", "deployment"},
@@ -132,6 +136,10 @@ func TestApplicationPackageBoundaries(t *testing.T) {
 						}
 					}
 					if boundary.app == "rlark-gateway" && !strings.HasSuffix(path, "_test.go") {
+						// Provider tests use the real schema. Runtime account access never runs DDL.
+						if owner == "access" && value == prefix+"directoryschema" {
+							t.Errorf("%s imports schema initialization in runtime access code", path)
+						}
 						for _, blocked := range []string{"github.com/rlinf/rlark/apps/rlark/pkg/db", "github.com/rlinf/rlark/apps/rlark/pkg/persistence", "github.com/rlinf/rlark/apps/rlark/pkg/archive"} {
 							if value == blocked || strings.HasPrefix(value, blocked+"/") {
 								t.Errorf("%s imports core storage implementation %s", path, value)

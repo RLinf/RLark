@@ -10,6 +10,7 @@ import {
   isBusinessWorkerNode,
   NODE_CATEGORY_LABEL,
 } from "./nodeVisibility";
+import { managementValue } from "./nodeMetadata";
 
 export {
   getNodeAllLabels,
@@ -30,37 +31,20 @@ export {
   selectDeviceResourceKey,
 } from "./nodeResources";
 
-// Administrator metadata is authored on the management Node CR as annotations,
-// so annotations take precedence over legacy values still present on the
-// data-plane Node's observed labels.
 export function getNodeLocation(node: CRDNode): string {
-  const annotations = node.metadata.annotations ?? {};
-  const labels = getNodeAllLabels(node);
-  return annotations["rlark.io/city"] ?? labels["rlark.io/city"] ?? "";
+  return managementValue(node, "rlark.io/city");
+}
+
+export function getNodeRegion(node: CRDNode): string {
+  return managementValue(node, "rlark.io/region");
 }
 
 export function getNodeGPUModel(node: CRDNode): string {
-  const annotations = node.metadata.annotations ?? {};
-  const labels = getNodeAllLabels(node);
-  return (
-    annotations["rlark.io/gpu-model"] ??
-    labels["rlark.io/gpu-model"] ??
-    annotations["rlark.io/model"] ??
-    labels["rlark.io/model"] ??
-    ""
-  );
+  return managementValue(node, "rlark.io/gpu-model");
 }
 
 export function getNodeDeviceModel(node: CRDNode): string {
-  const annotations = node.metadata.annotations ?? {};
-  const labels = getNodeAllLabels(node);
-  return (
-    annotations["rlark.io/device-model"] ??
-    labels["rlark.io/device-model"] ??
-    annotations["rlark.io/model"] ??
-    labels["rlark.io/model"] ??
-    ""
-  );
+  return managementValue(node, "rlark.io/device-model");
 }
 
 // node.status.reason values emitted by the node controller. Unknown values are

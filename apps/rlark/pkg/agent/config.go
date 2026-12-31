@@ -105,12 +105,13 @@ type Config struct {
 
 	// Image pre-pull (node-agent): pre-pull task images into the node's
 	// container runtime (containerd for Kubernetes, docker for Docker).
-	ImagePullEnabled    bool
-	ContainerdSocket    string
-	ContainerdNamespace string
-	NodeName            string
-	NodeStateDir        string
-	DockerEndpoint      string
+	ImagePullEnabled       bool
+	ContainerdSocket       string
+	ContainerdNamespace    string
+	NodeName               string
+	NodeStateDir           string
+	DockerEndpoint         string
+	DockerExecutionEnabled bool
 }
 
 // DefaultConfig returns the default config.
@@ -188,7 +189,8 @@ func (c *Config) SetupFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&c.ContainerdNamespace, "containerd-namespace", c.ContainerdNamespace, "containerd namespace used by ctr for image pulling (Kubernetes agent type, default k8s.io)")
 	fs.StringVar(&c.NodeName, "node-name", c.NodeName, "Name of the local node, used for Kubernetes node-selector matching (defaults to $NODE_NAME)")
 	fs.StringVar(&c.NodeStateDir, "node-state-dir", c.NodeStateDir, "Persistent label state directory for Docker/Raw node services")
-	fs.StringVar(&c.DockerEndpoint, "docker-endpoint", c.DockerEndpoint, "Optional local unix:///path Docker Engine endpoint for read-only health probes")
+	fs.StringVar(&c.DockerEndpoint, "docker-endpoint", c.DockerEndpoint, "Local unix:///path Docker Engine endpoint for health probes and explicitly enabled preview execution")
+	fs.BoolVar(&c.DockerExecutionEnabled, "docker-execution-enabled", c.DockerExecutionEnabled, "Enable preview UniversalPod execution on this Docker node (requires local Engine and explicit scoped targets)")
 }
 
 // RuntimeKind preserves the existing API/Provider/claimant identity independently
@@ -214,6 +216,9 @@ func (c Config) HasNode() bool {
 // Validate performs local checks only, before clients, listeners or workers.
 // Explicit option applicability is checked by the startup input loader.
 func (c Config) Validate() error {
+	if c.DockerExecutionEnabled && (c.RuntimeKind() != rlarkv1alpha1.AgentTypeDocker || c.Mode != "node" || c.DockerEndpoint == "") {
+		return fmt.Errorf("docker-execution-enabled requires Docker node mode and docker-endpoint")
+	}
 	if c.Mode != "cluster" && c.Mode != "node" {
 		return fmt.Errorf("mode must be cluster or node; legacy combined role is not supported")
 	}

@@ -232,3 +232,35 @@ func canonicalTask(carrier string) *rlarkv1alpha1.Task {
 		},
 	}
 }
+
+func TestDecodeTaskLogOwnership(t *testing.T) {
+	const annotation = "rlark.io/management-job-name"
+	task := canonicalTask(taskapi.CarrierTypeKubernetesDeployment)
+	task.Spec.Workload.Template.Annotations = map[string]string{annotation: "user-input"}
+	task.Labels = map[string]string{"rlinf.io/job-uid": "job-uid"}
+	task.Annotations = map[string]string{"rlark.io/parent-uid": "job-uid", "rlinf.io/job-name": "training"}
+	owner := metav1.NewControllerRef(&metav1.ObjectMeta{Name: "training", UID: "job-uid"}, rlarkv1alpha1.GroupVersion.WithKind("Job"))
+	verify := func(want string) {
+		t.Helper()
+		snapshot, err := DecodeTask(task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snapshot.Configuration.Template.Annotations[annotation]; got != want {
+			t.Fatalf("log Job = %q, want %q", got, want)
+		}
+		if task.Spec.Workload.Template.Annotations[annotation] != "user-input" {
+			t.Fatal("source template was modified")
+		}
+	}
+	verify("")
+	task.OwnerReferences = []metav1.OwnerReference{*owner}
+	verify("training")
+	task.OwnerReferences[0].UID = "other"
+	verify("")
+	task.OwnerReferences[0].UID = owner.UID
+	task.Annotations["rlinf.io/job-name"] = "different"
+	verify("")
+	task.Annotations["rlinf.io/job-name"] = owner.Name
+	verify("training")
+}

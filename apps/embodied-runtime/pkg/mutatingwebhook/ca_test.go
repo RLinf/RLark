@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"testing"
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -298,5 +300,33 @@ func TestEnsureWebhookCABundle_StrategicMergePatchShape(t *testing.T) {
 		if !bytes.Equal(got.Webhooks[i].ClientConfig.CABundle, caPEM) {
 			t.Errorf("webhook %d caBundle mismatch", i)
 		}
+	}
+}
+
+func TestCASecretReadErrorsDoNotWrite(t *testing.T) {
+	ca, err := generateCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, save := range []bool{false, true} {
+		t.Run(fmt.Sprintf("save=%v", save), func(t *testing.T) {
+			cs := fake.NewSimpleClientset()
+			cs.PrependReactor("get", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, fmt.Errorf("temporary API error")
+			})
+			if save {
+				err = saveCAToSecret(context.Background(), cs, "ns", "ca", ca, nil)
+			} else {
+				_, err = loadOrGenerateCA(context.Background(), ServerConfig{Clientset: cs, CASecretName: "ca", CASecretNamespace: "ns"})
+			}
+			if err == nil {
+				t.Fatal("expected API read error")
+			}
+			for _, action := range cs.Actions() {
+				if action.GetVerb() != "get" {
+					t.Fatalf("read failure triggered %s", action.GetVerb())
+				}
+			}
+		})
 	}
 }

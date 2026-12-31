@@ -10,6 +10,8 @@ Deployment and StatefulSet are carrier choices inside this one registration; the
 
 Job restart is outside the Agent lifecycle: the Job controller replaces Task objects and the Agent only observes their normal deletion.
 
+The Agent selects local pull credentials by the trusted Task tenant and matching registry address. Unlabelled legacy credentials belong to `default`. Management-plane Replication selects per-cluster Delivery namespaces. The selected data planes receive each pull credential in the owning tenant’s workload namespace, where kubelet resolves the Pod’s references.
+
 ## Package map
 
 Responsibilities currently implemented here:

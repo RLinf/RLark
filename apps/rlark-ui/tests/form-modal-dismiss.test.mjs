@@ -46,9 +46,14 @@ test("confirmation dialogs still dismiss on backdrop click", async () => {
     );
     assert.match(tail, /onMouseDown/);
   }
+  const modal = await read("../src/components/ModalDialog.tsx");
+  assert.match(modal, /dismissOnBackdrop\s*\?/);
+  assert.match(modal, /onMouseDown=/);
+  const confirm = await read("../src/components/ConfirmDialog.tsx");
+  assert.match(confirm, /dismissOnBackdrop/);
   const clusters = await read("../src/pages/ClusterManagement.tsx");
-  const [, clusterTail] = clusters.match(
-    /className="modal-backdrop job-lifecycle-backdrop"([\s\S]{0,220}?)>/,
+  const clusterDialog = clusters.slice(
+    clusters.indexOf("function ClusterActionConfirmDialog"),
   );
-  assert.match(clusterTail, /onMouseDown/);
+  assert.match(clusterDialog, /dismissOnBackdrop/);
 });

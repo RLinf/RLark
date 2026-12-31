@@ -2,8 +2,9 @@
 
 ## Scope
 
-This package owns PostgreSQL leaf settings and password hashes for the fixed `admin` and `user` accounts. It does not create, query,
-or migrate core resource snapshots, revocations, or SSH public keys. Connection configuration and rollout
+This package owns PostgreSQL leaf settings and cluster access data. It delegates account schema creation
+and seeding to `directoryschema`. Core snapshots, revocations and SSH public keys
+remain outside this package. Connection configuration and rollout
 procedures are authoritative in the [configuration reference](../../../rlark/docs/reference/configuration.md)
 and [upgrade guide](../../../rlark/docs/admin-guide/upgrade.md).
 
@@ -12,7 +13,8 @@ and [upgrade guide](../../../rlark/docs/admin-guide/upgrade.md).
 | Part | Responsibility |
 | --- | --- |
 | `config.go` | Connection file loading, validation, and DSN escaping |
-| `store.go` | Connection lifecycle, Gateway schema, transactional initialization, settings revisions, and account reads |
+| `store.go` | Connection lifecycle, Gateway schema, transactional initialization, settings revisions, and credential reads |
+| `cluster_access.go` | Cluster access profiles, credentials, change audit and orphan cleanup |
 
 ## Interactions and contracts
 
@@ -23,19 +25,25 @@ include only `endpoint`, `project`, `logstore`, `accessKeyId`, and `accessKeySec
 Unknown fields are ignored, remain in the unmodified source Secret, and are not guaranteed to survive category updates.
 Existing database rows are not cleaned up during startup. Invalid JSON or recognized
 field types block initialization. Absent settings import as `{}`; absent accounts or empty passwords block it.
-Identity is fixed in code: `admin` and `user`, their roles and default tenant. Password whitespace follows the
-legacy provider's trimming semantics. Password settings contain versioned bcrypt-SHA256 hashes rather than plaintext;
-SHA-256 is base64-encoded before bcrypt to preserve passwords exceeding bcrypt's 72-byte limit.
-JWT signing keys remain in the deployment Secret and are not imported into these tables.
+Initialization seeds the platform roles and credentials for `admin` and `user`. Tenant membership is stored separately from the account directory.
+Password whitespace follows the legacy provider's trimming semantics. Password settings contain versioned
+bcrypt-SHA256 hashes rather than plaintext; SHA-256 is base64-encoded before bcrypt to preserve passwords
+exceeding bcrypt's 72-byte limit. JWT signing keys remain in the deployment Secret and are not imported into
+these tables.
 
 ## Key mechanisms
 
 `Open` checks the connection; it does not migrate. `Initialize` takes a fixed PostgreSQL transaction advisory
-lock and checks whether `rlark_gateway_settings` exists. An existing table is used unchanged, including an empty
-table; legacy data is not read or merged. A missing table is created and populated in the same transaction.
-There is no initialization marker, management endpoint binding, or user table.
+lock and checks whether `rlark_gateway_settings` and the identity tables exist. An existing settings table is used
+unchanged, including an empty table; legacy settings data is not read or merged. A missing settings table is created
+and populated in the same transaction. There is no initialization marker or management endpoint binding.
 
-The table has `key text PRIMARY KEY`, `value jsonb NOT NULL`, and `revision bigint NOT NULL DEFAULT 1`.
+The identity schema is created independently of the settings table so a deployment that predates the database user
+system gains it on the next start. When the settings table already existed, the fixed-account rows are seeded from
+the stored `auth.*.passwordHash` values instead of a legacy Secret read. An account with no stored hash is skipped
+rather than making initialization fail: login then fails closed, but Gateway still starts. Both account providers share the directory schema. Restart preserves rotated credentials.
+
+The settings table has `key text PRIMARY KEY`, `value jsonb NOT NULL`, and `revision bigint NOT NULL DEFAULT 1`.
 Objects are flattened into dotted leaf keys such as `ssh.jumpHost` and `log.backend`. Arrays, null and empty
 objects remain typed JSON values. Empty field names and literal dots in field names are rejected to prevent
 ambiguous paths. `auth.admin.passwordHash` and `auth.user.passwordHash` hold the two password hashes.
@@ -61,6 +69,9 @@ Gateway may share a PostgreSQL instance with core; separate databases and accoun
 boundary. Table prefixes alone do not enforce it. `debug` is accepted for legacy connection-file compatibility
 but never enables query logging for application data.
 
+`Store.DB()` exposes the pool so a package owning another schema in the same database reuses this pool instead of
+opening a second one; `Store.Close()` releases it. Ownership does not transfer: each package owns its tables and the borrower leaves the connection pool open.
+
 ## Failure and recovery
 
 Schema creation and import roll back together on errors. Concurrent startups serialize, and only the first
@@ -71,7 +82,7 @@ partial-startup failures. Restore of settings after an uncertain write uses a fr
 
 ## Dependency direction
 
-`appdata` depends on `access` identity contracts and the PostgreSQL driver. It imports no core database,
+`appdata` depends on `directoryschema` initialization, `access` identity contracts, [clusteraccess](../clusteraccess/README.md) storage contracts and the PostgreSQL driver. It imports no core database,
 persistence, controller, HTTP adapter, or administration package. Assembly binds it to the HTTP interfaces.
 
 ## Adding or changing an implementation

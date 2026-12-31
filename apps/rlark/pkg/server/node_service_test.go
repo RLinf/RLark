@@ -98,6 +98,7 @@ func TestNodeServiceTwoNodesAndSessionIsolation(t *testing.T) {
 	current, err := management.RlinfV1alpha1().Nodes("rlark-lab").Get(ctx, nodeServiceName("a"), metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, nodeSessionDigest(tokenA), current.Status.NodeServiceSessionID)
+	require.Equal(t, tenant.DefaultID, current.Spec.Identity.Tenant)
 	// Missing local observation preserves prior labels, while complete owned
 	// subtrees replace omitted fields instead of retaining stale versions.
 	report.Sequence = 2
@@ -195,7 +196,7 @@ func TestNodeServiceScopeRejectsAmbiguousForeignAndDelistedClusters(t *testing.T
 		{name: "unique-legacy-name", allowed: true},
 		{name: "omitted-mode-is-kubernetes", mutate: func(c *v1alpha1.Cluster) { c.Spec.ManagementMode = "" }},
 		{name: "unified-mode", mutate: func(c *v1alpha1.Cluster) { c.Spec.ManagementMode = v1alpha1.ClusterManagementModeClusterAgent }},
-		{name: "foreign-tenant", mutate: func(c *v1alpha1.Cluster) { tenant.SetIdentity(c, "other", "") }},
+		{name: "foreign-tenant", mutate: func(c *v1alpha1.Cluster) { tenant.SetIdentity(c, "other", "", "") }},
 		{name: "delisted", mutate: func(c *v1alpha1.Cluster) { c.Spec.Delisted = true }},
 		{name: "deleting", mutate: func(c *v1alpha1.Cluster) { now := metav1.Now(); c.DeletionTimestamp = &now }},
 		{name: "ambiguous", duplicate: true},
@@ -232,9 +233,9 @@ func TestNodeServiceDoesNotAdoptOwnerlessOrForeignNode(t *testing.T) {
 	require.False(t, nodeServiceOwnedBy(node, scope, i))
 	node.OwnerReferences = []metav1.OwnerReference{{APIVersion: v1alpha1.GroupVersion.String(), Kind: "Cluster", Name: scope.Name, UID: scope.UID}}
 	require.True(t, nodeServiceOwnedBy(node, scope, i))
-	tenant.SetIdentity(node, "other", "")
+	tenant.SetIdentity(node, "other", "", "")
 	require.False(t, nodeServiceOwnedBy(node, scope, i))
-	tenant.SetIdentity(node, tenant.DefaultID, "")
+	tenant.SetIdentity(node, tenant.DefaultID, "", "")
 	node.OwnerReferences[0].UID = "recreated-scope"
 	require.False(t, nodeServiceOwnedBy(node, scope, i))
 }

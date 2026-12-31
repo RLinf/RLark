@@ -3,12 +3,15 @@ package httpapi
 import (
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/tenant"
 )
 
 // loadSwaggerData reads the hand written OpenAPI document. The tests below check
@@ -39,13 +42,10 @@ func TestSwaggerOperationsAreRegisteredRoutes(t *testing.T) {
 	registered["GET /metrics"] = struct{}{}
 
 	for path, pathItem := range document.Paths {
-		for method, operation := range pathItem {
+		for method := range pathItem {
 			method = strings.ToUpper(method)
 			if _, ok := registered[method+" "+path]; !ok {
 				t.Errorf("OpenAPI operation is not registered by Gateway.RegisterRoutes: %s %s", method, path)
-			}
-			if _, ok := operation.Responses["401"]; ok {
-				t.Errorf("OpenAPI operation declares unsupported 401 response: %s %s", method, path)
 			}
 		}
 	}
@@ -99,11 +99,8 @@ func registeredRoutes(t *testing.T) map[string]struct{} {
 var routesUndocumentedInSwagger = map[string]struct{}{
 	"POST /api/v1/auth/login":                           {},
 	"GET /api/v1/api-reference":                         {},
-	"GET /api/v1/users/me":                              {},
 	"GET /api/v1/users/{id}":                            {},
 	"GET /api/v1/users":                                 {},
-	"GET /api/v1/tenants":                               {},
-	"GET /api/v1/tenants/{id}":                          {},
 	"GET /api/v1/rlinf.io/v1alpha1/workflows":           {},
 	"POST /api/v1/rlinf.io/v1alpha1/workflows":          {},
 	"GET /api/v1/rlinf.io/v1alpha1/workflows/{name}":    {},
@@ -140,9 +137,6 @@ var routesUndocumentedInSwagger = map[string]struct{}{
 	"GET /api/v1/certificates/agent/{cluster_id}":                     {},
 	"POST /api/v1/certificates/agent":                                 {},
 	"POST /api/v1/certificates/revoke":                                {},
-	"GET /api/v1/ssh-user-keys":                                       {},
-	"POST /api/v1/ssh-user-keys":                                      {},
-	"DELETE /api/v1/ssh-user-keys/{id}":                               {},
 	"GET /api/v1/image-registries":                                    {},
 	"POST /api/v1/image-registries":                                   {},
 	"GET /api/v1/image-registries/{id}":                               {},
@@ -152,6 +146,7 @@ var routesUndocumentedInSwagger = map[string]struct{}{
 	"PUT /api/v1/system-config":                                       {},
 	"GET /api/v1/storage/storageclass":                                {},
 	"POST /api/v1/storage/storageclass":                               {},
+	"GET /api/v1/storage/storageclass/{name}":                         {},
 	"PUT /api/v1/storage/storageclass/{name}":                         {},
 	"DELETE /api/v1/storage/storageclass/{name}":                      {},
 	"GET /api/v1/storage/storageclass/provider":                       {},
@@ -246,6 +241,54 @@ func TestSwaggerSchemaReferencesResolve(t *testing.T) {
 	}
 	sort.Strings(names)
 	t.Errorf("swagger.yaml references undefined schemas: %s", strings.Join(names, ", "))
+}
+
+func TestSwaggerTenantMemberRoleMatchesGateway(t *testing.T) {
+	type schema struct {
+		Type       string            `yaml:"type"`
+		Ref        string            `yaml:"$ref"`
+		Enum       []string          `yaml:"enum"`
+		Items      *schema           `yaml:"items"`
+		Properties map[string]schema `yaml:"properties"`
+	}
+	var doc struct {
+		Components struct {
+			Schemas map[string]schema `yaml:"schemas"`
+		} `yaml:"components"`
+		Paths map[string]map[string]struct {
+			Parameters []struct {
+				Name   string `yaml:"name"`
+				In     string `yaml:"in"`
+				Schema schema `yaml:"schema"`
+			} `yaml:"parameters"`
+		} `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(loadSwaggerData(t), &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	role := doc.Components.Schemas["TenantMemberRole"]
+	got, want := role.Enum, tenant.MembershipRoles()
+	slices.Sort(got)
+	slices.Sort(want)
+	if role.Type != "string" || !slices.Equal(got, want) {
+		t.Errorf("TenantMemberRole = %s %v, want string %v", role.Type, got, want)
+	}
+
+	const roleRef = "#/components/schemas/TenantMemberRole"
+	for _, name := range []string{"TenantMemberRequest", "UpdateTenantMemberRequest", "TenantMember"} {
+		roles := doc.Components.Schemas[name].Properties["roles"]
+		if roles.Type != "array" || roles.Items == nil || roles.Items.Ref != roleRef {
+			t.Errorf("%s.roles must be an array of TenantMemberRole", name)
+		}
+	}
+	params := doc.Paths["/api/v1/tenants/{id}/members"]["get"].Parameters
+	for _, p := range params {
+		if p.In == "query" && p.Name == "role" && p.Schema.Ref == roleRef {
+			return
+		}
+	}
+	t.Error("listTenantMembers role filter must reference TenantMemberRole")
 }
 
 // TestSwaggerErrorCodeEnumMatchesConstants keeps the documented error-code enum

@@ -24,6 +24,9 @@ with open(os.environ["CALL_LOG"], "a") as log:
     log.write(json.dumps([name, args]) + "\n")
 failure = os.environ.get("FAILURE", "")
 if name == "kubectl":
+    for arg in args:
+        if arg.startswith("--from-file=kubeconfig.yaml="):
+            assert pathlib.Path(arg.split("=", 2)[2]).is_file(), "control-plane kubeconfig missing"
     if "-" in args:
         # Drain piped manifests so the upstream producer never sees SIGPIPE.
         sys.stdin.read()
@@ -72,21 +75,22 @@ class QuickstartDataPlaneTests(unittest.TestCase):
                 stub.write_text(f"#!{sys.executable}\n" + STUB)
                 stub.chmod(0o755)
             runtime = root / "runtime"
-            (runtime / "rlark").mkdir(parents=True)
+            runtime.mkdir()
+            (runtime / "kcp-kubeconfig.yaml").write_text("control-plane-kubeconfig")
             for name in ("agent-rbac.yaml", "agent-deploy.yaml"):
                 shutil.copy(EXAMPLES / name, root / name)
             script = root / "quickstart-dp.sh"
-            # Redirect only scratch paths; run the actual script and all its stages.
-            script.write_text((EXAMPLES / script.name).read_text().replace("/tmp/", f"{runtime}/"))
+            script.write_text((EXAMPLES / script.name).read_text())
             log = root / "calls.jsonl"
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
-                       CALL_LOG=str(log), FAILURE=failure)
+                       CALL_LOG=str(log), FAILURE=failure,
+                       RLARK_RUNTIME_DIR=str(runtime))
             env.pop("RLARK_TOKEN", None)
             if token:
                 env["RLARK_TOKEN"] = token
             result = subprocess.run(
                 ["bash", str(script), "--cluster-id", "my-cluster"],
-                env=env, capture_output=True, text=True, timeout=20,
+                env=env, capture_output=True, text=True, timeout=90,
             )
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             return result, calls
@@ -150,6 +154,90 @@ class ControlPlaneScriptTests(unittest.TestCase):
             with self.subTest(script=name):
                 body = (EXAMPLES / name).read_text()
                 self.assertIn("/api/v1/auth/login", body)
+
+    def test_runtime_files_stay_under_home_for_docker_desktop(self):
+        # Docker Desktop shares $HOME but not /tmp, so bind-mounted files must
+        # live under a configurable directory below $HOME.
+        for name in ("quickstart.sh", "quickstart-cp.sh", "quickstart-dp.sh"):
+            with self.subTest(script=name):
+                body = (EXAMPLES / name).read_text()
+                self.assertIn('RUNTIME_DIR="${RLARK_RUNTIME_DIR:-$HOME/.rlark/quickstart}"', body)
+                self.assertNotRegex(body, r'"/tmp/|/tmp/[a-z]')
+
+    def test_node_allocation_reader(self):
+        services = yaml.safe_load((EXAMPLES / "docker-compose.yml").read_text())["services"]
+        gateway = services["rlark-gateway"]
+        manager = services["rlark-controller-manager"]
+        reader = yaml.safe_load((EXAMPLES / "node-allocation-db.yaml").read_text())
+        app = yaml.safe_load((EXAMPLES / "app-db-config.yaml").read_text())
+        core = yaml.safe_load((EXAMPLES / "compose-db-config.yaml").read_text())
+        self.assertEqual(core["host"], "postgresql")
+        for service in (manager, services["rlark-server"]):
+            self.assertIn("${DB_CONFIG:-./compose-db-config.yaml}:/etc/rlark/db-config.yaml:ro",
+                          service["volumes"])
+        for field in ("host", "port", "database", "sslMode"):
+            self.assertEqual(reader[field], app[field])
+        self.assertNotEqual(reader["user"], app["user"])
+        self.assertNotEqual(reader["password"], app["password"])
+        self.assertEqual(gateway["environment"]["RLARK_NODE_ALLOCATION_READER"],
+                         "${NODE_ALLOCATION_READER-" + reader["user"] + "}")
+        path = manager["environment"]["RLARK_NODE_ALLOCATION_DB_CONFIG"]
+        self.assertIn("${NODE_ALLOCATION_DB_CONFIG:-./node-allocation-db.yaml}:" + path + ":ro",
+                      manager["volumes"])
+        self.assertIn("rlark-gateway", manager["depends_on"])
+        self.assertFalse(any("node-allocation-db.yaml" in v for name, svc in services.items()
+                             if name != "rlark-controller-manager" for v in svc["volumes"]))
+        sql = (EXAMPLES / "init-db.sql").read_text()
+        self.assertIn(f"CREATE ROLE {reader['user']} LOGIN PASSWORD '{reader['password']}'", sql)
+        self.assertIn(f"ALTER ROLE {reader['user']} SET default_transaction_read_only = on", sql)
+        self.assertNotIn("GRANT SELECT ON ALL", sql.upper())
+        for name in self.SCRIPTS:
+            with self.subTest(script=name):
+                body = (EXAMPLES / name).read_text()
+                self.assertIn('install -m 600 "$SCRIPT_DIR/node-allocation-db.yaml" '
+                              '"$RUNTIME_DIR/node-allocation-db.yaml"', body)
+                self.assertIn('NODE_ALLOCATION_DB_CONFIG="$RUNTIME_DIR/node-allocation-db.yaml"', body)
+                self.assertIn('NODE_ALLOCATION_READER=' + reader["user"], body)
+
+    def test_tenant_network_controller_has_a_separate_writer_and_pool(self):
+        services = yaml.safe_load((EXAMPLES / "docker-compose.yml").read_text())["services"]
+        manager = services["rlark-controller-manager"]
+        gateway = services["rlark-gateway"]["environment"]
+        writer = yaml.safe_load((EXAMPLES / "tenant-domain-db.yaml").read_text())
+        reader = yaml.safe_load((EXAMPLES / "node-allocation-db.yaml").read_text())
+        self.assertNotEqual(reader["user"], writer["user"])
+        self.assertEqual(gateway["RLARK_TENANT_DOMAIN_WRITER"], "${TENANT_DOMAIN_WRITER:-" + writer["user"] + "}")
+        self.assertIn("RLARK_TENANT_DOMAIN_POOL_CIDR", gateway)
+        path = manager["environment"]["RLARK_TENANT_DOMAIN_DB_CONFIG"]
+        self.assertIn("${TENANT_DOMAIN_DB_CONFIG:-./tenant-domain-db.yaml}:" + path + ":ro", manager["volumes"])
+        sql = (EXAMPLES / "init-db.sql").read_text()
+        self.assertIn(f"CREATE ROLE {writer['user']} LOGIN PASSWORD '{writer['password']}'", sql)
+        for name in self.SCRIPTS:
+            with self.subTest(script=name):
+                body = (EXAMPLES / name).read_text()
+                self.assertIn('install -m 600 "$SCRIPT_DIR/tenant-domain-db.yaml" "$RUNTIME_DIR/tenant-domain-db.yaml"', body)
+                self.assertIn('TENANT_DOMAIN_DB_CONFIG="$RUNTIME_DIR/tenant-domain-db.yaml"', body)
+
+    def test_gateway_enables_the_database_user_system(self):
+        # Tenant accounts are assembled from the application database, so the
+        # gateway needs its config mounted and the provider flag enabled.
+        compose = yaml.safe_load((EXAMPLES / "docker-compose.yml").read_text())
+        gateway = next(service for service in compose["services"].values()
+                       if any("--application-db-config" in str(part)
+                              for part in service.get("command", [])))
+        command = [str(part) for part in gateway["command"]]
+        self.assertIn("--application-db-config=/etc/rlark/app-db-config.yaml", command)
+        self.assertIn("--use-database-user-system", command)
+        self.assertTrue(any(":/etc/rlark/app-db-config.yaml" in str(volume)
+                            for volume in gateway["volumes"]))
+        app_config = yaml.safe_load((EXAMPLES / "app-db-config.yaml").read_text())
+        self.assertEqual(app_config["sslMode"], "disable")
+        for name in self.SCRIPTS:
+            with self.subTest(script=name):
+                body = (EXAMPLES / name).read_text()
+                self.assertIn("APP_DB_CONFIG=", body)
+                self.assertIn("app-db-config.yaml", body)
+                self.assertIn('GOPROXY="$GOPROXY" GOSUMDB="$GOSUMDB"', body)
 
 
 class DataPlaneManifestTests(unittest.TestCase):

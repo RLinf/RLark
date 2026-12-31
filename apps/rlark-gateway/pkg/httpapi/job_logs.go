@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,12 +10,18 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	ca "github.com/rlinf/rlark/apps/rlark-gateway/pkg/clusteraccess"
 	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
+	"github.com/rlinf/rlark/apps/rlark/pkg/archiveapi"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	"github.com/rlinf/rlark/apps/rlark/pkg/logquery"
 	"github.com/rlinf/rlark/apps/rlark/pkg/telemetry"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 const (
@@ -49,7 +54,15 @@ func parseLogTimeRange(c *gin.Context) (from, to time.Time, fromProvided bool, e
 		}
 		to = parsed
 	}
-	if fromProvided && !to.IsZero() && to.Before(from) {
+	if to.IsZero() {
+		to = time.Now()
+	}
+	if !fromProvided {
+		// Worker discovery also supports the console's default one-hour window.
+		// Log reads still use fromProvided to select the live Pod path.
+		from = to.Add(-time.Hour)
+	}
+	if to.Before(from) {
 		return time.Time{}, time.Time{}, false, invalidParam("to", "must not be earlier than from")
 	}
 	return from, to, fromProvided, nil
@@ -125,10 +138,73 @@ func (g *Gateway) getLogQuerier(ctx context.Context) (logquery.Querier, error) {
 	return q, nil
 }
 
+// workloadAccessScope binds interactive access to the selected business tenant.
+// The legacy provider and the platform administrator's unselected view retain
+// their existing scopes.
+func (g *Gateway) workloadAccessScope(c *gin.Context, resource string) (tenantScope, bool) {
+	if g.tenancy != nil {
+		return g.declarationScope(c)
+	}
+	return g.tenantScopeFor(c, resource)
+}
+
+// authorizeJobLogs returns the owning tenant and the live Job, if any. An
+// archive lookup authorizes historical reads only.
+func (g *Gateway) authorizeJobLogs(c *gin.Context, name string) (string, *rlarkv1alpha1.Job, bool) {
+	scope, ok := g.workloadAccessScope(c, "jobs")
+	if !ok {
+		return "", nil, false
+	}
+	job, err := g.kubeClient.RlinfV1alpha1().Jobs().Get(c.Request.Context(), name, metav1.GetOptions{})
+	if err == nil {
+		owner := tenant.IDOf(job)
+		return owner, job, authorizeTenantObject(c, scope, owner)
+	}
+	if !apierrors.IsNotFound(err) || g.archiveClient == nil {
+		respondKubeError(c, "get Job", err)
+		return "", nil, false
+	}
+	snapshot, err := g.archiveClient.Get(c.Request.Context(), archiveapi.Lookup{Scope: delegatedScope(scope), Ref: archiveapi.Ref{Kind: "jobs", Name: name}})
+	if err != nil {
+		coreArchiveError(c, err)
+		return "", nil, false
+	}
+	owner := snapshot.Tenant
+	if owner == "" {
+		owner = tenant.DefaultID
+	}
+	return owner, nil, authorizeTenantObject(c, scope, owner)
+}
+
+func jobLogLabels(jobName, owner string) map[string]string {
+	return map[string]string{"job": jobName, "tenant": owner}
+}
+
+func validLogObjectFilters(c *gin.Context, task, pod string) bool {
+	if task != "" && len(validation.IsDNS1123Subdomain(task)) > 0 {
+		respondInvalidQueryParam(c, invalidParam("task", "must be a Kubernetes object name"))
+		return false
+	}
+	if pod != "" && len(validation.IsDNS1123Subdomain(pod)) > 0 {
+		respondInvalidQueryParam(c, invalidParam("pod", "must be a Kubernetes object name"))
+		return false
+	}
+	return true
+}
+
 func (g *Gateway) rlinfv1alpha1JobLogs(c *gin.Context) {
 	logger := log.FromContext(c.Request.Context())
 	ctx := c.Request.Context()
 	jobName := c.Param("name")
+
+	// Logs are derived from the Job, so they follow the tenant boundary of the
+	// Job object. The check reads the stored Job because neither the path nor
+	// the query carries a tenant identity. Job is cluster scoped, so the
+	// lookup namespace is empty.
+	owner, job, ok := g.authorizeJobLogs(c, jobName)
+	if !ok {
+		return
+	}
 
 	// 从日志后端存储查询
 	fromTime, toTime, timeRangeProvided, err := parseLogTimeRange(c)
@@ -149,6 +225,9 @@ func (g *Gateway) rlinfv1alpha1JobLogs(c *gin.Context) {
 	cursor := c.Query("cursor")
 	reverse := c.Query("order") != "asc"
 
+	if !validLogObjectFilters(c, taskName, podName) {
+		return
+	}
 	if timeRangeProvided {
 		querier, err := g.getLogQuerier(ctx)
 		if err != nil {
@@ -156,8 +235,17 @@ func (g *Gateway) rlinfv1alpha1JobLogs(c *gin.Context) {
 			return
 		}
 		if querier != nil {
-			result, err := g.queryJobLogsFromBackend(ctx, querier, jobName, fromTime, toTime, taskName, podName, rawQuery, cursor, reverse, limit)
+			result, err := g.queryJobLogsFromBackend(ctx, querier, jobName, owner, fromTime, toTime, taskName, podName, rawQuery, cursor, reverse, limit)
 			if err == nil {
+				// A successful empty first page can mean the collector has
+				// not indexed the running Job yet. Never replace a search
+				// result or a continuation page with the current Pod tail.
+				if len(result.Entries) == 0 && !result.HasMore && result.NextCursor == "" && cursor == "" && rawQuery == "" &&
+					job != nil && job.UID != "" && job.DeletionTimestamp == nil && job.Status.Phase == rlarkv1alpha1.JobPhaseRunning &&
+					!toTime.Before(job.CreationTimestamp.Time) {
+					g.serveJobPodLogs(c, job, &podLogWindow{from: fromTime, to: toTime, task: taskName, pod: podName})
+					return
+				}
 				c.JSON(http.StatusOK, gin.H{
 					"source":     "backend",
 					"entries":    result.Entries,
@@ -171,7 +259,7 @@ func (g *Gateway) rlinfv1alpha1JobLogs(c *gin.Context) {
 	}
 
 	// Fallback: 读 pod 日志
-	g.serveJobPodLogs(c, jobName)
+	g.serveJobPodLogs(c, job, nil)
 }
 
 // rlinfv1alpha1JobLogLabelValues 返回指定 Job 在指定时间范围内，某个标签（如 pod）的所有唯一值。
@@ -180,6 +268,13 @@ func (g *Gateway) rlinfv1alpha1JobLogLabelValues(c *gin.Context) {
 	logger := log.FromContext(c.Request.Context())
 	ctx := c.Request.Context()
 	jobName := c.Param("name")
+
+	// The label vocabulary describes the Job logs, so it follows the same
+	// tenant boundary as the log entries themselves.
+	owner, _, ok := g.authorizeJobLogs(c, jobName)
+	if !ok {
+		return
+	}
 
 	// 时间范围参数
 	fromTime, toTime, _, err := parseLogTimeRange(c)
@@ -199,7 +294,14 @@ func (g *Gateway) rlinfv1alpha1JobLogLabelValues(c *gin.Context) {
 	podName := c.Query("pod")
 
 	// 构建过滤器
-	filters := map[string]string{}
+	if !validLogObjectFilters(c, taskName, podName) {
+		return
+	}
+	if label != "task" && label != "pod" && label != "container" {
+		respondInvalidQueryParam(c, invalidParam("label", "must be task, pod or container"))
+		return
+	}
+	filters := jobLogLabels(jobName, owner)
 	if taskName != "" {
 		filters["task"] = taskName
 	}
@@ -229,12 +331,8 @@ func (g *Gateway) rlinfv1alpha1JobLogLabelValues(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"values": values})
 }
 
-func (g *Gateway) queryJobLogsFromBackend(ctx context.Context, querier logquery.Querier, jobName string, from, to time.Time, taskName, podName, rawQuery, cursor string, reverse bool, limit int) (*logquery.Result, error) {
-	if to.IsZero() {
-		to = time.Now()
-	}
-
-	labels := map[string]string{}
+func (g *Gateway) queryJobLogsFromBackend(ctx context.Context, querier logquery.Querier, jobName, owner string, from, to time.Time, taskName, podName, rawQuery, cursor string, reverse bool, limit int) (*logquery.Result, error) {
+	labels := jobLogLabels(jobName, owner)
 	if taskName != "" {
 		labels["task"] = taskName
 	}
@@ -247,7 +345,7 @@ func (g *Gateway) queryJobLogsFromBackend(ctx context.Context, querier logquery.
 	labels["container"] = "main"
 
 	return querier.Query(ctx, logquery.Query{
-		Raw:     rawQuery,
+		Text:    rawQuery,
 		From:    from,
 		To:      to,
 		Limit:   limit,
@@ -257,9 +355,50 @@ func (g *Gateway) queryJobLogsFromBackend(ctx context.Context, querier logquery.
 	})
 }
 
-func (g *Gateway) serveJobPodLogs(c *gin.Context, jobName string) {
+type podLogWindow struct {
+	from, to  time.Time
+	task, pod string
+}
+
+// Kubernetes prefixes each line with an RFC3339 timestamp. Keep only
+// verifiable lines in the requested window, stripping the transport prefix.
+func (w podLogWindow) filter(logs string) string {
+	var out strings.Builder
+	for line := range strings.SplitAfterSeq(logs, "\n") {
+		stamp, message, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, stamp)
+		if err == nil && !t.Before(w.from) && !t.After(w.to) {
+			out.WriteString(message)
+		}
+	}
+	return out.String()
+}
+
+func (g *Gateway) serveJobPodLogs(c *gin.Context, authorized *rlarkv1alpha1.Job, window *podLogWindow) {
 	logger := log.FromContext(c.Request.Context())
-	ctx := c.Request.Context()
+	ctx := ca.WithAuditIdentity(c.Request.Context(), c.GetString(authSubjectKey), log.RequestIDFromContext(c.Request.Context()))
+	if authorized == nil {
+		respondError(c, 404, CodeResourceNotFound, "job not found")
+		return
+	}
+	jobName, owner := authorized.Name, tenant.IDOf(authorized)
+	scope, ok := g.workloadAccessScope(c, "jobs")
+	if !ok {
+		return
+	}
+	job, err := g.kubeClient.RlinfV1alpha1().Jobs().Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil || job.UID != authorized.UID || tenant.IDOf(job) != owner {
+		respondError(c, 404, CodeResourceNotFound, "job not found")
+		return
+	}
+	if !authorizeTenantObject(c, scope, tenant.IDOf(job)) {
+		return
+	}
+	routes := podRoutes{}
+	remaining := 32 << 20
 
 	tasks, err := listJobTasks(ctx, g.kubeClient, jobName)
 	if err != nil {
@@ -269,6 +408,12 @@ func (g *Gateway) serveJobPodLogs(c *gin.Context, jobName string) {
 
 	var results []podLogInfo
 	for _, task := range tasks {
+		if window != nil && (task.UID == "" || task.DeletionTimestamp != nil || (window.task != "" && task.Name != window.task)) {
+			continue
+		}
+		if tenant.IDOf(&task) != owner || string(job.UID) != task.Labels["rlinf.io/job-uid"] {
+			continue
+		}
 		taskNS := task.Namespace
 		agentID, ok := strings.CutPrefix(taskNS, apis.RLarkAgentNamespacePrefix)
 		if !ok {
@@ -283,6 +428,12 @@ func (g *Gateway) serveJobPodLogs(c *gin.Context, jobName string) {
 		}
 
 		for _, pod := range pods {
+			if window != nil && (pod.Status.Phase != rlarkv1alpha1.PodPhaseRunning || (window.pod != "" && pod.Spec.PodName != window.pod)) {
+				continue
+			}
+			if tenant.IDOf(&pod) != tenant.IDOf(&task) || pod.Spec.TaskName != task.Name || pod.Spec.TaskNamespace != task.Namespace || pod.Labels[rlarkv1alpha1.PodLabelTaskUID] != string(task.UID) {
+				continue
+			}
 			info := podLogInfo{
 				TaskName: task.Name,
 				PodName:  pod.Spec.PodName,
@@ -290,11 +441,16 @@ func (g *Gateway) serveJobPodLogs(c *gin.Context, jobName string) {
 				Node:     pod.Status.Node,
 			}
 			if pod.Status.Phase == rlarkv1alpha1.PodPhaseRunning || pod.Status.Phase == rlarkv1alpha1.PodPhaseSucceeded || pod.Status.Phase == rlarkv1alpha1.PodPhaseFailed {
-				logs, err := g.fetchPodLogs(ctx, agentID, pod.Spec.PodNamespace, pod.Spec.PodName)
+				logs, err := g.routedLogs(ctx, routes, agentID, &pod, window != nil)
 				if err != nil {
-					logger.Error(err, "failed to fetch pod logs", "agentID", agentID, log.FieldResource, "Pod", log.FieldNamespace, pod.Spec.PodNamespace, log.FieldName, pod.Spec.PodName)
-					info.Logs = fmt.Sprintf("error fetching logs: %v", err)
+					info.Logs = "error fetching logs: unavailable or size limit exceeded"
+				} else if len(logs) > remaining {
+					info.Logs = "error fetching logs: aggregate size limit exceeded"
 				} else {
+					remaining -= len(logs)
+					if window != nil {
+						logs = window.filter(logs)
+					}
 					info.Logs = logs
 				}
 			} else {
@@ -307,7 +463,7 @@ func (g *Gateway) serveJobPodLogs(c *gin.Context, jobName string) {
 	c.JSON(http.StatusOK, gin.H{"source": "pod", "pods": results})
 }
 
-func (g *Gateway) fetchPodLogs(ctx context.Context, agentID, podNamespace, podName string) (string, error) {
+func (g *Gateway) fetchPodLogs(ctx context.Context, agentID, podNamespace, podName string, timestamps bool) (string, error) {
 	if g.config.ServerAddress == "" {
 		return "", fmt.Errorf("server-address is not configured")
 	}
@@ -319,6 +475,9 @@ func (g *Gateway) fetchPodLogs(ctx context.Context, agentID, podNamespace, podNa
 		podNamespace,
 		podName,
 	)
+	if timestamps {
+		logsURL += "&timestamps=true"
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logsURL, nil)
 	if err != nil {
@@ -335,14 +494,8 @@ func (g *Gateway) fetchPodLogs(ctx context.Context, agentID, podNamespace, podNa
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("read log response: %w", err)
-	}
-
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("server proxy returned HTTP %d: %s", resp.StatusCode, string(body))
+		return "", fmt.Errorf("server proxy returned HTTP %d", resp.StatusCode)
 	}
-
-	return string(body), nil
+	return readPodLogs(resp.Body)
 }

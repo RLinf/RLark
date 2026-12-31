@@ -2,11 +2,27 @@ package db
 
 import (
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 )
+
+func TestSSHKeyLoginColumnCompatibility(t *testing.T) {
+	db := bun.NewDB(nil, pgdialect.New())
+	table := db.Table(reflect.TypeFor[SSHKeyModel]())
+	if table.Name != "ssh_user_keys" {
+		t.Fatalf("unexpected SSH key table %q", table.Name)
+	}
+	login := table.FieldMap["user"]
+	if login == nil || login.GoName != "LoginName" || !login.NotNull || table.FieldMap["login_name"] != nil {
+		t.Fatal(`LoginName must use the existing non-null "user" column`)
+	}
+}
 
 // migrationFilePattern matches the migration file naming scheme that bun uses
 // to derive a migration name from the file that calls MustRegister.

@@ -108,3 +108,77 @@ func TestSecretBackendListPaginatesTheSelectedTenantOnly(t *testing.T) {
 		t.Fatalf("total = %d, want 2: the total must count only the two jobs of team-a", result.Total)
 	}
 }
+
+// A visibility selector expresses a disjunction that a label selector cannot:
+// an object is visible when the caller owns it or when a usage binding grants
+// it by name. The secret backend is the fallback when no database is
+// configured, so it has to implement the same visibility contract instead of
+// silently returning the ownership only subset.
+func TestSecretBackendListKeepsResourcesSharedThroughBindings(t *testing.T) {
+	client := k8sfake.NewSimpleClientset(
+		storedJob("mine", "team-a"),
+		storedJob("shared", "team-b"),
+		storedJob("foreign", "team-c"),
+		storedJob("unlabeled", ""),
+	)
+	backend := NewSecretBackendFromClientGo(client, "rlark-system")
+
+	result, err := backend.List(context.Background(), "jobs", db.ListOptions{
+		Visibility: &db.VisibilitySelector{
+			LabelKey:    tenant.IDLabel,
+			LabelValues: []string{"team-a"},
+			Names:       []string{"shared"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	names := listedNames(t, result)
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"mine", "shared"}) {
+		t.Fatalf("listed names = %v, want the owned job and the shared job", names)
+	}
+	if result.Total != 2 {
+		t.Fatalf("total = %d, want 2: the total must describe the visible objects", result.Total)
+	}
+}
+
+// A visibility selector without a shared name and without a tenant would
+// otherwise drop every object, because no ownership value can match. An
+// assistant administrator scope leaves both empty and must keep the full list.
+func TestSecretBackendListTreatsAnEmptyVisibilitySelectorAsUnrestricted(t *testing.T) {
+	client := k8sfake.NewSimpleClientset(
+		storedJob("mine", "team-a"),
+		storedJob("theirs", "team-b"),
+		storedJob("legacy", ""),
+	)
+	backend := NewSecretBackendFromClientGo(client, "rlark-system")
+
+	result, err := backend.List(context.Background(), "jobs", db.ListOptions{
+		Visibility: &db.VisibilitySelector{LabelKey: tenant.IDLabel},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Total != 3 {
+		t.Fatalf("total = %d, want 3: an empty visibility selector must not filter", result.Total)
+	}
+
+	// The default tenant owns unlabelled objects, so a caller restricted to the
+	// default tenant must still see them.
+	result, err = backend.List(context.Background(), "jobs", db.ListOptions{
+		Visibility: &db.VisibilitySelector{
+			LabelKey:    tenant.IDLabel,
+			LabelValues: []string{tenant.DefaultID},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := listedNames(t, result)
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"legacy"}) {
+		t.Fatalf("listed names = %v, want every unlabelled object attributed to the default tenant", names)
+	}
+}

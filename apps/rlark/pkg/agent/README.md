@@ -4,7 +4,7 @@ This directory contains the data-plane Agent entry point: typed startup configur
 
 ## Scope
 
-The Agent resolves environment, file, and CLI inputs once into typed configuration, then builds exactly the roles that the selected mode requires. It does not maintain a Runtime registry, support hot Runtime switching, or provide a Docker or Raw Driver.
+The Agent resolves environment, file, and CLI inputs once into typed configuration, then builds the roles that the selected mode requires. It does not support hot Runtime switching or a Raw Driver. Docker node execution requires explicit preview opt-in.
 
 Canonical `kubernetes` maps to the existing `Kubernetes` AgentType, Provider kind, and claimant scope. Persistent Runtime selectors are never lowercased. `cluster`+`external` and `cluster`+`embedded` build the same single Kubernetes Task assembly with injected trusted execution options. `node`-only has no Task assembly or assignment controller; embedded node services run independently of cluster leadership under a shared cancel/join boundary.
 
@@ -49,6 +49,13 @@ not select Cluster topology: credentials must enroll into explicit `NodeOnly`.
 The authenticated enrollment and publication contract is owned by
 [Server](../server/README.md); operator setup is in
 [node service access](../../docs/admin-guide/node-service-access.md).
+
+With `--docker-execution-enabled=true`, `universalpod_execution.go` assembles
+scoped Server access, the shared node Runner and local Docker Driver. This is not
+a Task compiler or Assignment controller. The serial execution worker is
+cancelled and joined before session replacement/release; Engine latency does
+not share the heartbeat loop. The ownership token is persisted under the locked
+private node state directory. See [node execution contracts](../execution/node/README.md).
 
 `node_service.go` observes service health, applies labels/annotations and optionally probes
 Docker's explicitly configured Unix socket with bounded read-only version calls.

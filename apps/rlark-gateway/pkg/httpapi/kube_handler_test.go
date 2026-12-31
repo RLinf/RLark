@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/access"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -56,7 +57,7 @@ func TestValidateTaskCreateNamespaceRejectsIneligibleClusters(t *testing.T) {
 			tt.cluster.Name = "cluster"
 			tt.cluster.Spec.AgentNamespace = "agent"
 			g := &Gateway{kubeClient: clientset.NewSimpleClientset(&tt.cluster)}
-			if err := g.validateTaskCreateNamespace(context.Background(), "agent", languageEnglish); err == nil {
+			if err := g.validateTaskCreateNamespace(context.Background(), nil, "agent", languageEnglish); err == nil {
 				t.Fatal("expected Task create rejection")
 			} else if err.Error() != `cluster "cluster" does not accept new tasks` {
 				t.Fatalf("message = %q, want the English wording only", err.Error())
@@ -71,8 +72,28 @@ func TestValidateTaskCreateNamespaceAllowsEligibleCluster(t *testing.T) {
 		Spec:       rlarkiov1alpha1.ClusterSpec{AgentNamespace: "agent"},
 	}
 	g := &Gateway{kubeClient: clientset.NewSimpleClientset(cluster)}
-	if err := g.validateTaskCreateNamespace(context.Background(), "agent", languageChinese); err != nil {
+	if err := g.validateTaskCreateNamespace(context.Background(), nil, "agent", languageChinese); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUniversalPodTaskCreateAndResumeRequireNodeOnlyContract(t *testing.T) {
+	api := rlarkiov1alpha1.Task{Spec: rlarkiov1alpha1.TaskSpec{Runtime: rlarkiov1alpha1.TaskRuntimeSpec{Kind: "Docker"}, Workload: rlarkiov1alpha1.TaskWorkloadSpec{Kind: "rlinf.io/universal-pod", Version: "v1", Carrier: rlarkiov1alpha1.TaskWorkloadCarrier{Type: "rlinf.io/universal-pod", Version: "v1"}}}}
+	cluster := &rlarkiov1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}, Spec: rlarkiov1alpha1.ClusterSpec{AgentNamespace: "agent", ManagementMode: rlarkiov1alpha1.ClusterManagementModeNodeOnly}}
+	g := &Gateway{kubeClient: clientset.NewSimpleClientset(cluster)}
+	if err := g.validateTaskCreateNamespace(context.Background(), &api, "agent", languageEnglish); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.validateTaskUnsuspendNamespace(context.Background(), &api, "agent", languageEnglish); err != nil {
+		t.Fatal(err)
+	}
+	api.Spec.Workload.Carrier.Type = "unsupported"
+	if g.validateTaskCreateNamespace(context.Background(), &api, "agent", languageEnglish) == nil {
+		t.Fatal("unsupported Docker carrier admitted")
+	}
+	api.Spec.Runtime.Kind = "Raw"
+	if g.validateTaskUnsuspendNamespace(context.Background(), &api, "agent", languageEnglish) == nil {
+		t.Fatal("Raw execution admitted")
 	}
 }
 
@@ -275,7 +296,7 @@ func TestPrepareJobForCreateGeneratesResourceName(t *testing.T) {
 }
 
 func TestPrepareJobForCreatePreservesDisplayNameAnnotation(t *testing.T) {
-	body := []byte(`{"metadata":{"name":"client-name","annotations":{"rlark.io/display-name":"Training Run"}}}`)
+	body := []byte(`{"metadata":{"name":"client-name","annotations":{"rlark.io/display-name":"Training Run","rlark.io/original-created-at":"2026-12-01T08:00:00Z"}}}`)
 
 	prepared, err := prepareJobForCreate(body)
 	if err != nil {
@@ -288,6 +309,49 @@ func TestPrepareJobForCreatePreservesDisplayNameAnnotation(t *testing.T) {
 	}
 	if got := job.Annotations[jobDisplayNameAnnotation]; got != "Training Run" {
 		t.Fatalf("display name = %q, want %q", got, "Training Run")
+	}
+	if _, ok := job.Annotations[rlarkiov1alpha1.JobOriginalCreatedAtAnnotation]; ok {
+		t.Fatal("new Job inherited the submitted original creation time")
+	}
+}
+
+func TestJobWritesProtectOriginalCreationTime(t *testing.T) {
+	const original = "2026-12-01T08:00:00Z"
+	const override = `{"metadata":{"annotations":{"rlark.io/original-created-at":"2026-12-24T08:00:00Z"}}}`
+	for _, tc := range []struct{ name, method, stored, body string }{
+		{"replace annotations", "PUT", original, `{"metadata":{"annotations":{"note":"edit"}}}`},
+		{"patch annotation", "PATCH", original, override},
+		{"remove annotations", "PATCH", original, `{"metadata":{"annotations":null}}`},
+		{"add annotation to new job", "PATCH", "", override},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &rlarkiov1alpha1.Job{ObjectMeta: metav1.ObjectMeta{Name: "saved", UID: "new", ResourceVersion: "10", Labels: map[string]string{tenant.IDLabel: "a"}}}
+			if tc.stored != "" {
+				job.Annotations = map[string]string{rlarkiov1alpha1.JobOriginalCreatedAtAnnotation: tc.stored}
+			}
+			client := clientset.NewSimpleClientset(job)
+			g := NewGateway(DefaultConfig())
+			g.kubeClient, g.accessors = client, registerAccessors(client)
+			g.users = stubUserProvider{caller: &user{ID: "user", TenantIDs: []string{"a"}}}
+			w, c := newArchiveContext(tc.body)
+			c.Request.Method = tc.method
+			c.Params = gin.Params{{Key: "name", Value: job.Name}}
+			if tc.method == http.MethodPut {
+				g.handleKubeUpdate("jobs")(c)
+			} else {
+				g.handleKubePatch("jobs")(c)
+			}
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			stored, err := client.RlinfV1alpha1().Jobs().Get(t.Context(), job.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := stored.Annotations[rlarkiov1alpha1.JobOriginalCreatedAtAnnotation]; got != tc.stored || ok != (tc.stored != "") {
+				t.Fatalf("original creation time changed: %v", stored.Annotations)
+			}
+		})
 	}
 }
 
@@ -375,6 +439,9 @@ func TestHandleListNodesFiltersNamespacesNotOwnedByClusters(t *testing.T) {
 
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	// The namespace filter under test is independent of tenant visibility, and
+	// an administrator keeps the list free of a tenant restriction.
+	ctx.Set(authRoleKey, roleAdmin)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes", nil)
 	g.handleListNodes(ctx)
 
@@ -404,10 +471,15 @@ func TestHandleListNodesHidesDelistedClusterNodesFromNonAdmins(t *testing.T) {
 		&rlarkiov1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: "active-node", Namespace: "active-agent"}},
 		&rlarkiov1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: "delisted-node", Namespace: "delisted-agent"}},
 	)
-	g := &Gateway{kubeClient: client, accessors: registerAccessors(client)}
+	g := &Gateway{
+		kubeClient: client,
+		accessors:  registerAccessors(client),
+		users:      stubUserProvider{caller: &user{ID: "user", TenantIDs: []string{tenant.DefaultID}}},
+	}
 
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	ctx.Set(authSubjectKey, "user")
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes", nil)
 	g.handleListNodes(ctx)
 
@@ -461,6 +533,7 @@ func TestHandleListNodesExcludesAnExplicitOrphanNamespace(t *testing.T) {
 
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	ctx.Set(authRoleKey, roleAdmin)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes?namespace=rlark-poc", nil)
 	g.handleListNodes(ctx)
 
@@ -501,6 +574,7 @@ func TestHandleListNodesPassesBoundedLimitToNamespaces(t *testing.T) {
 
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	ctx.Set(authRoleKey, roleAdmin)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes?limit=1", nil)
 	g.handleListNodes(ctx)
 	if response.Code != http.StatusOK {
@@ -523,6 +597,7 @@ func TestHandleListNodesFiltersBeforePagination(t *testing.T) {
 
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	ctx.Set(authRoleKey, roleAdmin)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes?limit=1", nil)
 	g.handleListNodes(ctx)
 	if response.Code != http.StatusOK {
@@ -538,6 +613,7 @@ func TestHandleListNodesFiltersBeforePagination(t *testing.T) {
 
 	response = httptest.NewRecorder()
 	ctx, _ = gin.CreateTestContext(response)
+	ctx.Set(authRoleKey, roleAdmin)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes?limit=1&continue="+first.Continue, nil)
 	g.handleListNodes(ctx)
 	if response.Code != http.StatusOK {
@@ -594,6 +670,7 @@ func TestHandleListNodesPaginatesAcrossLimitedNamespaceLists(t *testing.T) {
 	for {
 		response := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(response)
+		ctx.Set(authRoleKey, roleAdmin)
 		ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes?limit=2&continue="+continueToken, nil)
 		g.handleListNodes(ctx)
 		if response.Code != http.StatusOK {
@@ -660,6 +737,7 @@ func TestHandleListNodesStopsReadingOnceLimitIsReached(t *testing.T) {
 
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	ctx.Set(authRoleKey, roleAdmin)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes?limit=5", nil)
 	g.handleListNodes(ctx)
 	if response.Code != http.StatusOK {
@@ -694,6 +772,7 @@ func TestHandleListNodesDeduplicatesDuplicateAgentNamespace(t *testing.T) {
 
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	ctx.Set(authRoleKey, roleAdmin)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/nodes", nil)
 	g.handleListNodes(ctx)
 	if response.Code != http.StatusOK {
@@ -928,6 +1007,173 @@ func TestWithRestoredTypeMetaKeepsExistingKindAndUnknownValues(t *testing.T) {
 	}
 }
 
+// flakyCreatorUserProvider succeeds on the first lookup and fails afterwards.
+// The tenant scope is resolved once per request, so the failure lands on the
+// second lookup that stamps the creator identity on a created object.
+type flakyCreatorUserProvider struct {
+	caller *user
+	calls  int
+}
+
+func (p *flakyCreatorUserProvider) List(context.Context) ([]user, error) { return nil, nil }
+
+func (p *flakyCreatorUserProvider) Get(_ context.Context, id string) (*user, error) {
+	p.calls++
+	if p.calls > 1 {
+		return nil, errors.New("identity store unavailable")
+	}
+	if p.caller == nil || p.caller.ID != id {
+		return nil, fmt.Errorf("user %q not found", id)
+	}
+	return p.caller, nil
+}
+
+func (p *flakyCreatorUserProvider) Authenticate(context.Context, string, string) (*user, error) {
+	return p.caller, nil
+}
+
+// A created object cannot be stamped with an owner the server failed to look
+// up. Falling back to the token subject would record a login identifier where
+// ownership expects the stable user ID, so the create is refused instead.
+func TestHandleKubeCreateRefusesUnresolvableCreatorIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	client := clientset.NewSimpleClientset()
+	g := &Gateway{
+		kubeClient: client,
+		accessors:  registerAccessors(client),
+		users: access.NewUserSystemProvider(&flakyCreatorUserProvider{
+			caller: &user{ID: "user", Username: "alice", TenantIDs: []string{tenant.DefaultID}},
+		}),
+		tenants: tenant.StaticProvider{},
+	}
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set(authSubjectKey, "user")
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(`{
+		"metadata":{"name":"job-a"},
+		"spec":{"suspended":true,"tasks":[{"name":"worker"}]}
+	}`))
+	g.handleKubeCreate("jobs")(ctx)
+
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d (body %s)", recorder.Code, http.StatusInternalServerError, recorder.Body.String())
+	}
+	var response ErrorResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != CodeInternalError {
+		t.Fatalf("code = %q, want %q", response.Code, CodeInternalError)
+	}
+	jobs, err := client.RlinfV1alpha1().Jobs().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("created %d Jobs despite an unresolvable creator identity", len(jobs.Items))
+	}
+}
+
+// A Pod is stamped by the agent that derives it from a Task, so its ownership
+// is never carried by the request. A patch must resolve the stored object and
+// report another tenant's Pod as missing rather than forbidden.
+func TestHandleKubePatchRefusesPodOwnedByAnotherTenant(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	client := clientset.NewSimpleClientset(&rlarkiov1alpha1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-a",
+			Namespace: "agent",
+			Labels:    map[string]string{tenant.IDLabel: "team-b"},
+		},
+	})
+	g := &Gateway{
+		kubeClient: client,
+		accessors:  registerAccessors(client),
+		users:      stubUserProvider{caller: &user{ID: "user", TenantIDs: []string{"team-a"}}},
+	}
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Params = gin.Params{{Key: "name", Value: "pod-a"}}
+	ctx.Set(authSubjectKey, "user")
+	ctx.Request = httptest.NewRequest(http.MethodPatch, "/pods/pod-a?namespace=agent",
+		strings.NewReader(`{"metadata":{"annotations":{"rlark.io/created-by-username":"mallory"}}}`))
+	g.handleKubePatch("pods")(ctx)
+
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d (body %s)", recorder.Code, http.StatusNotFound, recorder.Body.String())
+	}
+	var response ErrorResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != CodeResourceNotFound {
+		t.Fatalf("code = %q, want %q", response.Code, CodeResourceNotFound)
+	}
+	stored, err := client.RlinfV1alpha1().Pods("agent").Get(context.Background(), "pod-a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stored.Annotations["rlark.io/created-by-username"]; ok {
+		t.Fatalf("annotations = %#v, want an object refused before the patch reached the store", stored.Annotations)
+	}
+}
+
+// Ownership must survive an ordinary patch: a caller may edit the Pod, but the
+// tenant label and both creator annotations keep their stored values.
+func TestHandleKubePatchKeepsPodOwnershipIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	client := clientset.NewSimpleClientset(&rlarkiov1alpha1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-a",
+			Namespace: "agent",
+			Labels:    map[string]string{tenant.IDLabel: "team-a"},
+			Annotations: map[string]string{
+				tenant.CreatedByAnnotation:         "u-1",
+				tenant.CreatedByUsernameAnnotation: "alice",
+			},
+		},
+	})
+	g := &Gateway{
+		kubeClient: client,
+		accessors:  registerAccessors(client),
+		users:      stubUserProvider{caller: &user{ID: "user", TenantIDs: []string{"team-a"}}},
+	}
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Params = gin.Params{{Key: "name", Value: "pod-a"}}
+	ctx.Set(authSubjectKey, "user")
+	ctx.Request = httptest.NewRequest(http.MethodPatch, "/pods/pod-a?namespace=agent", strings.NewReader(`{
+		"metadata":{
+			"labels":{"rlark.io/tenant-id":"team-b"},
+			"annotations":{"rlark.io/created-by":"u-2","rlark.io/created-by-username":"mallory","note":"kept"}
+		}
+	}`))
+	g.handleKubePatch("pods")(ctx)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body %s)", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	stored, err := client.RlinfV1alpha1().Pods("agent").Get(context.Background(), "pod-a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stored.Labels[tenant.IDLabel]; got != "team-a" {
+		t.Errorf("tenant label = %q, want the stored %q", got, "team-a")
+	}
+	if got := stored.Annotations[tenant.CreatedByAnnotation]; got != "u-1" {
+		t.Errorf("created-by = %q, want the stored %q", got, "u-1")
+	}
+	if got := stored.Annotations[tenant.CreatedByUsernameAnnotation]; got != "alice" {
+		t.Errorf("created-by-username = %q, want the stored %q", got, "alice")
+	}
+	if got := stored.Annotations["note"]; got != "kept" {
+		t.Errorf("note = %q, want the patched value to be applied", got)
+	}
+}
+
 // TestParseTagSelectorsGroupsPairsByKey pins the grouping that turns the flat
 // query parameter into the per-key value sets the matcher consumes.
 func TestParseTagSelectorsGroupsPairsByKey(t *testing.T) {
@@ -1028,7 +1274,7 @@ func TestValidateJobPlacementReportsMissingObservedNodeLabels(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := g.validateJobPlacement(context.Background(), job, tc.lang)
+			err := g.validateJobPlacement(context.Background(), job, nil, tc.lang)
 			if err == nil {
 				t.Fatal("expected a placement error")
 			}
@@ -1050,7 +1296,7 @@ func TestValidateJobPlacementReportsSelectorMismatch(t *testing.T) {
 	g := &Gateway{kubeClient: client}
 	job := placementJob(map[string]string{"kubernetes.io/hostname": "gpu-z"}, nil)
 
-	err := g.validateJobPlacement(context.Background(), job, languageChinese)
+	err := g.validateJobPlacement(context.Background(), job, nil, languageChinese)
 	if err == nil {
 		t.Fatal("expected a placement error")
 	}
@@ -1070,7 +1316,7 @@ func TestValidateJobPlacementReportsNativePodConstraint(t *testing.T) {
 	podSpec := &corev1.PodSpec{NodeSelector: map[string]string{"kubernetes.io/hostname": "gpu-b"}}
 	job := placementJob(map[string]string{"kubernetes.io/hostname": "gpu-a"}, podSpec)
 
-	err := g.validateJobPlacement(context.Background(), job, languageEnglish)
+	err := g.validateJobPlacement(context.Background(), job, nil, languageEnglish)
 	if err == nil {
 		t.Fatal("expected a placement error")
 	}
@@ -1094,7 +1340,7 @@ func TestValidateJobPlacementAcceptsMatchingNode(t *testing.T) {
 	g := &Gateway{kubeClient: client}
 	job := placementJob(map[string]string{"kubernetes.io/hostname": "gpu-a"}, nil)
 
-	if err := g.validateJobPlacement(context.Background(), job, languageEnglish); err != nil {
+	if err := g.validateJobPlacement(context.Background(), job, nil, languageEnglish); err != nil {
 		t.Fatalf("unexpected placement error: %v", err)
 	}
 }
@@ -1108,7 +1354,7 @@ func TestValidateJobPlacementIgnoresOtherTenantNodes(t *testing.T) {
 	g := &Gateway{kubeClient: client}
 	job := placementJob(map[string]string{"kubernetes.io/hostname": "gpu-a"}, nil)
 
-	err := g.validateJobPlacement(context.Background(), job, languageChinese)
+	err := g.validateJobPlacement(context.Background(), job, nil, languageChinese)
 	if err == nil {
 		t.Fatal("expected a placement error")
 	}
@@ -1128,7 +1374,7 @@ func TestValidateJobPlacementDescriptionSelectorDoesNotBlameCRD(t *testing.T) {
 	g := &Gateway{kubeClient: client}
 	job := placementJob(map[string]string{"rlark.io/city": "shenzhen"}, nil)
 
-	err := g.validateJobPlacement(context.Background(), job, languageChinese)
+	err := g.validateJobPlacement(context.Background(), job, nil, languageChinese)
 	if err == nil {
 		t.Fatal("expected a placement error")
 	}
@@ -1156,7 +1402,76 @@ func TestValidateJobPlacementDescriptionSelectorMatchesAnnotation(t *testing.T) 
 	g := &Gateway{kubeClient: client}
 	job := placementJob(map[string]string{"rlark.io/city": "beijing"}, nil)
 
-	if err := g.validateJobPlacement(context.Background(), job, languageEnglish); err != nil {
+	if err := g.validateJobPlacement(context.Background(), job, nil, languageEnglish); err != nil {
 		t.Fatalf("unexpected placement error: %v", err)
+	}
+}
+
+func TestGatewayDomainIdentityLifecycle(t *testing.T) {
+	const prefix = "/api/v1/rlinf.io/v1alpha1"
+	k := clientset.NewSimpleClientset(&rlarkiov1alpha1.Domain{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "reserved"},
+		Spec:       rlarkiov1alpha1.DomainSpec{ID: "default"},
+	})
+	g := &Gateway{
+		kubeClient: k, accessors: registerAccessors(k), tenants: tenant.StaticProvider{},
+		users: stubUserProvider{caller: &user{ID: "u-admin", Username: "admin"}},
+	}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(authRoleKey, roleAdmin)
+		c.Set(authSubjectKey, "u-admin")
+		c.Next()
+	})
+	router.POST(prefix+"/domains", g.handleKubeCreate("domains"))
+	router.PATCH(prefix+"/domains/:name", g.handleKubePatch("domains"))
+	router.DELETE(prefix+"/domains/:name", g.handleKubeDelete("domains"))
+	router.POST(prefix+"/jobs", g.handleKubeCreate("jobs"))
+	request := func(method, path, data string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, prefix+path, strings.NewReader(data)))
+		if w.Code != want {
+			t.Fatalf("%s %s returned %d: %s", method, path, w.Code, w.Body.String())
+		}
+		return w
+	}
+
+	resp := request("POST", "/domains", `{"metadata":{"name":"Robot lab"},"spec":{"cidr":"10.245.0.0/24"}}`, 201)
+	var d rlarkiov1alpha1.Domain
+	if err := json.Unmarshal(resp.Body.Bytes(), &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.Name != d.Spec.ID || !regexp.MustCompile("^dm-[0-9a-f]{16}$").MatchString(d.Name) ||
+		d.Annotations["rlark.io/display-name"] != "Robot lab" || d.Annotations[tenant.CreatedByAnnotation] != "u-admin" {
+		t.Fatalf("unexpected Domain identity: name=%q metadata=%v", d.Name, d.Annotations)
+	}
+	request("PATCH", "/domains/"+d.Name, `{"metadata":{"annotations":{"rlark.io/display-name":"Field lab"}}}`, 200)
+	storedDomain, err := k.RlinfV1alpha1().Domains().Get(t.Context(), d.Name, metav1.GetOptions{})
+	if err != nil || storedDomain.Spec.ID != d.Name || storedDomain.Annotations["rlark.io/display-name"] != "Field lab" {
+		t.Fatalf("display name update: %v, %v", storedDomain, err)
+	}
+	for _, legacy := range []string{"", "stale-display-name"} {
+		resp = request("POST", "/jobs", fmt.Sprintf(`{"metadata":{"name":"Job"},"spec":{"suspended":true,"domainId":%q,"domain":%q}}`, d.Name, legacy), 201)
+		var job rlarkiov1alpha1.Job
+		if err := json.Unmarshal(resp.Body.Bytes(), &job); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := k.RlinfV1alpha1().Jobs().Get(t.Context(), job.Name, metav1.GetOptions{})
+		if err != nil || stored.Spec.DomainID != d.Name || stored.Spec.Domain != d.Name {
+			t.Fatalf("stored Job network: %v, %v", stored, err)
+		}
+		if legacy != "" && resp.Header().Get("Warning") == "" {
+			t.Fatal("conflicting legacy reference received no warning")
+		}
+	}
+	request("POST", "/jobs", `{"metadata":{"name":"Job"},"spec":{"suspended":true,"domainId":"dm-0000000000000000"}}`, 400)
+	resp = request("DELETE", "/domains/default", "", 409)
+	if !strings.Contains(resp.Body.String(), "reserved") {
+		t.Fatalf("missing deletion reason: %s", resp.Body.String())
+	}
+	global, err := k.RlinfV1alpha1().Domains().Get(t.Context(), "default", metav1.GetOptions{})
+	if err != nil || global.UID != "reserved" || global.DeletionTimestamp != nil {
+		t.Fatalf("reserved Domain changed: %v, %v", global, err)
 	}
 }

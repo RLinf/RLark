@@ -3,6 +3,7 @@ package addons
 import (
 	"bytes"
 	"io"
+	"slices"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
@@ -21,7 +22,7 @@ func TestRcloneManifestsUseSafeMountsAndCanarySelector(t *testing.T) {
 		t.Fatalf("render addon: %v", err)
 	}
 
-	var foundController, foundNode, foundLeasePermissions bool
+	var foundController, foundNode, foundLeasePermissions, foundVolumePatch bool
 	for _, manifest := range manifests {
 		decoder := yaml.NewDecoder(bytes.NewReader(manifest.Raw))
 		for {
@@ -57,6 +58,10 @@ func TestRcloneManifestsUseSafeMountsAndCanarySelector(t *testing.T) {
 			case "ClusterRole":
 				for _, rule := range resource["rules"].([]any) {
 					rule := rule.(map[string]any)
+					if slices.Contains(rule["resources"].([]any), "persistentvolumes") && slices.Contains(rule["verbs"].([]any), "patch") {
+						foundVolumePatch = true
+					}
+
 					apiGroups := rule["apiGroups"].([]any)
 					resources := rule["resources"].([]any)
 					if len(apiGroups) == 1 && apiGroups[0] == "coordination.k8s.io" && len(resources) == 1 && resources[0] == "leases" {
@@ -99,6 +104,9 @@ func TestRcloneManifestsUseSafeMountsAndCanarySelector(t *testing.T) {
 		}
 	}
 
+	if !foundVolumePatch {
+		t.Fatal("CSI provisioner requires PV patch for reclaim policy finalizers")
+	}
 	if !foundController || !foundNode || !foundLeasePermissions {
 		t.Fatalf("missing rendered resources: controller=%v node=%v leasePermissions=%v", foundController, foundNode, foundLeasePermissions)
 	}

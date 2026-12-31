@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -150,6 +151,25 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 			task.Annotations[universalPodRuntimeAnnotation] = string(id)
 			if err := r.Patch(ctx, &task, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 				return controller.Result{Reason: controller.ReasonReconcileFailed}, err
+			}
+		}
+		// Cleanup progress is durable child state. Drive finalizers before Host
+		// inventory so suspension can complete after matching Engine absence.
+		cleanupProvider, cleanupErr := universalprovider.New(r.UniversalPods, UniversalPodPlacement{Client: r.Client}, id, "Docker", time.Now, time.Minute)
+		if cleanupErr != nil {
+			return controller.Result{Reason: controller.ReasonReconcileFailed}, cleanupErr
+		}
+		children, cleanupErr := r.UniversalPods.List(ctx, task.Namespace)
+		if cleanupErr != nil {
+			return controller.Result{Reason: controller.ReasonReconcileFailed}, cleanupErr
+		}
+		for i := range children {
+			child := &children[i]
+			if child.Spec.Task.UID != string(task.UID) || child.Spec.Task.Name != task.Name || child.Spec.Runtime.ID != string(id) || child.DeletionTimestamp.IsZero() {
+				continue
+			}
+			if cleanupErr := cleanupProvider.ReconcileDeletion(ctx, child.Namespace, child.Name); cleanupErr != nil {
+				return controller.Result{Reason: controller.ReasonReconcileFailed}, cleanupErr
 			}
 		}
 		h, err := newUniversalPodHost(ctx, r.Client, r.UniversalPods, id)

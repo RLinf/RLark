@@ -55,6 +55,7 @@ func (id LogicalTaskID) String() string {
 
 // TaskIdentity combines stable Task identity with the current object incarnation.
 type TaskIdentity struct {
+	TenantID   string `json:",omitempty"`
 	Logical    LogicalTaskID
 	ObjectUID  string
 	Generation int64

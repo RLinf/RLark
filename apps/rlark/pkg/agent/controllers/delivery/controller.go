@@ -51,6 +51,8 @@ func New(config *rest.Config, managementClient, localClient client.Client, manag
 			Namespaces:        namespaceResolver{client: localClient},
 			InventoryStore:    distribution.ConfigMapInventoryStore{Client: managementClient, Mode: mode},
 			Policy:            restrictedPolicy{},
+			PrepareTargets:    tenantDelivery{localClient}.prepare,
+			BeforeDelete:      tenantDelivery{localClient}.checkStorageUse,
 			Mode:              mode,
 			MaxTargets:        1000,
 		},

@@ -4,6 +4,14 @@ A Job is the user-facing workload. Choose a template or define Task roles, image
 
 Before submitting, confirm that a compatible cluster and node resource are available. See [Core Concepts](../concepts.md) for the Job–Task–Worker relationship.
 
+## Selecting infrastructure for a tenant
+
+Sign in to the Platform Console with your tenant member account to create or start a Job. When Gateway uses a tenant store, select the workspace that owns the Job. Submit Task templates through a Job or Workflow. Direct Task creation, replacement, and patching return `403` in this mode.
+
+For a named Domain, the Job's tenant must own the Domain or have an unexpired usage binding with the `schedule` operation. The same rule applies to Job templates in Workflows. Gateway checks the effective template on create, replace, and patch, and checks a live Job again on start.
+
+With the tenant store enabled, automatic and explicit placement require a current `schedule` grant for the Job tenant, including `default`. After release, a Node label or historical assignment cannot authorize a restart. Select an allocated Node or ask an administrator to reassign it before starting the Job. Every Node matched by an explicit selector must be authorized. Automatic placement considers only authorized candidates.
+
 ## Using the UI
 
 Platform Console → Jobs → Create Job. Enter a display name and define the Worker roles. Job display names and role names are limited to 50 characters. Role names must be unique ignoring case; RLark normalizes them into Kubernetes-safe Task resource names. Job display names may be reused because RLark assigns each Job a separate generated resource ID.
@@ -11,7 +19,7 @@ Platform Console → Jobs → Create Job. Enter a display name and define the Wo
 For each role:
 
 1. Select the target cluster. Each option shows the cluster name, type label, and current status in one line.
-2. Choose one GPU or embodied-device specification from the list, which shows available/total devices and nodes, then set the shared per-Worker resource request. Set the request to `0` for debugging workloads that should keep the placement constraint without requesting the selected device.
+2. Select a resource specification. For a GPU model, set **GPUs per worker**. Set it to `0` to keep the model's node pool for debugging. Check **Advanced → Device configuration** separately, even when the GPU count is zero.
 3. Choose one scheduling mode:
    - **Automatic selection**: enter the desired Worker count. The console validates the total request against available capacity and selects nodes whose controller-written `Schedulable` condition is `True`.
    - **Select nodes**: click eligible nodes or drag across node cards. Each card shows the same availability judgement as the node list: **Available**, **Unavailable**, or **Service degraded**. **Available** and **Service degraded** nodes both have `Schedulable=True` and can be selected by automatic or manual placement; **Service degraded** is diagnostic because `Degraded` does not block placement. Only **Unavailable** nodes (`Schedulable` not `True`) are blocked and hidden by default; enable **Show unavailable nodes** above the grid to display them as non-selectable cards, and hover the availability badge or the alert icon beside the status to see the controller-written `Schedulable` reason, plus the `Degraded` reason for a service-degraded node. Each selected node creates one Worker; click or drag across selected nodes again to remove them. Changing the per-Worker resource request afterwards keeps every selected node that still has enough free capacity and only drops the nodes that no longer fit.
@@ -66,7 +74,7 @@ For each worker role, configure the following:
   - GPU model (e.g., A100, H100, RTX 4090)
   - Physical location or zone
 
-- **Container Image** — Specify the container image for this role. You can select one of the 10 most recently used images, with its last-used time and Job usage count, or enter an image tag (for example, `myimage:latest`) or digest (`myimage@sha256:...`). Using a digest is recommended for reproducibility and auditability. For private images, configure credentials under **Admin Console → Image Registries** and distribute them to the target cluster. RLark matches both normal and init-container images by registry prefix and appends every matching delivered Secret to `imagePullSecrets`; duplicate credentials for the same registry are supported. Credentials currently target workloads in `rlark-system` only, and a Task does not wait for asynchronous delivery to finish.
+- **Container Image** — Specify the container image for this role. You can select one of the 10 most recently used images, with its last-used time and Job usage count, or enter an image tag (for example, `myimage:latest`) or digest (`myimage@sha256:...`). Using a digest is recommended for reproducibility and auditability. For private images, configure credentials under **User Console → Image Registries** and distribute them to the target cluster. RLark matches both normal and init-container images by registry prefix and appends every matching delivered Secret to `imagePullSecrets`; duplicate credentials for the same registry are supported. Check that delivery has finished in the workload tenant’s namespace before submitting a private-image Task.
 
 - **Resource Requests** — Set the CPU, memory, and GPU resources required per worker:
   - CPU: specified in cores (e.g., `4`)
@@ -82,9 +90,10 @@ For each worker role, configure the following:
   Jobs submitted through the API may use other Kubernetes-native volume types, such as `emptyDir`, `configMap`, or `secret`. The Job editor cannot create or modify these volumes, but it lists them read-only in the role's mount list and on the Job detail page and preserves their original definitions when you edit or clone the Job. Removing the mount is the only change the editor supports for them.
 
 - **Advanced** — Optional runtime capabilities for the role. Currently supported:
+  - **Device configuration** — Check the robots, cameras or other devices requested by this role. See [Request devices for Workers](#request-devices-for-workers).
   - **Shared memory (shm)** — Mount a memory-backed `emptyDir` as `/dev/shm` into every regular container. Specify the size limit (e.g. `512Mi`, `1Gi`) to cap the shared-memory filesystem capacity. The default Kubernetes `/dev/shm` is only 64Mi, which is insufficient for multi-process data loaders (e.g. PyTorch `DataLoader` with `num_workers > 0`), shared-memory object stores (e.g. Ray Object Store), or high-throughput IPC.
 
-    **Resource semantics**: `sizeLimit` is a filesystem capacity cap, not a memory reservation. All regular containers in the same Pod share one volume and capacity limit; different Pods do not share. Actual usage counts against container memory consumption and can trigger OOM. Configure appropriate memory `requests`/`limits` for your containers. Currently only the Kubernetes runtime implements this capability; other runtimes (e.g. Docker) are planned but not yet supported.
+    **Resource semantics**: `sizeLimit` is a filesystem capacity cap, not a memory reservation. All regular containers in the same Pod share one volume and capacity limit; different Pods do not share. Actual usage counts against container memory consumption and can trigger OOM. Configure appropriate memory `requests`/`limits` for your containers. This option applies only to Kubernetes workloads.
 
     **Conflicts**: If `/dev/shm` is already mounted by a non-equivalent mount (e.g. `readOnly: true` or `subPath`), the handler returns a conflict error instead of overwriting. An equivalent mount uses the same volume name, mount path, is writable, and has no sub-path.
 
@@ -92,17 +101,30 @@ For each worker role, configure the following:
 
 ![Worker configuration](../images/ui/create-job-worker-configuration.png)
 
+### Request devices for Workers
+
+For a Kubernetes Job, first check that the target nodes have [Embodied Runtime configured](../admin-guide/embodied-runtime.md). Request supported devices by role. You can leave `hostNetwork` off and omit manual init containers.
+
+1. Choose a specification and scheduling mode. **Automatic selection** looks for the same free device resource on enough eligible nodes to cover the Worker count. With **Select nodes**, the console only suggests a device if it is available on every selected node.
+2. Expand **Advanced → Device configuration** for the role. Change or remove the suggested device as needed. For GPU-only work, remove any unwanted devices. If there is no suggestion, click **Add device** and choose a resource reported by this cluster. Select each resource only once.
+3. Check the free and total counts by node. These counts reflect resource requests and cannot tell you whether the hardware is online. Manually adding a device leaves the candidate pool unchanged. Check that a single node can meet all the requirements of one Worker together.
+4. Before submitting, check `resources.requests` and `resources.limits` on the role's `main` container in the YAML preview. Each suggested, added or replaced resource requests one unit per Worker with no quantity to enter. For example, two Workers with `rlinf.io/device-camera` request one unit each, two in total.
+
+**When copying or editing a Job**, review the saved devices and quantities. The console preserves manual edits, including an empty list. If a device is unavailable after switching clusters, replace or remove it. Clearing shared memory settings leaves device requests intact.
+
+**If scheduling stalls**, check Worker events and remaining capacity on the selected nodes. Try other nodes or fewer Workers. If the device list is empty, ask the administrator to check device plugin registration. If an allocated device is unreachable, check its power and network connection. For macvlan initialization, have the administrator verify the Embodied Runtime webhook and host network settings.
+
 ## Shared Configuration
 
 Configure settings that apply to all workers in the job:
 
 - **Header Role** — Select one role as the Header role. For Ray workloads, configure this role with exactly one Worker; it coordinates distributed training and its IP address is communicated to all other Workers. Roles whose replica count is greater than 1 are disabled in this selector. If you later raise the replica count of the selected Header role, the console falls back to the first single-Worker role so the wizard stays correctable.
 
-- **Cross-Cluster Network Domain** — If network domains are configured, the console automatically enables the first domain by name for every Job, regardless of Worker placement. No domain is added when none is configured. The recorded domain is not revalidated by the control plane: if an administrator deletes it later, the Job still starts its Workers, but they no longer receive a network domain IP and cross-cluster networking is unavailable. While the Job detail page is open, it keeps re-checking the recorded name against the domains that currently exist and marks the **Network domain** row as invalid once that name disappears, offering **Edit and restart** so the Job picks up an existing domain. The check repeats, so a domain deleted after the page was opened still raises the warning, and a domain recreated under the same name clears it again; a failed domain lookup neither raises nor clears the warning, and the next successful lookup reconciles it. Restarting without editing keeps the deleted name.
+- **Cross-Cluster Network Domain** — Check **Network domain** on the Job detail page before running Ray across clusters. With tenant networking enabled, new and copied Jobs use the current tenant’s ready default network, including for a single role and the built-in `default` tenant. A copy does not inherit a custom network from the source Job. Editing a Job retains its saved network, including for archived Jobs. If the default network is not ready, multi-role Ray Jobs must wait for provisioning before submission. Single-role Jobs can proceed without a network. Confirm the network on the **new** Job before testing Ray connectivity. If the Job shows **Not configured**, ask an administrator to confirm the [tenant default network](../admin-guide/network-security.md), then select **Edit and restart** to apply it. A restart alone keeps the saved configuration. A missing or unauthorized domain can block the edit. Check with the administrator before retrying.
 
-- **SSH Public Keys** — Select the public key written to the Job's workload SSH configuration. Built-in Ray-on-Kubernetes workloads deliver it through a Task-owned Secret mounted at `/var/run/rlark/ssh/authorized_key` in each worker main container and start an optional `rlark-tools sshd` service. SSH failure does not fail the Task. Other workload implementations do not gain SSH merely by setting this field.
+- **SSH Public Keys** — Only personal keys are available. See [SSH keys](ssh-keys.md) for selection rules when creating and copying Jobs. Built-in Ray-on-Kubernetes workloads deliver it through a Task-owned Secret mounted at `/var/run/rlark/ssh/authorized_key` in each worker main container and start an optional `rlark-tools sshd` service. SSH failure does not fail the Task. Other workload implementations do not gain SSH merely by setting this field.
 
-- **Runtime Mode** — **Persistent Task** keeps the Ray cluster running after the Header command succeeds, until the Job is stopped or deleted. **Ephemeral Task** uses BatchJobs and exits after script completion; completed Kubernetes Jobs and Pods are reclaimed according to the TTL described below.
+- **Runtime Mode** — **Persistent Task** keeps the Ray cluster running after the Header command succeeds, until the Job is stopped or deleted. **Ephemeral Task** exits automatically when the script finishes and is reclaimed after a retention period, which suits data processing, evaluation scripts, and batch inference.
 
 - **Run Command** — The main training script or entrypoint command, executed on the Header after preparation scripts complete. Select the runtime mode according to whether the Ray cluster should remain available after the command succeeds.
 
@@ -139,6 +161,8 @@ Below the overview, the worker list shows every worker instance with:
 
 Use **Refresh** in the list header to update Task, Pod, placement, IP, and status information without reloading the page.
 
+The Job list refreshes every 10 seconds while the tab is visible. If a request is still running, automatic and manual refreshes share that request. Changing the tag filter starts a new request and discards the old results.
+
 On both the Jobs page and the Worker list, **Refresh** updates only the corresponding data region. While the request is in progress, existing rows stay in place under a dimmed loading mask with a centered spinner, and actions in that region are temporarily disabled. The rest of the page remains available.
 
 Click any worker to see its runtime details, including container status, resource usage, and events.
@@ -153,15 +177,17 @@ Expand a role section to view the configuration that applies to all workers in t
 
 The **Logs** tab aggregates the main container logs from all workers in the job.
 
+Use the same controls for live Pod logs and WebTerminal in either access mode. Standard access requires the cluster Agent tunnel. If only the node Agent is connected, wait for the cluster Agent to reconnect and click **Refresh**. If both operations fail on one cluster, give the administrator the cluster, Job and Worker names to check [service access](clusters-nodes.md#service-access-for-logs-and-webterminal). Worker events still require the cluster Agent. Historical logs for stopped Jobs depend on the log backend.
+
 ### Log Features
 
 - **Default selection and refresh** — The first role is selected by default. Logs refresh only when you click **Refresh**.
-- **Aggregated View** — Logs from the selected role or Worker are combined into a single stream, with each line tagged by Worker and role. Historical Workers remain selectable after their Pods have terminated.
+- **Aggregated View** — Logs from the selected role or Worker appear in one stream. After a Job stops, only Workers with [indexed logs](../deployment.md) in the selected time range remain available. Select a range that covers the run.
 - **Time Range** — Select 15 minutes, 1 hour, 6 hours, 24 hours, 7 days, or a custom interval.
 - **Ordering** — Sort log entries in ascending or descending time order.
 - **Search** — Search for complete words or phrases; partial-word matching is not performed.
 - **Log-backend pagination** — When a log backend is configured, each page contains at most 99 entries and additional pages are retrieved with a cursor.
-- **Pod fallback** — Without a log backend, RLark falls back to Pod logs and retrieves up to 1000 lines from each Pod.
+- **Pod fallback** — If the log backend is disabled or a query fails, RLark reads up to the last 1,000 lines from each Pod. For a running Job, an empty first page without search text also triggers a read from running Workers. Only lines from the selected role, Worker and time range appear in this case. This fallback cannot recover older lines or logs from deleted Pods.
 
 ### Exporting Logs
 
@@ -179,7 +205,11 @@ You can open an interactive terminal directly into the main container of any run
 
 ### Opening a Terminal
 
+The terminal uses the account and tenant of the console tab that opens the Worker. Signing in to the admin console in another tab does not change that identity. If the session expires, sign in again in the user console and reopen **Terminal** from the Worker list.
+
 From the Worker list, click **Terminal** on any running Worker. This opens `/bin/bash` by default in the Worker's main container. The browser establishes a WebSocket to Gateway, which proxies the session through Server to Agent and then execs into the container. The user does not need to log in with SSH.
+
+If the Cluster Agent is reconnecting, WebTerminal waits briefly before opening the shell. If you see close code `1013`, reopen the terminal once the Agent is connected. If an active session drops, open a new session and check the result of your last command before running it again.
 
 ### Diagnostic Commands
 
@@ -197,18 +227,24 @@ nvidia-smi              # Check GPU status (if GPU is allocated)
 
 ### File Transfer
 
-The key button in the Worker list copies the SSH connection command. It requires an administrator-configured SSH jump host; when that setting is missing, the button is disabled and explains why instead of copying empty content. The copied command uniformly forwards through the node sshd on port 2222 to reach the target Pod. In non-HTTPS environments, the copy function automatically falls back to a compatible approach and is not affected by browser Clipboard API restrictions.
+On each running Worker, use the key button to copy the SSH command for your account. An available bastion and a match between your personal keys and the Worker’s injected keys enable this action. All your selected devices use the same command, which includes the Worker’s SSH port. See [SSH Keys](ssh-keys.md).
 
 The WebTerminal supports file upload and download:
 
 - **Upload** — Upload files from your local machine to the container's default working directory. File names must match the pattern `[A-Za-z0-9._-]+`.
 - **Download** — Enter the path of the file inside the container, then download it to your local machine.
 
-All file transfers are performed over the same WebSocket connection used by the terminal, ensuring security and simplicity.
+Wait for the upload to finish before typing commands. Changing directories in the shell does not change the upload destination. In Direct mode use an absolute download path, for example `/workspace/output.log`, and keep each file within 16 MiB. A missing file or invalid filename does not close the Direct terminal. Tenant suspension or loss of execution permission ends the session when detected at a periodic check or before a file operation.
 
 ## Managing Jobs
 
+With tenant accounts enabled, members can inspect the Jobs and logs in their tenant. Selecting a tenant also scopes log searches, Worker filter values and terminals for users with multiple memberships. Search text is matched literally. Historical log ingestion must index the trusted Job name and tenant ID as `content.job` and `content.tenant` alongside the task, pod and container fields. Records without those fields are excluded from Job queries. Only the original creator can edit, start, stop, restart or delete a Job, or open its Worker WebTerminal. This also applies to tenant owners. A copied Job belongs to the user who submits the copy. Starting a stopped Job checks its current node allocations. An archived Job retains its creator when restored and checks the same placement for the saved revision. An object without a recorded creator cannot be modified through these tenant routes. For default-tenant Jobs created with the original built-in accounts, the stored `admin` and `user` creator IDs identify `u-admin` and `u-user` respectively.
+
 ### Lifecycle Actions
+
+In the platform console, tenant members can view or clone Jobs in their tenant. Starting or stopping a Job requires its creator’s account. Check the **Creator** column as shown in [Using your tenant and account](tenant-accounts.md).
+
+After a member changes their username, refresh the Job list. The **Creator** column, search and creator filter use the current username in the Job’s tenant, including for Jobs submitted before the rename. An existing creator selection stays with the same account. If the console cannot find the member or read the member list, it shows the username saved at submission, then the creator ID if no name was saved. Renaming an account does not change Job ownership.
 
 The detail-page action bar supports the full Job lifecycle:
 
@@ -229,55 +265,39 @@ list.
 
 Each Jobs table row directly exposes Clone, Restart, and Start/Stop text buttons, while Delete remains in the adjacent more-actions menu. Restart uses the same immediate-restart or edit-and-restart choice as the detail page. Expanded Worker details focus on cluster, role, node, and GPU information without CPU or memory request cards.
 
-### BatchJob Configuration Changes
+### Changing the Configuration of an Ephemeral Task
 
-Configuration changes synchronized to a non-terminal BatchJob Task start a new execution: the Agent deletes the old Kubernetes Job, waits for its removal, and creates a Job with the desired configuration. Image, script, TTL, deadline, and retry changes all use replacement, not in-place updates to running Pods. Saving configuration does not mean the replacement is already running; check the Task status and new Workers.
+When you edit a running ephemeral task and save, RLark does not modify the running Workers; it starts a fresh execution from the new configuration. A successful save only means the configuration was recorded. To confirm the new execution actually started, check the detail page and verify the status goes back through `Pending` and new Workers appear.
 
-Use **Edit and Restart** for an explicit new run with the saved configuration, including after success or failure. The Task replacement and cleanup sequence is described under **Lifecycle Operations**. Completed Tasks retain their reported result until restarted.
+To deliberately run again with the saved configuration, use **Edit and Restart**, which also applies after success or failure. The earlier result stays visible until the new execution begins. The replacement and cleanup sequence is described under **Lifecycle Operations**.
 
-Manage execution configuration through RLark rather than editing the native Kubernetes Job directly. Direct native edits are not automatically repaired when the recorded execution revision remains unchanged. Implementation details are in the [Task controller README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/README.md#batchjob-configuration-replacement).
+Always change execution configuration through RLark: editing the underlying Kubernetes Job has no effect and is not corrected automatically. For how this works, see the [Task controller README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/task/README.md#batchjob-configuration-replacement).
 
-### BatchJob Sidecar Requirements
+### Sidecar Requirements for Ephemeral Tasks
 
-Native Kubernetes sidecars run as restartable init containers and do not prevent Job completion after the main workload exits. Confirm support on the actual cluster, including kubelets and feature gates. The default `--sidecar-containers=auto` checks the API Server version with a Kubernetes 1.29 threshold; forcing `enabled` cannot provide missing cluster support. See [Agent sidecar containers mode](../reference/configuration.md#agent-sidecar-containers-mode).
+Whether an ephemeral task finishes cleanly depends on its declared sidecars stopping once the main script exits. On clusters with native sidecar support this needs no extra work. On older clusters, or when that capability is turned off, the Agent asks auxiliary containers to exit after the main container ends; their images must then accept and handle the exit signal, or the task can stay stuck.
 
-In non-native sidecar mode, the Agent lowers declared sidecars into ordinary containers and sends SIGTERM to running auxiliary containers after `main` terminates. This compatibility path has the following prerequisites:
+To see which path your cluster takes and how to add signal handling to an auxiliary container, see [Agent sidecar containers mode](../reference/configuration.md#agent-sidecar-containers-mode).
 
-- **Non-native mode only:** the Agent must resolve native sidecar support to false, either through `auto` on an older cluster or by selecting `disabled`. Native mode does not activate this path, even for existing ordinary-container Pods.
-- **Managed Jobs only:** the Pod must belong to an RLark-managed Kubernetes Job, use `restartPolicy: Never`, and not be deleting. Only running non-main containers in `spec.containers` are notified; init containers, StatefulSets, and Deployments are excluded. Host or shared Pod PID namespaces are not supported by this path.
-- **Image tools and signal handling:** each target auxiliary image must provide `sh` and `kill`. Its PID 1 must handle or forward SIGTERM and exit; sending the signal does not guarantee termination.
-- **Agent permission:** the Agent's local Kubernetes credentials must allow `create` on `pods/exec`, in addition to the required Pod/Job and management Task reads. Business Pod ServiceAccounts do not need this permission.
-- **Auxiliary-container contract:** every non-main ordinary container is treated as following main. This path does not coordinate independent work containers; do not use it when those containers must finish their own work before network or other auxiliaries stop.
+### Head Aliases for Ephemeral Tasks
 
-Kubernetes still determines completion from all ordinary containers' actual exit results. An auxiliary that exits nonzero can make the Job fail even when main succeeds; a container that ignores TERM or cannot start can keep completion blocked. Completion TTL starts only after the Job is terminal and cannot resolve this blockage; an active deadline can instead end the execution as `Failed`. For permission checks and diagnosis, see [Operations and Troubleshooting](../admin-guide/operations.md). Implementation details are in the [Agent README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.md#ordinary-job-container-shutdown).
+Ephemeral tasks give the Head a stable alias, `<head-task-name>-0`. Workers connect to the Head through `<head-task-name>-0.rlark-domain`, so they do not depend on a Pod name or domain IP that changes when the Head Pod is recreated.
 
-### Pod Aliases for BatchJob Heads
+The alias is only assigned when the task has a domain configured. It resolves inside the domain network, not through Kubernetes Services or CoreDNS; it works only from containers managed by RLark and is not reachable from outside the cluster.
 
-With a network domain configured, the Ray BatchJob Head declares `rlark.io/aliases: <head-task-name>-0` on its Pod template. Workers use `<head-task-name>-0.rlark-domain` instead of a generated Kubernetes Job Pod name. The alias can remain stable across Head replacement, but the target Pod and domain IP may change.
+After a Head replacement the alias follows the new Pod, but the switch happens asynchronously: wait until the new Pod has started and network synchronization has completed before connecting, to avoid reaching the old address during the switch.
 
-Aliases resolve through RLark domain networking and the network sidecar's managed `/etc/hosts` entries, not Kubernetes Services or CoreDNS. The annotation alone does not enable resolution. Only scheduled, non-terminal Pods with reported network addresses are published as active domain hosts.
+If a Worker cannot reach the Head through the alias, check in order:
 
-The alias becomes usable through this runtime path:
+1. The Head shows as running on the task detail page and is not failing or being deleted.
+2. The domain's published Pod list on the network page includes this alias.
+3. The Worker's `/etc/hosts` contains `<alias>.rlark-domain` pointing to the same domain IP.
 
-1. **Declare:** The Ray Adapter writes `rlark.io/aliases: <head-task-name>-0` into the BatchJob Head Pod template. Kubernetes carries the annotation onto the created Pod.
-2. **Report:** The Agent reads the actual Pod annotation, splits its comma-separated value, trims whitespace, and reports non-empty aliases in the management Pod's `spec.aliases`.
-3. **Publish:** The Domain controller allocates or reuses a domain IP for the active Pod and publishes its name, aliases, and domain IP in the participating namespaces' `DomainPeer.spec.pods`. Both first allocation and allocation reuse preserve aliases.
-4. **Map:** The Agent reads the DomainPeer and builds `<pod-name>.rlark-domain` and `<alias>.rlark-domain` host mappings to the same domain IP. NodeServer exposes these mappings to the network sidecar.
-5. **Synchronize and resolve:** The network sidecar synchronizes the mappings into its managed `/etc/hosts` section. Workers can then resolve the Head alias through hosts-file lookup and connect over the domain network.
+The platform generates the alias from the task name. For custom aliases, use hostname-compatible names without commas or whitespace, keep them unique across the domain including real Pod names, and note that custom aliases require a trusted Pod-template author. For how this works, see the [network package README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/network/README.md#key-mechanisms).
 
-This propagation is asynchronous. After Head replacement, the alias points to the replacement's domain IP once the new Pod is reported, the DomainPeer is updated, and hosts synchronization completes; it does not pin the old Pod or IP.
+### Completing and Retaining Ephemeral Tasks
 
-If resolution is unavailable, check:
-
-1. The management Pod's `spec.aliases` contains the expected alias.
-2. The participating namespace's `DomainPeer.spec.pods` contains that alias and its domain IP.
-3. The Worker's `/etc/hosts` contains `<alias>.rlark-domain` pointing to the same domain IP. Wait for network synchronization before relying on the alias.
-
-For custom aliases, use hostname-compatible names without commas or whitespace and keep them unique across the domain, including real Pod names. The annotation accepts a comma-separated list, trims whitespace, and ignores empty entries. Alias syntax and collisions are not validated; a later host-map entry overwrites an earlier one. Only trusted Pod-template authors should declare aliases. Management Pod and DomainPeer fields are controller-reported data, not routing overrides, and there is no separate per-alias write authorization.
-
-### Completed BatchJob Retention
-
-Ephemeral tasks use the `rlinf.io/kubernetes-batchjob/v1` carrier. Its `parameters.ttlSecondsAfterFinished` controls native Kubernetes cleanup: omitting it defaults to **3600 seconds**, an explicit non-negative value overrides the default, and `0` permits immediate cleanup. Negative values are rejected. For example, the carrier portion of a Task workload can retain execution resources for two hours:
+An ephemeral task exits automatically once its script finishes, so it does not hold resources the way a long-running service does. After the task ends, its Pods are retained for **1 hour** by default for inspection and then reclaimed. To keep results longer or shorter, set a retention in seconds on the resource at `carrier.parameters.ttlSecondsAfterFinished`; for example, two hours:
 
 ```yaml
 carrier:
@@ -288,13 +308,13 @@ carrier:
     ttlSecondsAfterFinished: 7200
 ```
 
-Kubernetes starts the TTL when the underlying Job reaches its `Complete=True` or `Failed=True` terminal condition and then deletes that Job and its dependent Pods. This is not cleanup immediately after an individual Pod exits. The console uses the default retention; custom TTL values can be supplied through the resource API.
+Tasks created in the console use the default hour. A custom retention window is currently available only through the resource API; the console does not expose this field.
 
-RLark retains Job/Task configuration and reported results. A completed BatchJob Task does not rerun because its native Job was reclaimed or the Agent restarted. To run it again, use **Restart**; **Stop** and **Delete** still perform cleanup. Task-owned helper resources remain until Task cleanup, outside the native Job TTL.
+While resources are retained you can inspect status, logs, and results, and export logs. Once reclaimed, logs must be read from the external storage you wrote them to. Pod-scoped ephemeral PVCs are deleted with the Pods; external PVCs the task mounts are unaffected.
 
-Once Pods are removed, their logs cannot be read through Kubernetes. Export logs before cleanup or write them to independently retained storage. Referenced external PVCs remain untouched; Pod-scoped ephemeral PVCs follow Pod deletion.
+Reclaiming removes only the running instance; the task configuration and reported results are retained. A finished ephemeral task never reruns on its own. To run it again, use **Restart**; **Stop** and **Delete** clean up resources immediately.
 
-The TTL does not wait for RLark to receive the result. If the Agent cannot report completion before the TTL expires, the final observation may be lost; immediate cleanup increases this risk. Choose a retention window that covers expected Agent outages and diagnosis needs.
+Retention starts when the task actually finishes, so a script that never exits is never reclaimed and must be stopped or deleted. Avoid a very short window as well: if the execution environment goes offline before it elapses, the final completion state may not be reported.
 
 ### Stop a Running Job
 
@@ -309,6 +329,8 @@ When a Node or Cluster Drain stops every Worker of a running Job, the Job transi
 Starting a stopped Job recreates the Tasks and Worker Pods from the same configuration. A Task that explicitly references the same existing PVC continues to see its data; RLark does not provision that claim. Pod-scoped ephemeral volumes receive new PVCs. HostPath data remains available.
 
 ### Delete a Job
+
+With Job archiving enabled, a stopped Job stays in the list so you can start it again. Choose **Delete** to remove it from the list on the next refresh and prevent a later start. This also works for an already archived Job. If a conflict or service error occurs, refresh and verify the Job before retrying. Worker cleanup may already be in progress.
 
 Deleting a Job cleans up its active workload resources, with these storage exceptions:
 
@@ -325,6 +347,8 @@ Deleting a Job cleans up its active workload resources, with these storage excep
 
 - **Edit** — Modify a stopped job's configuration (roles, resources, commands) and resubmit.
 - **Clone** — Create a copy of an existing job configuration to use as a template for a new job.
+
+When you clone your own Job, the form preselects the public keys from that Job that are still available. When you clone another member’s Job or the console cannot verify the creator’s ID, the selection starts empty. To use SSH, select your own keys before submitting the copy. Changing the selection leaves the source Job unchanged.
 
 Both actions prefill the editor from the source Job and keep its roles, including custom roles that are not part of the selected job type's default roles. For each role the editor restores the container image, run command, prepare script, environment variables, replica count, CPU, memory and device requests, scheduling mode, and storage mounts; volume types the editor cannot edit keep their original definitions. Changing the job type after prefilling only updates the job type label and leaves the role list untouched: the prefilled roles are configuration you already confirmed, so add any default roles of the new type manually.
 

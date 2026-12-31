@@ -5,6 +5,17 @@ export const NODE_CATEGORY_KEYS = [
   "rlark.io/node-category-robot",
 ] as const;
 
+/** A node can have several bindings. Keep it selected if any release failed. */
+export function successfulNodeNames(
+  results: { name: string; error?: string }[],
+): Set<string> {
+  const names = new Set(results.map(({ name }) => name));
+  for (const result of results) {
+    if (result.error !== undefined) names.delete(result.name);
+  }
+  return names;
+}
+
 export function nodeBatchError(
   results: PromiseSettledResult<unknown>[],
   zh: boolean,

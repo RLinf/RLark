@@ -246,7 +246,7 @@ func (g *Gateway) listTasksKubeWithProxy(c *gin.Context) {
 		return
 	}
 
-	if err := scope.restrictKubeList(result); err != nil {
+	if err := scope.restrictKubeList(result, "tasks"); err != nil {
 		respondError(c, http.StatusInternalServerError, CodeInternalError, "failed to apply tenant scope")
 		return
 	}

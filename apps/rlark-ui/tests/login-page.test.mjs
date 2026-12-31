@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { isUserConsoleLogin } from "../dist/test/utils/tenant.js";
+
+test("user console login requires a tenant qualifier except for the default member", () => {
+  for (const login of ["user", "user@default", "lead@Robotics", "member@te-123"]) {
+    assert.equal(isUserConsoleLogin(login), true, login);
+  }
+  for (const login of ["", "admin", "lead", "member", "User", "@team", "member@", "member@@team", "member@ "]) {
+    assert.equal(isUserConsoleLogin(login), false, login);
+  }
+});
+
 const loginSource = await readFile(
   new URL("../src/pages/Login.tsx", import.meta.url),
   "utf8",
@@ -21,6 +32,12 @@ test("user login shows the RLark brand logo", () => {
     loginSource,
     /"RLark cloud-native embodied intelligence platform"/,
   );
+});
+
+test("user login prefills the legacy-compatible default account and accepts an editable tenant login", () => {
+  assert.match(loginSource, /useState\("user"\)/);
+  assert.match(loginSource, /setUsername\(e.target.value\)/);
+  assert.match(loginSource, /"用户名@租户名" : "username@tenantname"/);
 });
 
 test("password visibility control is accessible and does not submit", () => {
@@ -64,4 +81,13 @@ test("admin login shares password and inline error controls", () => {
     adminLoginSource,
     /window\.setTimeout\(\(\) => setError\(""\), 4000\)/,
   );
+});
+
+
+test("development builds using a real Gateway retain the sign-in screen", async () => {
+  const userApp = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  for (const source of [userApp, adminLoginSource]) {
+    assert.doesNotMatch(source, /import\.meta\.env\.DEV \|\|/);
+    assert.match(source, /import\.meta\.env\.DEV && isMockMode/);
+  }
 });

@@ -15,6 +15,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/db"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/uptrace/bun"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type Postgres struct{ DB *bun.DB }
@@ -75,14 +76,20 @@ func decode(row snapshotRow, kind string) (Snapshot, error) {
 	return Snapshot{Ref: Ref{Kind: kind, Namespace: row.Namespace, Name: row.Name, UID: row.UID}, Tenant: id, Revision: hex.EncodeToString(hash[:]), Object: canonical, Resource: &archiveapi.ResourceObservation{Labels: obj.Metadata.Labels, ResourceCreatedAt: obj.Metadata.CreationTimestamp, Phase: obj.Status.Phase, Domain: obj.Spec.Domain}}, nil
 }
 
-func scoped(q *bun.SelectQuery, s Scope) *bun.SelectQuery {
+func scoped(q *bun.SelectQuery, s Scope, kind string) *bun.SelectQuery {
 	if !s.All {
-		q = q.Where(`COALESCE(NULLIF(raw->'metadata'->'labels'->>?, ''), ?) IN (?)`, tenant.IDLabel, tenant.DefaultID, bun.List(s.Tenants))
+		q = q.WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+			q = q.Where(`COALESCE(NULLIF(raw->'metadata'->'labels'->>?, ''), ?) IN (?)`, tenant.IDLabel, tenant.DefaultID, bun.List(s.Tenants))
+			if kind == "nodes" && len(s.SharedNodes) > 0 {
+				q = q.WhereOr("name IN (?)", bun.List(s.SharedNodes))
+			}
+			return q
+		})
 	}
 	return q
 }
 func filtered(q *bun.SelectQuery, request Query) *bun.SelectQuery {
-	q = scoped(q, request.Scope)
+	q = scoped(q, request.Scope, request.Kind)
 	o := request.Options
 	if o.Namespace != "" {
 		q = q.Where("namespace = ?", o.Namespace)
@@ -190,7 +197,7 @@ func (s *Postgres) Get(ctx context.Context, r Lookup) (*Snapshot, error) {
 		view = "instances"
 	}
 	name, _ := table(r.Ref.Kind, view)
-	q := scoped(s.DB.NewSelect().TableExpr("?", bun.Ident(name)).Column("*").Where("name=? AND deleted_at IS NULL", r.Ref.Name), r.Scope)
+	q := scoped(s.DB.NewSelect().TableExpr("?", bun.Ident(name)).Column("*").Where("name=? AND deleted_at IS NULL", r.Ref.Name), r.Scope, r.Ref.Kind)
 	if r.Ref.Namespace != "" || r.Ref.Kind == "jobs" || r.Ref.Kind == "workflows" {
 		q = q.Where("namespace=?", r.Ref.Namespace)
 	}
@@ -210,6 +217,39 @@ func (s *Postgres) Get(ctx context.Context, r Lookup) (*Snapshot, error) {
 	item, err := decode(rows[0], r.Ref.Kind)
 	return &item, err
 }
+
+// DeleteJobSnapshot hides only the authorized latest Job. Automatic archival
+// also sets deletionTimestamp, so that field alone must never trigger deletion.
+func (s *Postgres) DeleteJobSnapshot(ctx context.Context, req archiveapi.DeleteJobRequest, name string) error {
+	if len(validation.IsDNS1123Subdomain(name)) != 0 || req.SourceUID == "" || req.SourceRevision == "" {
+		return ErrInvalid
+	}
+	source, err := s.Get(ctx, Lookup{Scope: req.Scope, Ref: Ref{Kind: "jobs", Name: name}})
+	if err != nil {
+		return err
+	}
+	if source.Ref.UID != req.SourceUID || source.Revision != req.SourceRevision {
+		return ErrConflict
+	}
+	// Fence the update against synchronization between the read and the write,
+	// including a change of tenant or creator on the same UID.
+	result, err := s.DB.NewUpdate().Model((*db.LatestJobModel)(nil)).
+		Set("deleted_at = CURRENT_TIMESTAMP").
+		Where("id = ? AND namespace = '' AND name = ? AND uid = ?", name, name, req.SourceUID).
+		Where("deleted_at IS NULL AND raw = ?::jsonb", string(source.Object)).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("mark latest Job deleted: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check latest Job deletion: %w", err)
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
 func (s *Postgres) Tags(ctx context.Context, r Query) ([]Tag, error) {
 	if err := ValidateQuery(r); err != nil {
 		return nil, err

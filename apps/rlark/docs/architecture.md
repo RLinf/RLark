@@ -63,6 +63,10 @@ Job phase semantics are described in the [Concepts page](concepts.md#6-job).
 The control-plane Task Host uses the shared execution framework and a typed
 UniversalPod Provider. Its responsibility ends at desired resources and their
 observed status; node delivery and Docker execution are outside this assembly.
+Server supplies scoped node access; an explicitly enabled Docker node Agent
+assembles the shared node Runner and local Driver. The Driver owns Engine effects
+and observation, not Task compilation or global placement. See the
+[node execution package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/execution/node/README.md).
 See the [shared execution package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/execution/README.md)
 and [preview capability boundary](api/reference.md#universalpod-control-plane-preview).
 
@@ -94,7 +98,7 @@ The administration application assembles install, uninstall, and upgrade operati
 ### 4.1 Agent
 
 The same binary also provides development-stage Docker/Raw independent node
-management, without the Kubernetes workload or NodeServer components. Its boundary
+management and opt-in local Docker execution, without Kubernetes workload or NodeServer components. Its boundary
 and dependencies are documented in the [Agent package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.md).
 
 Agent is deployed in each data plane cluster with two operating modes:
@@ -241,12 +245,18 @@ graph TD
 | ---------------- | --------------------------------------------------------------------------- |
 | `agent`          | Connect to Server tunnel, proxy K8s API requests                            |
 | `domain`         | Access Pods in the same Domain, establish cross-cluster network connections |
-| `ssh-guest`      | SSH bastion access after user-key authentication; per-Pod authorization is not implemented |
+| `ssh-guest`      | SSH bastion authentication with a tenant registration and forwarding to that tenant's Workers |
 | `admin`          | Certificate issuance/revocation and Kubernetes impersonation |
 
-### 6.3 User SSH Access
+### 6.3 Tenancy Boundary
 
-Gateway exposes user SSH key management; core owns the database-backed security service and Server authenticates SSH sessions. Pod-bound forwarding is relayed through the owning Agent. For the SSH key management contract see the [API Reference](api/reference.md).
+**Tenant system.** Gateway uses its application database to resolve tenant memberships, roles and infrastructure allocations. It applies tenant scope to business requests and records the owning tenant and creator on new resources. Controller Manager and Agents carry those identities from Workflow to Job, Task and Pod. The tenant ID identifies the owner across clusters. A Kubernetes namespace identifies where a workload runs. See [Users, tenants, and workload namespaces](developer-guide/tenancy.md).
+
+**User identities.** Gateway obtains the stable subject ID and platform role from the identity provider. The tenant store supplies membership roles. Gateway combines these roles with resource rules such as creator-only Job control. See [Integrating a user system](developer-guide/user-system.md).
+
+### 6.4 User SSH Access
+
+Gateway manages personal SSH keys and publishes access policies to Core. Server authenticates the credential and authorizes Pod channels through the owning Agent. See the [API Reference](api/reference.md) and [Server contracts](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/server/README.md).
 
 ## 7. CRD Resource Model
 

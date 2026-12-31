@@ -24,7 +24,7 @@ test("node action gating is fed by rlarkManaged, not the all-Pod running count",
 test("unmanage stays gated on a cordoned node with no RLark workloads", () => {
   assert.match(
     browserSource,
-    /const canUnmanage = agentUnreachable \|\| \(cordoned && runningJobs === 0\)/,
+    /const canUnmanage = cordoned && runningJobs === 0;/,
   );
 });
 

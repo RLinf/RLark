@@ -11,7 +11,9 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	raykubernetes "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
+	"github.com/rlinf/rlark/apps/rlark/pkg/agent/tenantnamespace"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 type kubernetesEligibility struct{ agentType string }
@@ -66,7 +68,12 @@ func (l kubernetesLifecycle) BeforeReconcile(ctx context.Context, input host.Lif
 	if task.Spec.Workload.Template == nil {
 		return host.LifecycleDecision{}, fmt.Errorf("ray workload requires a Pod template")
 	}
-	if err := raykubernetes.EnsureImagePullSecrets(ctx, l.controller.LocalKubeClient, task.Spec.Workload.Template, getWorkloadNamespace(task)); err != nil {
+	raykubernetes.ApplyWorkloadIdentity(task.Spec.Workload.Template, task)
+	namespace, err := tenantnamespace.Ensure(ctx, l.controller.LocalKubeClient, tenant.IDOf(task))
+	if err != nil {
+		return host.LifecycleDecision{}, fmt.Errorf("prepare Task workload namespace: %w", err)
+	}
+	if err := raykubernetes.EnsureImagePullSecrets(ctx, l.controller.LocalKubeClient, task.Spec.Workload.Template, namespace); err != nil {
 		return host.LifecycleDecision{}, fmt.Errorf("ensure image pull secrets: %w", err)
 	}
 	return host.LifecycleDecision{Action: host.LifecycleProceed, Reason: "Ready"}, nil

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -220,7 +221,7 @@ func TestHandleStartJobRefusesAnArchivedJobOfAnotherTenant(t *testing.T) {
 	if len(jobs.Items) != 0 {
 		t.Fatalf("restored jobs = %#v, want the refused request to restore nothing", jobs.Items)
 	}
-	if archive.submitted != 1 || archive.scope.All || !reflect.DeepEqual(archive.scope.Tenants, []string{"team-a"}) {
+	if archive.calls != 1 || archive.submitted != 0 || archive.scope.All || !reflect.DeepEqual(archive.scope.Tenants, []string{"team-a"}) {
 		t.Fatalf("unsafe delegated restore: %#v", archive)
 	}
 }
@@ -767,23 +768,26 @@ func TestHandleKubeCreateJobRejectsCapabilityMismatch(t *testing.T) {
 		tenants:    tenant.StaticProvider{},
 	}
 
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Set(authSubjectKey, "user")
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(`{
+	const requestBody = `{
 		"metadata":{"name":"job-a"},
 		"spec":{"tasks":[{"name":"worker","runtime":{"kind":"Kubernetes"},"workload":{"kind":"rlinf.io/ray","version":"v1"},"placement":{"nodeSelector":{"kubernetes.io/hostname":"gpu-a"}}}]}
-	}`))
-	g.handleKubeCreate("jobs")(ctx)
+	}`
+	for _, tc := range []struct{ lang, want string }{
+		{"zh", `任务模板 "worker" 无法在节点 gpu-a 上运行：任务需要 Kubernetes 运行时，节点使用的是 Docker；任务需要运行 rlinf.io/ray，节点上报支持的工作负载类型为 docker.io/basic`},
+		{"en", `task template "worker" cannot run on node gpu-a: the task requires the Kubernetes runtime, but the node uses Docker; the task requires rlinf.io/ray, but the node reports support for docker.io/basic`},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Set(authSubjectKey, "user")
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(requestBody))
+			ctx.Request.Header.Set("Accept-Language", tc.lang)
+			g.handleKubeCreate("jobs")(ctx)
 
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want %d (body %s)", recorder.Code, http.StatusConflict, recorder.Body.String())
-	}
-	body := recorder.Body.String()
-	if !strings.Contains(body, "运行时能力不匹配") {
-		t.Fatalf("body %q does not contain the Chinese wording", body)
-	}
-	if strings.Contains(body, "is not supported by node") {
-		t.Fatalf("body %q mixes English into a Chinese response", body)
+			var response ErrorResponse
+			if recorder.Code != http.StatusConflict || json.Unmarshal(recorder.Body.Bytes(), &response) != nil || response.Message != tc.want {
+				t.Fatalf("status=%d body=%s; want 409 with message %q", recorder.Code, recorder.Body.String(), tc.want)
+			}
+		})
 	}
 }

@@ -3,7 +3,9 @@
 ## Scope
 
 This package owns core PostgreSQL connection/pooling and migrations for resource snapshots, SSH public-key
-rows, and certificate revocations. It does not own Gateway application tables. The authoritative deployment
+rows, and certificate revocations. It does not own Gateway application tables. The Gateway user directory
+(`users` and `user_credentials`) is created by Gateway startup in
+[`appdata`](../../rlark-gateway/pkg/appdata/README.md); no core migration defines it. The authoritative deployment
 contract is the [configuration reference](../../docs/reference/configuration.md#managed-control-plane-storage).
 
 ## Interactions and contracts
@@ -15,10 +17,13 @@ serving. Controller Manager calls `VerifyMigrations` without DDL. Standalone sta
 
 ## Key mechanisms
 
-`SSHUserKeyModel` and `CreateSSHUserKeysSchema` are the single table/index definition for SSH keys.
-The initial migration calls the schema helper directly; security initialization supplies its transaction
-only after finding the table absent, so schema creation and legacy import roll back together.
-The helper does not import data or change existing columns or rows.
+`SSHKeyModel` and `CreateSSHUserKeysSchema` define the SSH key table and indexes.
+Bun maps the opaque `LoginName` to `ssh_user_keys."user"`. Only the migration interprets
+legacy Gateway ownership fields. Core treats manager configuration as opaque at runtime.
+The initial migration and Server initialization share that definition. The tenant-scope
+migration assigns existing rows to `default` in place and indexes tenant/ID and tenant/subject.
+The policy migration converts verified legacy owner columns to opaque manager JSON and leaves selectors absent. A policy downgrade requires an empty registry under an exclusive table lock. One-time Secret import belongs to the
+[security package](../security/README.md).
 
 `Migrate` serializes migration metadata initialization and pending migrations with a PostgreSQL session advisory
 lock. A separate short-lived connection pool owns that lock so a one-connection migration pool can progress.

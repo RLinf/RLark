@@ -41,7 +41,7 @@ func (r *pushRuntimeReconciler) Reconcile(ctx context.Context, req reconcile.Req
 		"gvk", r.observation.GVK.String(),
 	)
 	object := r.observation.newObject()
-	if req.Namespace != r.scope.Namespace {
+	if !r.scope.containsNamespace(req.Namespace) {
 		return reconcile.Result{}, nil
 	}
 	if err := r.observedReader.Get(ctx, req.NamespacedName, object); err != nil {
@@ -72,6 +72,12 @@ func (r *pushRuntimeReconciler) enqueueRoot(ctx context.Context, object client.O
 			return reconcile.Result{}, err
 		}
 		logger.V(1).Info("Management Task not found")
+		return reconcile.Result{}, nil
+	}
+	if ok, err := r.scope.verifyTaskPlacement(ctx, r.c.LocalKubeClient, &task, object.GetNamespace()); !ok || err != nil {
+		return reconcile.Result{}, err
+	}
+	if r.scope.TenantNamespaces && (task.UID == "" || object.GetAnnotations()[ManagementTaskUIDAnnotation] != string(task.UID)) {
 		return reconcile.Result{}, nil
 	}
 	if !r.scope.allowsTask(&task) || string(task.Spec.Runtime.Kind) != r.c.AgentType || task.Spec.Workload.Carrier.Type != r.observation.CarrierType || kubernetesobjects.OwnershipForTask(object, &task) == kubernetesobjects.OwnershipConflict {

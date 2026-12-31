@@ -1,0 +1,7 @@
+# Disposable development database only. Match the writer created by init-db.sql.
+host: postgresql
+port: 5432
+database: rlark
+user: rlark_domain_writer
+password: domain-writer-dev-only
+sslMode: disable

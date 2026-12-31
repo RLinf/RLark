@@ -24,6 +24,7 @@ const (
 
 // Config holds the server configuration parameters.
 type Config struct {
+
 	// HTTPS Port to listen on.
 	HTTPSPort int
 	// SSH Port to listen on.

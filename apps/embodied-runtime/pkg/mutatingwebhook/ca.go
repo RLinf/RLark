@@ -15,6 +15,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/json"
@@ -176,6 +177,10 @@ func saveCAToSecret(
 			return fmt.Errorf("update CA secret %s/%s: %w", namespace, name, err)
 		}
 		return nil
+	}
+
+	if !errors.IsNotFound(err) {
+		return fmt.Errorf("get CA secret %s/%s: %w", namespace, name, err)
 	}
 
 	secret := &corev1.Secret{

@@ -1,14 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { AlertCircle, ArrowRight, Eye, EyeOff } from "lucide-react";
-import { storeAuthSession } from "../api";
+import { storeUserLogin } from "../api";
 import { authApi } from "../backend";
+import { isUserConsoleLogin } from "../utils/tenant";
 import type { Lang } from "../i18n";
 
 export function UserLogin({
   onLogin,
   lang,
 }: {
-  onLogin: (username: string) => void;
+  onLogin: (username: string, mustChangePassword: boolean) => void;
   lang: Lang;
 }) {
   const zh = lang === "zh";
@@ -26,22 +27,41 @@ export function UserLogin({
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!username.trim() || !password.trim()) {
+    const account = username.trim();
+    if (!account || !password.trim()) {
       setError(zh ? "请输入账号和密码" : "Enter your username and password");
+      return;
+    }
+    if (!isUserConsoleLogin(account)) {
+      setError(
+        zh
+          ? "请输入「用户名@租户名」，例如 user@default"
+          : "Enter username@tenantname, for example user@default",
+      );
       return;
     }
     setLoading(true);
     setError("");
     authApi
-      .login(username.trim(), password)
+      .login(account, password)
       .then((result) => {
-        if (!result.token || result.role !== "user") {
+        if (!result.token || !result.role) {
           throw new Error(zh ? "登录响应无效" : "Invalid login response");
         }
-        storeAuthSession(result.token, result.role);
+        if (result.role === "admin") {
+          throw new Error(
+            zh
+              ? "这是后台管理员账号，请从管理后台登录"
+              : "This is a platform administrator account. Sign in to the admin console.",
+          );
+        }
+        if (result.role !== "user") {
+          throw new Error(zh ? "登录响应无效" : "Invalid login response");
+        }
+        storeUserLogin(result, account);
         sessionStorage.setItem("rlark-user-auth", "1");
-        sessionStorage.setItem("rlark-user-name", username.trim());
-        onLogin(username.trim());
+        sessionStorage.setItem("rlark-user-name", account);
+        onLogin(account, result.mustChangePassword === true);
       })
       .catch((err) => {
         setError(
@@ -76,7 +96,9 @@ export function UserLogin({
             <div className="user-login-heading">
               <h2>{zh ? "用户登录" : "User sign-in"}</h2>
               <p className="muted">
-                {zh ? "请输入账号和密码" : "Enter your username and password"}
+                {zh
+                  ? "租户管理员和普通成员在此登录"
+                  : "Sign in as a tenant administrator or member"}
               </p>
             </div>
             <div className="admin-login-field">
@@ -88,7 +110,7 @@ export function UserLogin({
                   setUsername(e.target.value);
                   setError("");
                 }}
-                placeholder="user"
+                placeholder={zh ? "用户名@租户名" : "username@tenantname"}
                 autoComplete="username"
               />
             </div>

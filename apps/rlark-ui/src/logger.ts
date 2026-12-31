@@ -35,6 +35,7 @@ const SENSITIVE_SUFFIXES = [
   "credential",
   "credentials",
   "authorization",
+  "secwebsocketprotocol",
   "cookie",
 ];
 

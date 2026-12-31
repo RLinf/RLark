@@ -31,8 +31,12 @@ The Embodied Runtime has three layers:
 ### How It Works
 
 1. **Device Plugin** registers with kubelet and advertises `rlinf.io/device[-<model>]` resources.
-2. On `Allocate`, it injects the socket directory (`/var/run/rlark`) and CLI binary directory (`/opt/rlinf/bin`) into the requesting pod, along with `RLINF_EMBODIED_*` environment variables.
+2. On `Allocate`, it mounts the host socket directory (`/var/run/rlark`) read-only at `/var/run/rlark-device` and injects the CLI binary directory (`/opt/rlinf/bin`) into the requesting pod, along with `RLINF_EMBODIED_*` environment variables.
 3. User pods use the mounted CLIs (or gRPC directly) to control hardware.
+
+Workload containers should use the injected `RLINF_EMBODIED_*_SOCKET_PATH` variables rather than hard-code host paths. The separate read-only mount protects the host directory and avoids conflicts with workload mounts at `/var/run/rlark/ssh` and `/var/run/rlark/processes`. When the webhook is enabled, temporary initialization or listener failures are retried at a limited rate until success or shutdown, without blocking device allocation. With `failurePolicy: Ignore`, pods may still be admitted without initialization during recovery; existing pods are not retroactively injected.
+
+Addon Ready waits for workloads to observe the latest generation and for all desired replicas to use the current configuration and be Ready. It does not check minReadySeconds or guarantee webhook capability readiness. Strategies that retain old pods, such as partitioned or OnDelete updates, remain pending until the old pods are replaced.
 
 ## Prerequisites
 
@@ -46,7 +50,9 @@ The Embodied Runtime has three layers:
 
 ### Helm (Recommended)
 
-Direct deployment with the Embodied Runtime Helm chart supports ROS 2 through `config.ros2`. The RLark addon catalog currently does not expose ROS 2 configuration, so use the chart directly when ROS 2 is required.
+Direct deployment with the Embodied Runtime Helm chart supports ROS 2 through `config.ros2`. The RLark Addon provides an optional `ros2Enabled` switch; use its Advanced configuration (YAML) (`chartValues`) to configure native `config.ros2` settings.
+
+ROS, Camera, ROS2, and Webhook are optional and disabled by default. Their Addon switches offer true and false and default to false; these switches override the corresponding enabled fields in advanced YAML. Images and controller configuration take effect only when the corresponding controller is enabled. Advanced configuration (YAML) accepts a single native YAML mapping for model, hostDevices, controller types, and other settings. Precedence: component defaults < advanced YAML < individual parameters (including switch defaults) < managed namespace; maps merge recursively and lists replace in full.
 
 ```bash
 helm install embodied-runtime ./apps/embodied-runtime/charts/embodied-runtime \
@@ -110,10 +116,22 @@ host_macvlans:
   - host_nic: eno1
     name: macvlan0
     ip: 172.16.0.0/24
+    # ip_start: 172.16.0.100
+    # ip_end: 172.16.0.149
     # gateway: 172.16.0.1
 ```
 
-The webhook is disabled by default. Set `webhook.enabled=true` and provide a non-empty `config.hostMacvlans` list to render it. It then injects a `devinit` init container that creates the macvlan interface in the Worker pod's network namespace.
+For automatic selection, omit both `ip_start` and `ip_end` (this `/24` starts at `.100` and wraps after `.254` to `.1`) or specify both as inclusive, usable IPv4 bounds within the subnet. Fixed host addresses cannot specify bounds. On a shared LAN, use `nodeOverrides.<node>.host_macvlans` to give nodes disjoint ranges such as `.100–.149` and `.150–.199`, excluding DHCP, gateways and fixed devices. Coordination is node-local; external devices may ignore ARP.
+
+Exhaustion, conflicts, scan errors or active probe errors during configured Setup fail initialization. Check plugin logs, interface permissions and pool capacity before retrying. Upgrading does not change running Pods. For existing duplicates, retain one holder, recreate the others individually and check `ip -4 addr show dev macvlan0`. See [allocation and visibility limits](https://github.com/RLinf/RLark/blob/main/apps/embodied-runtime/pkg/netmac/README.md).
+
+Standalone Helm installs leave `webhook.enabled` off by default. Enable it and configure `config.hostMacvlans` or a non-empty `nodeOverrides.<node>.host_macvlans` list. The built-in RLark Addon uses chart defaults (empty model, controllers and webhook disabled). Its **Host macvlan configuration** (`hostMacvlans`) parameter does not enable the webhook; set its `webhookEnabled` switch to true when automatic devinit injection is required. The plugin DaemonSet also derives `hostPID` from these lists. Business Pods do not gain `hostPID`, `hostNetwork`, or privileged mode.
+
+Each plugin starts its webhook when `--webhook` is enabled, including nodes without local host macvlans, so same-model endpoints provide consistent admission behavior. The handler matches that plugin’s resource and injects one `rlark-devinit` init container with one unit of that resource in requests/limits. Allocate supplies the socket and binary mounts; setup uses the workload node’s local device service. Devinit skips hostNetwork Pods and skips setup when no local setup socket exists. Heterogeneous models behind a shared webhook Service are not covered by this matching behavior.
+
+When using the chart with webhook enabled, removing all host macvlan configuration omits networking resources. The Agent preserves runtime-owned webhook `caBundle` on apply and cleans up owned resources recorded in the Addon inventory. `failurePolicy` remains `Ignore`: admission can proceed without initialization while the webhook is unavailable.
+
+Upgrade Agent and Gateway for the embedded chart/catalog and UI for the device editor. No CRD change is required. Do not manage the same device-plugin resources simultaneously through an Addon and a separate Helm release.
 
 ### Controller Pods
 

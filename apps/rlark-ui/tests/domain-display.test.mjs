@@ -21,11 +21,7 @@ test("long domain names are truncated with their full value available on hover",
   assert.match(domainsSource, /domains-table-panel/);
   assert.match(domainsSource, /<strong title=\{d\.metadata\.name\}>/);
   assert.match(domainsSource, /className="domain-detail-title"/);
-  assert.match(
-    createJobSource,
-    /className="field-hint network-domain-summary"/,
-  );
-  assert.match(createJobSource, /title=\{automaticDomain \|\| undefined\}/);
+  assert.doesNotMatch(createJobSource, /automaticNetworkDomain|domainsApi/);
   assert.match(
     jobsSource,
     /className: job\.domain \? "public-config-truncated-value"/,

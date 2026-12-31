@@ -101,14 +101,36 @@
   border: 0;
 }
 
+.search-field:focus-within {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 15%, transparent);
+}
+
+.search-field > svg {
+  flex: none;
+}
+
+.search-field input[type="search"] {
+  appearance: none;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
+}
+
 .search-field input {
   border: 0;
   outline: 0;
   flex: 1;
   min-width: 0;
+  font: inherit;
   font-size: 12px;
   background: transparent;
-  color: #29313e;
+  color: var(--ink);
+}
+.search-field input::placeholder {
+  color: var(--muted);
 }
 
 .search-field kbd {
@@ -261,7 +283,7 @@
   background: #f0f3f8;
 }
 
-.sub-tabs button {
+.sub-tabs :is(button, a) {
   flex: 0 0 auto;
   height: 38px;
   border: 0;
@@ -273,7 +295,7 @@
   font-weight: 800;
 }
 
-.sub-tabs button.active {
+.sub-tabs :is(button, a).active {
   color: var(--blue);
   background: #fff;
   box-shadow: 0 2px 8px rgba(42, 52, 73, 0.09);
@@ -1785,7 +1807,7 @@ tbody tr:hover {
 }
 
 .sidebar-collapsed .brand > div:last-child,
-.sidebar-collapsed nav button span,
+.sidebar-collapsed nav :is(button, a) span,
 .sidebar-collapsed nav button em,
 .sidebar-collapsed .nav-label,
 .sidebar-collapsed .environment-card div,
@@ -1811,7 +1833,7 @@ tbody tr:hover {
   object-fit: contain;
 }
 
-.sidebar-collapsed nav button,
+.sidebar-collapsed nav :is(button, a),
 .sidebar-collapsed .sidebar-bottom > button {
   justify-content: center;
   padding: 0;
@@ -1922,17 +1944,17 @@ tbody tr:hover {
   color: #9ca8ba;
 }
 
-.theme-dark .sidebar nav button,
+.theme-dark .sidebar nav :is(button, a),
 .theme-dark .sidebar-bottom > button {
   color: #a7b2c5;
 }
 
-.theme-dark .sidebar nav button:hover {
+.theme-dark .sidebar nav :is(button, a):hover {
   background: #1b2637;
   color: #fff;
 }
 
-.theme-dark .sidebar nav button.active,
+.theme-dark .sidebar nav :is(button, a).active,
 .theme-dark .view-switch button.active,
 .theme-dark .segmented-control button.active {
   background: rgba(167, 139, 250, 0.16);

@@ -1,3 +1,4 @@
+import { hasAuthSession } from "../api";
 import type {
   CSSProperties,
   PointerEvent as ReactPointerEvent,
@@ -39,17 +40,29 @@ import {
   type PullProgressEntry,
   type Worker as WorkerItem,
 } from "../data";
-import { storageClassesApi } from "../backend";
+import { storageClassesApi, tenantsApi } from "../backend";
+import {
+  creatorKey,
+  creatorName,
+  creatorOptions,
+  loadCreatorNames,
+} from "../utils/jobCreators";
 import type { Copy as CopyType } from "../i18n";
 import type { CRDNode, NodeEventEntry } from "../types";
 import type { CRDTask } from "../crdModels";
+import { createJobRefresh } from "../utils/jobRefresh";
 import { useAutoRefresh } from "../hooks";
 import { logger } from "../logger";
 import { copyText } from "../utils/clipboard";
 import { crdToJob, describeVolumeSource } from "../utils/crd";
 import { effectiveJobPhase, type JobDisplayPhase } from "../utils/jobPhase";
 import { formatChinaDateTime } from "../utils/time";
-import { resolveSSHKeyOwners, type SSHUserKey } from "../utils/sshKeys";
+import {
+  resolveSSHKeyOwners,
+  workerSSHAccess,
+  workerSSHCommand,
+  type SSHUserKey,
+} from "../utils/sshKeys";
 import { isDiskUsageWarning } from "../utils/nodeResources";
 import {
   type DomainAvailability,
@@ -171,7 +184,9 @@ export function JobsPage({
   onCreate,
   onClone,
   onEditAndRestart,
+  subjectID,
   adminMode = false,
+  canReadMembers = adminMode,
 }: {
   copy: CopyType;
   isMockMode: boolean;
@@ -182,11 +197,14 @@ export function JobsPage({
   onCreate?: () => void;
   onClone?: (job: Job) => void;
   onEditAndRestart?: (job: Job) => void;
+  subjectID?: string;
   adminMode?: boolean;
+  canReadMembers?: boolean;
 }) {
   const zh = c.nav.overview === "总览";
   const [query, setQuery] = useState("");
   // 表头列多选筛选；空数组 = 全部
+  const [creatorFilter, setCreatorFilter] = useState<string[]>([]);
   const [phaseFilter, setPhaseFilter] = useState<string[]>([]);
   const [typeFilter, setTypeFilter] = useState<string[]>([]);
   const [tagFilter, setTagFilter] = useState<Record<string, string[]>>({});
@@ -228,28 +246,48 @@ export function JobsPage({
         current.key === key && current.direction === "asc" ? "desc" : "asc",
     }));
 
-  const fetchJobs = async (isInitial = true) => {
-    if (isInitial) setLoading(true);
-    setError("");
-    try {
-      const tagSelector = Object.entries(tagFilter)
-        .flatMap(([key, values]) => values.map((value) => `${key}=${value}`))
-        .join(",");
-      const [items, tags] = await Promise.all([
-        jobsApi.list({ tagSelector: tagSelector || undefined }),
-        jobsApi.listTags(),
-      ]);
-      setRealJobs(items.map(crdToJob));
-      setAllJobTags(tags);
-    } catch (e) {
-      setRealJobs([]);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [names, setCreatorNames] = useState(() => new Map<string, string>());
+  const creatorNames = canReadMembers ? names : undefined;
+  const [jobRefresh] = useState(createJobRefresh);
+  useEffect(
+    () => () => jobRefresh.cancel(),
+    [jobRefresh, tagFilter, canReadMembers, isMockMode],
+  );
 
-  useAutoRefresh(fetchJobs, 10000);
+  const fetchJobs = async (isInitial = true) =>
+    jobRefresh.run(async (signal) => {
+      if (isInitial) setLoading(true);
+      setError("");
+      try {
+        const tagSelector = Object.entries(tagFilter)
+          .flatMap(([key, values]) => values.map((value) => `${key}=${value}`))
+          .join(",");
+        const [items, tags] = await Promise.all([
+          jobsApi.list({ tagSelector: tagSelector || undefined }, signal),
+          jobsApi.listTags(signal),
+        ]);
+        if (signal.aborted) return;
+        const jobs = items.map(crdToJob);
+        setRealJobs(jobs);
+        setAllJobTags(tags);
+        // Directory availability must not block rendering the Jobs themselves.
+        if (!isMockMode && canReadMembers) {
+          void loadCreatorNames(jobs, tenantsApi.members, signal).then(
+            (names) => {
+              if (!signal.aborted) setCreatorNames(names);
+            },
+          );
+        }
+      } catch (e) {
+        if (signal.aborted) return;
+        setRealJobs([]);
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    });
+
+  useAutoRefresh(fetchJobs, 10000, [tagFilter, canReadMembers, isMockMode]);
 
   const handleListRefresh = async () => {
     if (listRefreshing) return;
@@ -410,6 +448,10 @@ export function JobsPage({
   };
 
   const allJobs = realJobs;
+  const mayOperate = (job: Job) =>
+    adminMode ||
+    isMockMode ||
+    Boolean(subjectID && job.creatorID === subjectID);
 
   // 轻量更新 job（tags 或 displayName），使用 PATCH
   const handlePatchJob = async (
@@ -437,13 +479,18 @@ export function JobsPage({
 
   const filtered = allJobs.filter((j) => {
     const queryHit =
-      `${j.id} ${j.displayName} ${j.type} ${(j.tags ?? []).map((t) => `${t.key}:${t.value}`).join(" ")}`
+      `${j.id} ${j.displayName} ${creatorName(j, creatorNames)} ${j.type} ${(j.tags ?? []).map((t) => `${t.key}:${t.value}`).join(" ")}`
         .toLowerCase()
         .includes(query.toLowerCase());
     const phaseHit =
       phaseFilter.length === 0 || phaseFilter.includes(effectiveJobPhase(j));
     const typeHit = typeFilter.length === 0 || typeFilter.includes(j.type);
-    return queryHit && phaseHit && typeHit;
+    return (
+      queryHit &&
+      phaseHit &&
+      typeHit &&
+      (!creatorFilter.length || creatorFilter.includes(creatorKey(j)))
+    );
   });
   const sortedJobs = useMemo(
     () =>
@@ -469,11 +516,8 @@ export function JobsPage({
 
   useEffect(
     () => setPage(1),
-    [query, phaseFilter, typeFilter, tagFilter, pageSize],
+    [query, creatorFilter, phaseFilter, typeFilter, tagFilter, pageSize],
   );
-  useEffect(() => {
-    void fetchJobs(false);
-  }, [tagFilter]);
   useEffect(() => {
     if (page > totalPages) setPage(totalPages);
   }, [page, totalPages]);
@@ -498,6 +542,7 @@ export function JobsPage({
           onBack={() => onSelect(undefined)}
           onClone={adminMode ? undefined : () => onClone?.(selected)}
           lifecycleActions={{
+            allowed: mayOperate(selected),
             pending: jobAction,
             error,
             onStart: () =>
@@ -513,7 +558,7 @@ export function JobsPage({
           onSelectNode={onSelectNode}
           onSelectCluster={onSelectCluster}
           allJobTags={allJobTags}
-          onPatchJob={handlePatchJob}
+          onPatchJob={mayOperate(selected) ? handlePatchJob : undefined}
         />
         {restartTarget && (
           <RestartChoiceDialog
@@ -673,6 +718,13 @@ export function JobsPage({
                 />
               </th>
               <th>
+                <ColumnFilterButton
+                  label={zh ? "创建者" : "Creator"}
+                  selectedCount={creatorFilter.length}
+                  onClick={columnFilter.openFor("creator")}
+                />
+              </th>
+              <th>
                 <SortButton
                   label={zh ? "停止时间" : "Stopped"}
                   active={sort.key === "stoppedAt"}
@@ -686,7 +738,7 @@ export function JobsPage({
           <tbody>
             {filtered.length === 0 && !loading && (
               <tr>
-                <td colSpan={9}>
+                <td colSpan={10}>
                   <div className="table-empty-state">
                     <span>
                       <Workflow size={22} />
@@ -802,6 +854,7 @@ export function JobsPage({
                   </td>
                   <td>{job.roleCount}</td>
                   <td>{formatTaskTime(job.submittedAt)}</td>
+                  <td>{creatorName(job, creatorNames) || "—"}</td>
                   <td>{formatTaskTime(job.stoppedAt)}</td>
                   <td>
                     {adminMode ? (
@@ -818,6 +871,7 @@ export function JobsPage({
                       />
                     ) : (
                       <JobActionMenu
+                        allowed={mayOperate(job)}
                         job={job}
                         zh={zh}
                         pending={jobAction !== null}
@@ -918,13 +972,24 @@ export function JobsPage({
             allTags={allJobTags}
             selection={tagFilter}
             onChange={setTagFilter}
-            onReset={() => {
-              setTagFilterOpen(false);
-              void fetchJobs(false);
-            }}
+            onReset={() => setTagFilterOpen(false)}
             zh={zh}
             anchorRect={tagFilterAnchor}
             onClose={() => setTagFilterOpen(false)}
+          />,
+          overlayContainer(),
+        )}
+      {columnFilter.openKey === "creator" &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <ColumnFilterPopover
+            label={zh ? "创建者" : "Creator"}
+            options={creatorOptions(allJobs, creatorNames)}
+            selected={creatorFilter}
+            onChange={setCreatorFilter}
+            anchorRect={columnFilter.anchorRect}
+            onClose={columnFilter.close}
+            zh={zh}
           />,
           overlayContainer(),
         )}
@@ -971,6 +1036,7 @@ export function JobsPage({
 }
 
 function JobActionMenu({
+  allowed,
   job,
   zh,
   pending,
@@ -982,6 +1048,7 @@ function JobActionMenu({
 }: {
   job: Job;
   zh: boolean;
+  allowed: boolean;
   pending: boolean;
   onClone: () => void;
   onDelete: () => void;
@@ -1085,7 +1152,7 @@ function JobActionMenu({
       <button
         className="job-row-action"
         onClick={onRestart}
-        disabled={pending || isDeleting || isStopping}
+        disabled={!allowed || pending || isDeleting || isStopping}
       >
         <RotateCcw size={14} />
         {zh ? "重启" : "Restart"}
@@ -1093,7 +1160,9 @@ function JobActionMenu({
       <button
         className={`job-row-action job-quick-lifecycle${isStartable && !isFailed ? " start" : " stop"}`}
         onClick={isStartable && !isFailed ? onStart : onStop}
-        disabled={pending || isSucceeded || isDeleting || isStopping}
+        disabled={
+          !allowed || pending || isSucceeded || isDeleting || isStopping
+        }
         title={lifecycleLabel}
       >
         {isStartable && !isFailed ? <Play size={14} /> : <Square size={13} />}
@@ -1115,7 +1184,7 @@ function JobActionMenu({
           onClick={handleToggle}
           aria-label={zh ? `更多操作 ${job.name}` : `More actions ${job.name}`}
           aria-expanded={open}
-          disabled={pending || isDeleting || isStopping}
+          disabled={!allowed || pending || isDeleting || isStopping}
         >
           <MoreVertical size={16} />
         </button>
@@ -1528,6 +1597,7 @@ function RestartChoiceDialog({
 }
 
 type JobLifecycleActions = {
+  allowed: boolean;
   pending: "start" | "stop" | "restart" | "delete" | null;
   error: string;
   onStart: () => void;
@@ -1563,6 +1633,27 @@ export function JobDetailPage({
   ) => Promise<Job>;
 }) {
   const zh = c.nav.overview === "总览";
+  const tenantID = job.tenantID || "default";
+  const [directory, setDirectory] = useState<{
+    tenantID: string;
+    keys: SSHUserKey[] | null;
+  }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    sshKeysApi.directory(controller.signal, tenantID).then(
+      (result) => {
+        if (!controller.signal.aborted)
+          setDirectory(
+            hasAuthSession("admin") ? { tenantID, keys: [] } : result,
+          );
+      },
+      () => {
+        if (!controller.signal.aborted) setDirectory({ tenantID, keys: null });
+      },
+    );
+    return () => controller.abort();
+  }, [tenantID, job.id, job.sshPublicKey]);
+  const sshKeys = directory?.tenantID === tenantID ? directory.keys : undefined;
   // 是否处于编辑/重启中（任务名称编辑需置灰）
   const isDeleting = job.phase === "Deleting";
   const isStopping = job.stopped && job.phase !== "Stopped";
@@ -2703,7 +2794,10 @@ export function JobDetailPage({
                     ? "任务保持活跃"
                     : "Job active"}
           </small>
-          <div className="job-detail-actions">
+          <div
+            className="job-detail-actions"
+            data-lifecycle-allowed={lifecycleActions.allowed}
+          >
             {onClone && (
               <button
                 className="secondary-button job-detail-clone-button"
@@ -2721,7 +2815,10 @@ export function JobDetailPage({
                 className="secondary-button primary-action"
                 onClick={lifecycleActions.onStart}
                 disabled={
-                  lifecycleActions.pending !== null || isDeleting || isStopping
+                  !lifecycleActions.allowed ||
+                  lifecycleActions.pending !== null ||
+                  isDeleting ||
+                  isStopping
                 }
               >
                 {lifecycleActions.pending === "start" ? (
@@ -2736,7 +2833,10 @@ export function JobDetailPage({
                 className="secondary-button"
                 onClick={lifecycleActions.onStop}
                 disabled={
-                  lifecycleActions.pending !== null || isDeleting || isStopping
+                  !lifecycleActions.allowed ||
+                  lifecycleActions.pending !== null ||
+                  isDeleting ||
+                  isStopping
                 }
               >
                 {lifecycleActions.pending === "stop" ? (
@@ -2751,7 +2851,10 @@ export function JobDetailPage({
               className="secondary-button"
               onClick={lifecycleActions.onRestart}
               disabled={
-                lifecycleActions.pending !== null || isDeleting || isStopping
+                !lifecycleActions.allowed ||
+                lifecycleActions.pending !== null ||
+                isDeleting ||
+                isStopping
               }
             >
               {lifecycleActions.pending === "restart" ? (
@@ -2765,7 +2868,10 @@ export function JobDetailPage({
               className="secondary-button danger"
               onClick={lifecycleActions.onDelete}
               disabled={
-                lifecycleActions.pending !== null || isDeleting || isStopping
+                !lifecycleActions.allowed ||
+                lifecycleActions.pending !== null ||
+                isDeleting ||
+                isStopping
               }
             >
               {lifecycleActions.pending === "delete" ? (
@@ -2817,6 +2923,7 @@ export function JobDetailPage({
 
             {/* 第二块：公共配置 */}
             <JobPublicOverview
+              directoryKeys={sshKeys}
               job={job}
               copy={c}
               onBack={onBack}
@@ -2962,6 +3069,9 @@ export function JobDetailPage({
                       visibleWorkers.map(({ worker, index }) => (
                         <WorkerTableRow
                           key={worker.id}
+                          canOpenTerminal={lifecycleActions.allowed}
+                          tenantID={tenantID}
+                          directoryKeys={sshKeys}
                           jobName={job.name}
                           worker={worker}
                           copy={c}
@@ -3498,6 +3608,7 @@ export function JobDetailPage({
 }
 
 function JobPublicOverview({
+  directoryKeys,
   job,
   copy: c,
   onBack,
@@ -3513,6 +3624,7 @@ function JobPublicOverview({
   allJobTags = [],
   onPatchJob,
 }: {
+  directoryKeys: SSHUserKey[] | null | undefined;
   job: Job;
   copy: CopyType;
   onBack: () => void;
@@ -3532,8 +3644,6 @@ function JobPublicOverview({
   ) => Promise<Job>;
 }) {
   const zh = c.nav.overview === "总览";
-  const [sshKeys, setSSHKeys] = useState<SSHUserKey[]>([]);
-  const [sshKeysLoaded, setSSHKeysLoaded] = useState(false);
 
   // tags 内联编辑
   const [tagsEditing, setTagsEditing] = useState(false);
@@ -3552,30 +3662,6 @@ function JobPublicOverview({
     // 仅在切换任务时重置：列表自动刷新会让 job.tags 变成新引用，不能因此打断编辑
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job.id]);
-
-  useEffect(() => {
-    if (!job.sshPublicKey) {
-      setSSHKeys([]);
-      setSSHKeysLoaded(true);
-      return;
-    }
-
-    const controller = new AbortController();
-    setSSHKeysLoaded(false);
-    sshKeysApi
-      .list(controller.signal)
-      .then((data) => setSSHKeys(Array.isArray(data) ? data : []))
-      .catch((error) => {
-        if (error instanceof DOMException && error.name === "AbortError")
-          return;
-        setSSHKeys([]);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setSSHKeysLoaded(true);
-      });
-
-    return () => controller.abort();
-  }, [job.sshPublicKey]);
 
   // 任务引用的网络域可能在任务创建之后被删除，也可能在删除后被同名重建。Domain
   // 是网络域 IP 分配的入口：域对象不存在时控制器不会再为该任务的 Pod 分配网络域
@@ -3610,6 +3696,9 @@ function JobPublicOverview({
 
   const domainMissing = isDomainMissing(domainAvailability, job.domain);
 
+  const sshKeys = directoryKeys ?? [];
+  const sshKeysLoaded = Array.isArray(directoryKeys);
+  const sshKeysUnavailable = directoryKeys === null;
   const resolvedSSHKeys = resolveSSHKeyOwners(job.sshPublicKey, sshKeys);
   const baseConfigRows: Array<{
     label: string;
@@ -3625,7 +3714,7 @@ function JobPublicOverview({
     },
     {
       label: zh ? "创建时间" : "Created",
-      value: formatTaskTime(job.startedAt),
+      value: formatTaskTime(job.submittedAt),
     },
     {
       label: "Header Worker",
@@ -3784,15 +3873,19 @@ function JobPublicOverview({
                           ? owners.map(({ user }) => user).join(", ")
                           : sshKeysLoaded
                             ? zh
-                              ? "用户已删除"
-                              : "User deleted"
-                            : zh
-                              ? "加载用户中…"
-                              : "Loading user…";
+                              ? "未匹配本人的公钥"
+                              : "No matching personal key"
+                            : sshKeysUnavailable
+                              ? zh
+                                ? "目录不可用"
+                                : "Directory unavailable"
+                              : zh
+                                ? "正在读取登记信息…"
+                                : "Loading registration…";
                       const ownerTitle = ownerRemoved
                         ? zh
-                          ? "该公钥的用户记录已从 SSH 公钥管理中删除，公钥仍注入在运行中的 Pod 内"
-                          : "The owner record was removed from SSH key management; the key stays injected in running pods"
+                          ? "该公钥仍保存在 Job 中，当前账号没有匹配的个人密钥。"
+                          : "The Job contains this public key. It does not match a key in your personal directory."
                         : ownerLabel;
 
                       return (
@@ -5191,7 +5284,10 @@ export function PullProgressInfo({
 }
 
 function WorkerTableRow({
+  canOpenTerminal,
+  directoryKeys,
   jobName,
+  tenantID,
   worker,
   copy: c,
   pods,
@@ -5203,7 +5299,10 @@ function WorkerTableRow({
   diskWarning,
   tasks,
 }: {
+  canOpenTerminal: boolean;
+  directoryKeys: SSHUserKey[] | null | undefined;
   jobName: string;
+  tenantID: string;
   worker: WorkerItem;
   copy: CopyType;
   pods: PodInfo[];
@@ -5232,18 +5331,59 @@ function WorkerTableRow({
       })
       .catch(() => {});
   }, []);
-  const sshJump = sshConfig?.jumpHost
-    ? `${sshConfig.jumpHost}${sshConfig.jumpPort ? ":" + sshConfig.jumpPort : ""}`
-    : "";
-  const sshCommand = sshJump
-    ? `ssh -J ${sshJump} root@${worker.name} -p 2222`
-    : "";
+  const pod = pods[0];
+  const task =
+    pod &&
+    tasks.find(
+      (item) =>
+        item.metadata?.namespace === pod.taskNamespace &&
+        item.metadata?.name === pod.taskName,
+    );
+  const access = workerSSHAccess(task, directoryKeys ?? []);
+  const login = access?.ownerId;
+  const sshCommand =
+    login &&
+    pod?.phase === "Running" &&
+    pod.podName &&
+    workerSSHCommand(
+      sshConfig?.jumpHost,
+      sshConfig?.jumpPort,
+      tenantID,
+      pod.podName,
+      login,
+      access?.port,
+    );
   const handleCopy = async () => {
-    if (!(await copyText(sshCommand))) return;
+    if (!sshCommand || !(await copyText(sshCommand))) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
-  const pod = pods[0];
+  function sshActionLabel() {
+    if (!pod || pod.phase !== "Running")
+      return zh ? "Worker 尚未运行" : "Worker is not running";
+    if (!sshConfig?.jumpHost)
+      return zh ? "未配置 SSH 跳板地址" : "SSH jump host is not configured";
+    if (directoryKeys === undefined)
+      return zh ? "正在读取 SSH 公钥目录" : "Loading SSH registrations";
+    if (directoryKeys === null)
+      return zh ? "SSH 公钥目录不可用" : "SSH key directory unavailable";
+    if (!access)
+      return zh ? "Worker 未配置 SSH" : "SSH is not configured for this Worker";
+    if (access.port !== 22 && access.port !== 2222)
+      return zh
+        ? "堡垒机仅支持 Worker 端口 22 或 2222"
+        : "The bastion supports Worker ports 22 and 2222";
+    if (!login)
+      return zh
+        ? "此 Worker 未授权你的个人公钥"
+        : "This Worker has no matching personal key for your account";
+    return copied
+      ? c.jobs.sshCopied
+      : zh
+        ? "复制 SSH 命令"
+        : "Copy SSH command";
+  }
+  const sshLabel = sshActionLabel();
   const domainIP =
     domainIPMap[`${pod?.namespace}/${pod?.podNamespace}/${pod?.podName}`] ??
     "—";
@@ -5370,35 +5510,12 @@ function WorkerTableRow({
         </td>
         <td className="worker-sticky-actions">
           <div className="worker-table-actions">
-            <span
-              className="action-tooltip"
-              data-tooltip={
-                !sshCommand
-                  ? zh
-                    ? "未配置 SSH 跳板地址"
-                    : "SSH jump host is not configured"
-                  : copied
-                    ? c.jobs.sshCopied
-                    : zh
-                      ? "复制 SSH 命令"
-                      : "Copy SSH command"
-              }
-            >
+            <span className="action-tooltip" data-tooltip={sshLabel}>
               <button
                 className="icon-button worker-copy-ssh-icon"
                 onClick={handleCopy}
                 disabled={!sshCommand}
-                aria-label={
-                  !sshCommand
-                    ? zh
-                      ? "未配置 SSH 跳板地址"
-                      : "SSH jump host is not configured"
-                    : copied
-                      ? c.jobs.sshCopied
-                      : zh
-                        ? "复制 SSH 命令"
-                        : "Copy SSH command"
-                }
+                aria-label={sshLabel}
               >
                 {copied ? <Check size={16} /> : <KeyRound size={16} />}
               </button>
@@ -5409,7 +5526,7 @@ function WorkerTableRow({
             >
               <button
                 className="icon-button worker-terminal-icon"
-                disabled={!pod}
+                disabled={!canOpenTerminal || !pod}
                 onClick={() => {
                   if (!pod) return;
                   const params = new URLSearchParams({

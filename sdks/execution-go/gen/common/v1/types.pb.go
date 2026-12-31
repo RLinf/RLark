@@ -524,10 +524,12 @@ func (x *LogicalTaskId) GetName() string {
 }
 
 type TaskIdentity struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	LogicalId     *LogicalTaskId         `protobuf:"bytes,1,opt,name=logical_id,json=logicalId,proto3" json:"logical_id,omitempty"`
-	ObjectUid     string                 `protobuf:"bytes,2,opt,name=object_uid,json=objectUid,proto3" json:"object_uid,omitempty"`
-	Generation    int64                  `protobuf:"varint,3,opt,name=generation,proto3" json:"generation,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	LogicalId  *LogicalTaskId         `protobuf:"bytes,1,opt,name=logical_id,json=logicalId,proto3" json:"logical_id,omitempty"`
+	ObjectUid  string                 `protobuf:"bytes,2,opt,name=object_uid,json=objectUid,proto3" json:"object_uid,omitempty"`
+	Generation int64                  `protobuf:"varint,3,opt,name=generation,proto3" json:"generation,omitempty"`
+	// Stable business tenant assigned by the Host. Older peers omit this field.
+	TenantId      string `protobuf:"bytes,4,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -581,6 +583,13 @@ func (x *TaskIdentity) GetGeneration() int64 {
 		return x.Generation
 	}
 	return 0
+}
+
+func (x *TaskIdentity) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
 }
 
 type ObjectLocator struct {
@@ -1574,7 +1583,7 @@ const file_common_v1_types_proto_rawDesc = "" +
 	"\fcontent_type\x18\x03 \x01(\tR\vcontentType\"A\n" +
 	"\rLogicalTaskId\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x96\x01\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"\xb3\x01\n" +
 	"\fTaskIdentity\x12G\n" +
 	"\n" +
 	"logical_id\x18\x01 \x01(\v2(.rlark.execution.common.v1.LogicalTaskIdR\tlogicalId\x12\x1d\n" +
@@ -1582,7 +1591,8 @@ const file_common_v1_types_proto_rawDesc = "" +
 	"object_uid\x18\x02 \x01(\tR\tobjectUid\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x03 \x01(\x03R\n" +
-	"generation\"a\n" +
+	"generation\x12\x1b\n" +
+	"\ttenant_id\x18\x04 \x01(\tR\btenantId\"a\n" +
 	"\rObjectLocator\x12<\n" +
 	"\x04type\x18\x01 \x01(\v2(.rlark.execution.common.v1.TypeReferenceR\x04type\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\"\x8d\x01\n" +

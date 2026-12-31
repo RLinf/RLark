@@ -54,86 +54,43 @@ func (s *RevokedCertificateStore) IsCertificateRevoked(ctx context.Context, cert
 	return count > 0, nil
 }
 
-// SSHUserKeyModel represents a stored model.
-type SSHUserKeyModel struct {
+// RevokedSubjects returns exact and serial-wide (empty subject) revocations for one page.
+func (s *RevokedCertificateStore) RevokedSubjects(ctx context.Context, certType string, serials []string) (map[[2]string]bool, error) {
+	var rows []RevokedCertificateModel
+	err := s.db.NewSelect().Model(&rows).Column("serial_number", "subject_key_id").
+		Where("cert_type = ? AND serial_number IN (?)", certType, bun.List(serials)).Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[[2]string]bool, len(rows))
+	for _, row := range rows {
+		result[[2]string{row.SerialNumber, row.SubjectKeyID}] = true
+	}
+	return result, nil
+}
+
+// SSHKeyModel stores a tenant-scoped SSH credential.
+type SSHKeyModel struct {
 	bun.BaseModel `bun:"table:ssh_user_keys,alias:suk"`
 
 	// The unique identifier for the SSH key.
 	ID int64 `bun:"id,pk,autoincrement"`
-	// The username associated with the SSH key.
-	User string `bun:"user,notnull"`
+	// TenantID is the stable business scope of this registration.
+	TenantID string `bun:"tenant_id,notnull,default:'default'"`
+	// LoginName is opaque to Core and maps to the existing "user" column.
+	LoginName           string     `bun:"user,notnull"`
+	RecordID            string     `bun:"record_id,notnull,default:''"`
+	Version             string     `bun:"version,notnull,default:''"`
+	ManagedBy           string     `bun:"managed_by,notnull,default:''"`
+	ManagerRef          string     `bun:"manager_ref,notnull,default:''"`
+	ManagerConfig       string     `bun:"manager_config,notnull,default:''"`
+	AccessPolicy        string     `bun:"access_policy,notnull,default:'{}'"`
+	Fingerprint         string     `bun:"fingerprint,notnull,default:''"`
+	UpdatedAt           time.Time  `bun:"updated_at"`
+	LastAuthenticatedAt *time.Time `bun:"last_authenticated_at"`
+	LastAuthenticatedIP string     `bun:"last_authenticated_ip,notnull,default:''"`
 	// The public key in OpenSSH format.
 	PublicKey string `bun:"public_key,notnull"`
 	// The time when the key was added.
 	AddedAt time.Time `bun:"added_at,notnull"`
-	// The time when the key was last used.
-	LastUsedAt time.Time `bun:"last_used_at"`
-	// Notes or description for the SSH key.
-	Notes string `bun:"notes"`
-}
-
-// SSHUserKeyStore provides access to stored entries.
-type SSHUserKeyStore struct {
-	db *bun.DB
-}
-
-// NewSSHUserKeyStore creates a new SSHUserKeyStore.
-func NewSSHUserKeyStore(db *bun.DB) *SSHUserKeyStore {
-	return &SSHUserKeyStore{db: db}
-}
-
-// AddSSHUserKey adds the sSHUserKey.
-func (s *SSHUserKeyStore) AddSSHUserKey(ctx context.Context, key *SSHUserKeyModel) error {
-	_, err := s.db.NewInsert().
-		Model(key).
-		Exec(ctx)
-	return err
-}
-
-// GetSSHUserKeysByUser returns the sSHUserKeysByUser.
-func (s *SSHUserKeyStore) GetSSHUserKeysByUser(ctx context.Context, user string) ([]*SSHUserKeyModel, error) {
-	var keys []*SSHUserKeyModel
-	err := s.db.NewSelect().
-		Model(&keys).
-		Where("user = ?", user).
-		Order("added_at DESC").
-		Scan(ctx)
-	return keys, err
-}
-
-// UpdateLastUsedAt updates the lastUsedAt.
-func (s *SSHUserKeyStore) UpdateLastUsedAt(ctx context.Context, id int64, lastUsedAt time.Time) error {
-	_, err := s.db.NewUpdate().
-		Model((*SSHUserKeyModel)(nil)).
-		Set("last_used_at = ?", lastUsedAt).
-		Where("id = ?", id).
-		Exec(ctx)
-	return err
-}
-
-// DeleteSSHUserKey deletes the sSHUserKey.
-func (s *SSHUserKeyStore) DeleteSSHUserKey(ctx context.Context, id int64) error {
-	_, err := s.db.NewDelete().
-		Model((*SSHUserKeyModel)(nil)).
-		Where("id = ?", id).
-		Exec(ctx)
-	return err
-}
-
-// ListAllSSHUserKeys lists the allSSHUserKeys.
-func (s *SSHUserKeyStore) ListAllSSHUserKeys(ctx context.Context, options ListOptions) ([]*SSHUserKeyModel, error) {
-	var keys []*SSHUserKeyModel
-	query := s.db.NewSelect().
-		Model(&keys).
-		Order("added_at DESC")
-
-	if options.Limit > 0 {
-		query = query.Limit(options.Limit)
-	}
-	if options.Offset > 0 {
-		query = query.Offset(options.Offset)
-	}
-
-	err := query.Scan(ctx)
-	return keys, err
 }

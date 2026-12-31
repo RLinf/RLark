@@ -413,7 +413,7 @@
     object-position: left center;
   }
 
-  .sidebar-collapsed .sidebar nav button span,
+  .sidebar-collapsed .sidebar nav :is(button, a) span,
   .sidebar-collapsed .sidebar nav button em,
   .sidebar-collapsed .sidebar .nav-label,
   .sidebar-collapsed .sidebar .environment-card div,
@@ -422,7 +422,7 @@
     display: none;
   }
 
-  .sidebar-collapsed nav button,
+  .sidebar-collapsed nav :is(button, a),
   .sidebar-collapsed .sidebar-bottom > button {
     justify-content: center;
     padding: 0;

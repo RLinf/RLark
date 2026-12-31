@@ -20,6 +20,8 @@ package v1alpha1
 // DomainSpecApplyConfiguration represents a declarative configuration of the DomainSpec type for use
 // with apply.
 type DomainSpecApplyConfiguration struct {
+	// ID is the stable network identifier. On canonical objects it is also the Kubernetes lookup key.
+	ID   *string `json:"id,omitempty"`
 	CIDR *string `json:"cidr,omitempty"`
 	// SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
 	// It must be configured together with SSHCAKey. When both are absent, the
@@ -46,6 +48,14 @@ type DomainSpecApplyConfiguration struct {
 // apply.
 func DomainSpec() *DomainSpecApplyConfiguration {
 	return &DomainSpecApplyConfiguration{}
+}
+
+// WithID sets the ID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ID field is set to the value of the last call.
+func (b *DomainSpecApplyConfiguration) WithID(value string) *DomainSpecApplyConfiguration {
+	b.ID = &value
+	return b
 }
 
 // WithCIDR sets the CIDR field in the declarative configuration to the given value

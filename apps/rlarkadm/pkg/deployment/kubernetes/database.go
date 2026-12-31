@@ -23,7 +23,14 @@ func PrepareDatabaseSecrets(ctx context.Context, client kubernetes.Interface, cf
 		return err
 	}
 	// A deployment update is not authorization to relocate durable data.
-	for name, next := range map[string]*types.DBConfig{"rlark-core-db": cfg.DB, "rlark-gateway-db": cfg.GatewayDB} {
+	connections := map[string]*types.DBConfig{"rlark-core-db": cfg.DB, "rlark-gateway-db": cfg.GatewayDB}
+	if cfg.NodeAllocationDB != nil {
+		connections[constants.NodeAllocationDBSecret] = cfg.NodeAllocationDB
+	}
+	if n := cfg.TenantNetwork; n != nil {
+		connections[constants.TenantDomainDBSecret] = &n.Database
+	}
+	for name, next := range connections {
 		secret, err := client.CoreV1().Secrets(constants.Namespace).Get(ctx, name, metav1.GetOptions{})
 		if err == nil {
 			if err := verifyDatabaseTarget(secret.Data["db.yaml"], next); err != nil {
@@ -41,7 +48,9 @@ func PrepareDatabaseSecrets(ctx context.Context, client kubernetes.Interface, cf
 	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	for name, config := range map[string]*types.DBConfig{"rlark-core-db": cfg.DB, "rlark-gateway-db": cfg.GatewayDB, "rlark-core-db-migration": cfg.DBMigration, "rlark-gateway-db-migration": cfg.GatewayDBMigration} {
+	connections["rlark-core-db-migration"] = cfg.DBMigration
+	connections["rlark-gateway-db-migration"] = cfg.GatewayDBMigration
+	for name, config := range connections {
 		data, err := component.DBConfigYAML(config)
 		if err != nil {
 			return err

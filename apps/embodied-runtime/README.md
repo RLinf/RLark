@@ -33,7 +33,9 @@ The device plugin is the entry point. On startup it:
 1. Registers with kubelet and advertises `rlinf.io/device[-<model>]` resources.
 2. Detects hardware and generates the ros-controller / ros2-controller / camera-controller YAML configs.
 3. Starts the controllers — each either as a local subprocess or as a Kubernetes Pod (`manager_mode: local | pod | disabled`).
-4. On `Allocate`, injects the socket directory (`/var/run/rlark`) and CLI binary directory (`/opt/rlinf/bin`) into the requesting pod, plus `RLINF_EMBODIED_*` env vars flagging which runtimes are available and exposing their socket paths (`RLINF_EMBODIED_{ROS,ROS2,CAMERA}_SOCKET_PATH`) so CLIs connect without a hard-coded path. Host `/dev/*` nodes declared under `host_devices` are passed through directly as `DeviceSpec` mounts (no controller involved). When `host_macvlans` is configured the plugin also starts an on-demand device gRPC service on `/var/run/rlark/devinit.sock`; a pod's init container runs `devinit setup` to have the node's macvlans attached into its network namespace.
+4. On `Allocate`, mounts the host socket directory (`/var/run/rlark`) read-only at `/var/run/rlark-device` and injects the CLI binary directory (`/opt/rlinf/bin`) into the requesting pod, plus `RLINF_EMBODIED_*` env vars flagging which runtimes are available and exposing their socket paths (`RLINF_EMBODIED_{ROS,ROS2,CAMERA}_SOCKET_PATH`) so CLIs connect without a hard-coded path. Host `/dev/*` nodes declared under `host_devices` are passed through directly as `DeviceSpec` mounts (no controller involved). When `host_macvlans` is configured the plugin also starts an on-demand device gRPC service on `/var/run/rlark/devinit.sock`; a pod's init container runs `devinit setup` to have the node's macvlans attached into its network namespace.
+
+Workload containers should use the injected `RLINF_EMBODIED_*_SOCKET_PATH` variables rather than hard-code host paths. The separate read-only mount protects the host directory and avoids conflicts with workload mounts at `/var/run/rlark/ssh` and `/var/run/rlark/processes`. When the webhook is enabled, temporary initialization or listener failures are retried at a limited rate until success or shutdown, without blocking device allocation. With `failurePolicy: Ignore`, pods may still be admitted without initialization during recovery; existing pods are not retroactively injected.
 
 User pods then use the mounted CLIs (or gRPC directly) to control hardware.
 
@@ -256,20 +258,26 @@ host_macvlans:
   - host_nic: eno1            # auto-detected from the IP subnet when empty
     name: macvlan0
     ip: 172.16.0.0/24         # network address → auto-pick an unused host IP
+    # ip_start: 172.16.0.100
+    # ip_end: 172.16.0.149
     gateway: 172.16.0.1       # optional default gateway for the robot subnet
 ```
+
+[Node address ranges and initialization failures](../rlark/docs/admin-guide/embodied-runtime.md)
 
 When the list is non-empty the plugin sets `RLINF_EMBODIED_DEVINIT_ENABLED=1` and `RLINF_EMBODIED_DEVINIT_SOCKET_PATH` so the init container / CLI can discover the service. Setup is idempotent — a leftover interface from a previous container instance (same pause netns) is reused.
 
 #### Mutating webhook (auto devinit injection)
 
-The init container above can be **added automatically** by a mutating webhook shipped with the device plugin, so operators no longer need to author it in every workload pod. When `--webhook` is set and `host_macvlans` is configured, the device plugin starts an HTTPS webhook that intercepts Pod CREATE/UPDATE: for any pod requesting `rlinf.io/device[-<model>]`, it appends a `devinit` init container (named `rlark-devinit`) that runs `devinit setup`. The injected container only **declares the same device resource** — the device plugin's `Allocate` then injects the RunDir socket mount and `RLINF_EMBODIED_DEVINIT_SOCKET_PATH` env var for it, so no extra volumes or mounts are needed from the webhook. Pods not requesting the resource (and pods using `hostNetwork`, handled by `devinit`) are unaffected.
+The init container above can be **added automatically** by a mutating webhook shipped with the device plugin, so operators no longer need to author it in every workload pod. When `--webhook` is set, the device plugin starts an HTTPS webhook that intercepts Pod CREATE/UPDATE, independently of its local `host_macvlans`: for any pod requesting `rlinf.io/device[-<model>]`, it appends a `devinit` init container (named `rlark-devinit`) that runs `devinit setup`. The injected container only **declares the same device resource** — the device plugin's `Allocate` then injects the RunDir socket mount and `RLINF_EMBODIED_DEVINIT_SOCKET_PATH` env var for it, so no extra volumes or mounts are needed from the webhook. Pods not requesting the resource (and pods using `hostNetwork`, handled by `devinit`) are unaffected.
+
+All enabled same-model plugins behind the Service provide the same admission behavior, including nodes without host macvlans. Setup uses the workload node’s local device service; when no setup socket exists there, `devinit` skips setup. A shared Service across heterogeneous models remains unsupported.
 
 The webhook has **automatic CA management**:
 
 1. It loads the CA cert+key from a Secret (when `--webhook-ca-secret-name` is set) or generates a self-signed CA in memory.
-2. It reads the `MutatingWebhookConfiguration` (named via `--webhook-mutating-config`); when a webhook's `caBundle` is empty it patches in the CA certificate.
-3. It signs a serving certificate with the CA and starts the HTTPS server.
+2. It signs a serving certificate with the CA.
+3. Before listening, it reads the `MutatingWebhookConfiguration` (named via `--webhook-mutating-config`); when a webhook's `caBundle` is empty it patches in the CA certificate. Failed starts reuse the same CA and serving certificate.
 
 When the `caBundle` is non-empty the webhook leaves it alone (assumed managed); a mismatch logs a warning. The init image defaults to the auto-discovered device-plugin image (downward API), falling back to `busybox:latest`. The devinit binary is mounted from the host via BinDir, so the image does not need to contain it.
 
@@ -277,7 +285,7 @@ Device-plugin CLI flags:
 
 | Flag | Purpose |
 |------|---------|
-| `--webhook` | Enable the webhook (requires `host_macvlans` in the config). |
+| `--webhook` | Enable the webhook, including on nodes without local `host_macvlans`. |
 | `--webhook-addr` | HTTPS listen address (default `:9443`). |
 | `--webhook-path` | Admission endpoint path (default `/mutate`). |
 | `--webhook-mutating-config` | `MutatingWebhookConfiguration` name whose `caBundle` is auto-managed. |
@@ -285,7 +293,7 @@ Device-plugin CLI flags:
 | `--webhook-ca-secret-name` / `--webhook-ca-secret-namespace` | Secret persisting the CA (empty = in-memory). |
 | `--webhook-devinit-image` | Injected init container image (default: auto-discovered device-plugin image, then `busybox:latest`). The binary is mounted from the host, so the image does not need to contain devinit. |
 
-See the [Helm chart](./charts/embodied-runtime) `webhook:` values for a turnkey deployment: it renders the webhook Service, the `MutatingWebhookConfiguration` (empty `caBundle`), the required RBAC (cluster-scoped `mutatingwebhookconfigurations` get/patch + namespaced `secrets`), and wires all the flags above into the device-plugin DaemonSet. Enable it with:
+See the [Helm chart](./charts/embodied-runtime) `webhook:` values for a turnkey deployment: it renders the webhook Service, the `MutatingWebhookConfiguration` (runtime-owned `caBundle` omitted), the required RBAC (cluster-scoped `mutatingwebhookconfigurations` get/patch + namespaced `secrets`), and wires all the flags above into the device-plugin DaemonSet. Enable it with:
 
 ```yaml
 webhook:
@@ -294,19 +302,24 @@ webhook:
   failurePolicy: Ignore   # Ignore = admit pods even if the webhook is down (no macvlan); Fail = reject
   caSecret:               # persist the CA across restarts (recommended)
     name: devinit-ca
-    namespace: rlark-system   # defaults to the release namespace
+    namespace: ""        # defaults to the device-plugin namespace
   # devinitImage: ""      # defaults to .Values.devicePlugin.image, then busybox:latest (binary is mounted from host)
 ```
 
-The webhook only renders when **both** `webhook.enabled` and `config.hostMacvlans` are set; enabling it without macvlans is a no-op (the handler injects nothing).
+The standalone chart renders the webhook when `webhook.enabled` is true and either global `config.hostMacvlans` or node-specific `host_macvlans` is non-empty. The RLark built-in Addon uses the same chart defaults: host macvlans derive plugin hostPID but do not automatically enable the webhook. Set the Addon’s `webhookEnabled` switch to true for automatic devinit injection.
 
 ---
 
 ## Deploy
 
+### Chart and built-in Addon
+
+The single template source is `charts/embodied-runtime`. Its parent `charts/` is a pure resource Go module using `all:` embed to include Helm helpers. The RLark Addon renders this chart offline through the Helm SDK using its own `values.yaml` defaults (empty model, controllers and webhook disabled), with only user parameters overriding them; the Agent still manages resource lifecycle, without creating a Helm release. Optional `rosEnabled`, `cameraEnabled`, `ros2Enabled`, and `webhookEnabled` switches offer true/false and default to false, overriding the corresponding enabled fields in advanced YAML. The optional Advanced configuration (YAML) (`chartValues`) uses native configuration keys for model, hostDevices, ROS types, ROS2, and other settings; precedence is chart defaults < advanced values < individual parameters (including switch defaults) < managed namespace. Maps merge recursively and lists replace in full. `nodeOverrides` contains native plugin fields merged by a yq init container. Chart updates require rebuilding Agent/Gateway. Business Pods gain no privileges.
+
+
 ### Helm chart
 
-The recommended path is the [Helm chart](./charts/embodied-runtime), which renders the DaemonSet, ConfigMap, RBAC, optional headless Services, and — when `webhook.enabled` is set with `config.hostMacvlans` — the mutating webhook Service, `MutatingWebhookConfiguration`, and cluster RBAC. See [`charts/embodied-runtime/values.yaml`](./charts/embodied-runtime/values.yaml) for all knobs.
+The recommended path is the [Helm chart](./charts/embodied-runtime), which renders the DaemonSet, ConfigMap, RBAC, optional headless Services, and — when `webhook.enabled` is set with global or node-specific host macvlans — the mutating webhook Service, `MutatingWebhookConfiguration`, and cluster RBAC. See [`charts/embodied-runtime/values.yaml`](./charts/embodied-runtime/values.yaml) for all knobs.
 
 ```bash
 # Minimal (no controllers, no webhook)

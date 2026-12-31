@@ -39,9 +39,13 @@ type Engine struct {
 	TargetMapper      meta.RESTMapper
 	Namespaces        NamespaceResolver
 	InventoryStore    InventoryStore
-	Policy            Policy
-	Mode              Mode
-	MaxTargets        int
+	// PrepareTargets resolves product-specific placement on a fresh parsed definition.
+	PrepareTargets func(context.Context, *corev1.Secret, Definition) error
+	// BeforeDelete may block removal while an external consumer still needs an object.
+	BeforeDelete func(context.Context, *corev1.Secret, InventoryItem) error
+	Policy       Policy
+	Mode         Mode
+	MaxTargets   int
 
 	// Metrics is optional; when set, every Reconcile call records a
 	// provider_call_total / provider_call_duration observation under the
@@ -86,6 +90,11 @@ func (e *Engine) Reconcile(ctx context.Context, declaration *corev1.Secret) (_ R
 	if err != nil {
 		return e.fail(ctx, declaration, inventory, "InvalidDefinition", err)
 	}
+	if e.PrepareTargets != nil {
+		if err := e.PrepareTargets(ctx, declaration, definition); err != nil {
+			return e.fail(ctx, declaration, inventory, "TargetPlacementFailed", err)
+		}
+	}
 	desiredObjects, phase, err := e.expand(ctx, declaration, definition)
 	if err != nil {
 		return e.fail(ctx, declaration, inventory, phase, err)
@@ -116,11 +125,13 @@ func (e *Engine) Reconcile(ctx context.Context, declaration *corev1.Secret) (_ R
 	for _, desiredObject := range desiredObjects {
 		item, err := e.apply(ctx, declaration, desiredObject)
 		if err != nil {
+			inventory.Items = appliedInventory(inventory.Items, desired)
 			return e.fail(ctx, declaration, inventory, "ApplyFailed", err)
 		}
 		desired = append(desired, item)
 	}
 	if err := e.prune(ctx, declaration, inventory.Items, desired, definition.Config.Apply.DeletionPolicy); err != nil {
+		inventory.Items = appliedInventory(inventory.Items, desired)
 		return e.fail(ctx, declaration, inventory, "PruneFailed", err)
 	}
 	newInventory := Inventory{ObservedDeclarationResourceVersion: declaration.ResourceVersion, Phase: "Applied", Items: desired}
@@ -337,6 +348,11 @@ func (e *Engine) deleteOwned(ctx context.Context, declaration *corev1.Secret, it
 	if existing.GetUID() != item.UID || existing.GetAnnotations()[e.Mode.OwnershipPrefix+"definition-uid"] != string(declaration.UID) {
 		return fmt.Errorf("ownership lost for %s/%s", item.Namespace, item.Name)
 	}
+	if e.BeforeDelete != nil {
+		if err := e.BeforeDelete(ctx, declaration, item); err != nil {
+			return err
+		}
+	}
 	uid := existing.GetUID()
 	return target.Delete(ctx, item.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 }
@@ -357,6 +373,24 @@ func labelsMatch(required, labels map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// appliedInventory keeps new copies reachable by the finalizer when another
+// member of a bundle or pruning an old copy failed during the same pass.
+func appliedInventory(previous, applied []InventoryItem) []InventoryItem {
+	items := slices.Clone(previous)
+	positions := make(map[string]int, len(items))
+	for i, item := range items {
+		positions[itemKey(item)] = i
+	}
+	for _, item := range applied {
+		if i, ok := positions[itemKey(item)]; ok {
+			items[i] = item
+		} else {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 func itemKey(item InventoryItem) string {

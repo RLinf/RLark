@@ -7,13 +7,15 @@ The production control plane consists of the following components:
 | Component | Role | `rlarkadm` port |
 |-----------|------|-----------------|
 | kcp | Multi-cluster control plane (Kubernetes API server) | 6443 |
-| PostgreSQL | Optional persistent storage when the top-level `db` block is configured | 5432 |
+| PostgreSQL | Required persistent storage for the control plane | 5432 |
 | rlark-server | Certificate management, Agent tunnels, SSH, health, and metrics | 8443 (HTTPS/WSS), 2222 (SSH), 8888 (internal HTTP) |
 | rlark-gateway | REST API gateway for the console and CLI | 8090 |
 | rlark-controller-manager | Job/Domain reconciliation | 8080 (metrics), 8081 (health) |
 | rlark-ui | Web management console and `/api/` reverse proxy | 80 |
 
 The standalone Gateway binary defaults to `:8080`; `rlarkadm` overrides it to `:8090`.
+
+Tenant-enabled installs configure a dedicated database writer and reserved address ranges for automatic tenant networks. See [Default tenant networks](network-security.md#default-networks-for-business-tenants).
 
 ## Deployment Methods
 
@@ -22,6 +24,14 @@ The standalone Gateway binary defaults to `:8080`; `rlarkadm` overrides it to `:
 ```bash
 docker compose -f apps/rlark/docs/examples/docker-compose.yml up -d
 ```
+
+The Compose example runs Gateway with `--application-db-config` pointing at the mounted
+`app-db-config.yaml` and with `--use-database-user-system`; the file is read before first startup and rejects
+unknown fields. `KCP_IMAGE`, `POSTGRES_IMAGE`, and `APP_DB_CONFIG` override the kcp image, the PostgreSQL
+image, and the host path of the Gateway application database config. See
+[configuration reference](../reference/configuration.md#gateway-application-database) for the file contract.
+
+The sample credentials are for local testing only. On a fresh volume, `init-db.sql` creates a dedicated reader. Existing volumes skip this script. Before startup, provision the role with CONNECT on the Gateway application database and USAGE on schema public. Point the [reader file](../reference/configuration.md) at that database and match the username to the granted role. For administrator-managed grants, wait for Gateway initialization and grant the reader SELECT only on `rlark_node_scheduling_v1`. Run `SELECT 1 FROM rlark_node_scheduling_v1 LIMIT 1` as the reader to verify access. An empty result is valid.
 
 ### Kubernetes
 
@@ -52,16 +62,9 @@ kubernetes:
     size: 10Gi
 ```
 
-`postgresql-image` selects the image but does not by itself enable PostgreSQL. Add the top-level `db` block when RLark components should use a database, and replace all example credentials:
-
-```yaml
-db:
-  host: postgresql
-  port: 5432
-  database: rlark
-  user: rlark
-  password: CHANGE_ME
-```
+The control plane requires PostgreSQL. Replace all example credentials and select matching images that support the scheduling options.
+For tenant node allocations, keep `node-allocation-db` in the example or set `nodeAllocationDB` in Helm.
+See the [upgrade guide](upgrade.md#control-plane-storage-deployment-and-recovery) for setup and existing volumes.
 
 See [Configuration Reference](../reference/configuration.md#rlarkadm-deploy-configuration) for all fields.
 
@@ -122,3 +125,5 @@ kubectl rollout restart deployment/rlark-controller-manager -n rlark-system
 
 !!! warning "kcp reissues its serving certificate on every restart"
     In `management-api: kcp` deployments, the kubeconfig distributed to control-plane components addresses the kcp Pod IP: the kcp self-signed serving certificate carries only `localhost` and the current Pod IP in its SANs, and the kubeconfig CA data is that serving certificate itself. With external etcd the kcp Pod keeps no persistent volume for `/.kcp`, so a replacement Pod changes both the address and the CA. After any kcp Pod replacement, redistribute the kubeconfig and restart rlark-server, rlark-gateway, and rlark-controller-manager. A component still holding the previous kubeconfig logs repeated `dial tcp <previous-pod-ip>:6443: i/o timeout` errors and stops reconciling, which leaves Jobs in their last recorded phase while the console and Agents continue to work.
+
+Gateway stores newly changed and reset tenant passwords in the same format as imported local credentials. Users can change an existing local password after import.

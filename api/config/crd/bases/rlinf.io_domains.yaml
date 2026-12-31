@@ -68,6 +68,13 @@ spec:
                   type: string
                 type: array
                 x-kubernetes-list-type: set
+              id:
+                description: ID is the stable network identifier. On canonical objects
+                  it is also the Kubernetes lookup key.
+                type: string
+                x-kubernetes-validations:
+                - message: domain id is immutable
+                  rule: self == oldSelf
               sshCACert:
                 description: |-
                   SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
@@ -177,6 +184,12 @@ spec:
                 type: integer
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: domain id must match the canonical object name
+          rule: '!has(self.spec) || !has(self.spec.id) || self.spec.id == self.metadata.name'
+        - message: domain id cannot be removed
+          rule: '!has(oldSelf.spec) || !has(oldSelf.spec.id) || (has(self.spec) &&
+            has(self.spec.id))'
     served: true
     storage: true
     subresources:

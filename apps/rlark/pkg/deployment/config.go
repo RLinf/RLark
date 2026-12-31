@@ -5,6 +5,7 @@ package deployment
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -49,17 +50,20 @@ type DeployConfig struct {
 	// Server API for certificate signing. It must resolve to the Server deployed
 	// with them; when empty it defaults to the Server Service in the deployment
 	// namespace.
-	ServerAddress         string            `json:"serverAddress,omitempty" yaml:"server-address,omitempty"`
-	DB                    *DBConfig         `json:"db,omitempty" yaml:"db,omitempty"`
-	GatewayDB             *DBConfig         `json:"gatewayDB,omitempty" yaml:"gateway-db,omitempty"`
-	DBMigration           *DBConfig         `json:"dbMigration,omitempty" yaml:"db-migration,omitempty"`
-	GatewayDBMigration    *DBConfig         `json:"gatewayDBMigration,omitempty" yaml:"gateway-db-migration,omitempty"`
-	Postgresql            *PostgresqlConfig `json:"postgresql,omitempty" yaml:"postgresql,omitempty"`
-	Kubernetes            *KubernetesEnv    `json:"kubernetes,omitempty" yaml:"kubernetes,omitempty"`
-	Docker                *DockerEnv        `json:"docker,omitempty" yaml:"docker,omitempty"`
-	Raw                   *RawEnv           `json:"raw,omitempty" yaml:"raw,omitempty"`
-	Cert                  *CertConfig       `json:"cert,omitempty" yaml:"cert,omitempty"`
-	InsecureSkipTLSVerify bool              `json:"insecureSkipTlsVerify,omitempty" yaml:"insecure-skip-tls-verify,omitempty"`
+	ServerAddress                 string               `json:"serverAddress,omitempty" yaml:"server-address,omitempty"`
+	DB                            *DBConfig            `json:"db,omitempty" yaml:"db,omitempty"`
+	GatewayDB                     *DBConfig            `json:"gatewayDB,omitempty" yaml:"gateway-db,omitempty"`
+	GatewayClusterAccessEndpoints []string             `json:"gatewayClusterAccessEndpoints,omitempty" yaml:"gateway-cluster-access-endpoints,omitempty"`
+	DBMigration                   *DBConfig            `json:"dbMigration,omitempty" yaml:"db-migration,omitempty"`
+	GatewayDBMigration            *DBConfig            `json:"gatewayDBMigration,omitempty" yaml:"gateway-db-migration,omitempty"`
+	Postgresql                    *PostgresqlConfig    `json:"postgresql,omitempty" yaml:"postgresql,omitempty"`
+	Kubernetes                    *KubernetesEnv       `json:"kubernetes,omitempty" yaml:"kubernetes,omitempty"`
+	Docker                        *DockerEnv           `json:"docker,omitempty" yaml:"docker,omitempty"`
+	Raw                           *RawEnv              `json:"raw,omitempty" yaml:"raw,omitempty"`
+	Cert                          *CertConfig          `json:"cert,omitempty" yaml:"cert,omitempty"`
+	InsecureSkipTLSVerify         bool                 `json:"insecureSkipTlsVerify,omitempty" yaml:"insecure-skip-tls-verify,omitempty"`
+	NodeAllocationDB              *DBConfig            `json:"nodeAllocationDB,omitempty" yaml:"node-allocation-db,omitempty"`
+	TenantNetwork                 *TenantNetworkConfig `json:"tenantNetwork,omitempty" yaml:"tenant-network,omitempty"`
 }
 
 // KubernetesEnv holds environment configuration.
@@ -163,6 +167,14 @@ type DBConfig struct {
 	SSLMode  string `yaml:"ssl-mode,omitempty"`
 }
 
+// TenantNetworkConfig supplies the controller's dedicated tenant database connection
+// and the address space reserved for automatic tenant default networks.
+type TenantNetworkConfig struct {
+	Database     DBConfig `json:"database" yaml:"database"`
+	PoolCIDR     string   `json:"poolCIDR" yaml:"pool-cidr"`
+	PlatformCIDR string   `json:"platformCIDR" yaml:"platform-cidr"`
+}
+
 // PostgresqlConfig explicitly enables an installer-owned PostgreSQL instance.
 // Bootstrap credentials are never mounted into application containers.
 type PostgresqlConfig struct {
@@ -171,15 +183,60 @@ type PostgresqlConfig struct {
 	Password string `yaml:"password"`
 }
 
+type databaseConnection struct {
+	name   string
+	config *DBConfig
+}
+
+func effectiveSSLMode(mode string) string {
+	if mode == "" {
+		return "disable"
+	}
+	return mode
+}
+
 // ValidateDatabases enforces separate runtime databases and migration credentials.
 func (c *DeployConfig) ValidateDatabases() error {
 	if c.Plane != PlaneControl {
+		if c.NodeAllocationDB != nil {
+			return fmt.Errorf("node-allocation-db requires the control plane")
+		}
+		if c.TenantNetwork != nil {
+			return fmt.Errorf("tenant-network requires the control plane")
+		}
 		return nil
 	}
-	for _, entry := range []struct {
-		name   string
-		config *DBConfig
-	}{{"db", c.DB}, {"gateway-db", c.GatewayDB}, {"db-migration", c.DBMigration}, {"gateway-db-migration", c.GatewayDBMigration}} {
+	connections := []databaseConnection{{"db", c.DB}, {"gateway-db", c.GatewayDB}, {"db-migration", c.DBMigration}, {"gateway-db-migration", c.GatewayDBMigration}}
+	if c.NodeAllocationDB != nil {
+		connections = append(connections, databaseConnection{"node-allocation-db", c.NodeAllocationDB})
+	}
+	if n := c.TenantNetwork; n != nil {
+		if c.GatewayDB == nil {
+			return fmt.Errorf("tenant-network requires gateway-db")
+		}
+		w := n.Database
+		if w.Host != c.GatewayDB.Host || w.Port != c.GatewayDB.Port || w.Database != c.GatewayDB.Database || effectiveSSLMode(w.SSLMode) != effectiveSSLMode(c.GatewayDB.SSLMode) {
+			return fmt.Errorf("tenant-network must target the Gateway database")
+		}
+		if w.User == "public" || strings.HasPrefix(w.User, "pg_") || w.User == "postgres" || c.Postgresql != nil && w.User == c.Postgresql.User {
+			return fmt.Errorf("tenant-network requires a dedicated database user")
+		}
+		for _, conn := range connections {
+			if conn.config != nil && w.User == conn.config.User {
+				return fmt.Errorf("tenant-network requires a dedicated database user")
+			}
+		}
+		pool, err := netip.ParsePrefix(n.PoolCIDR)
+		if err != nil || !pool.Addr().Is4() || pool != pool.Masked() || pool.Bits() < 16 || pool.Bits() > 24 {
+			return fmt.Errorf("tenant-network.pool-cidr requires a canonical IPv4 /16 to /24 prefix")
+		}
+		platform, err := netip.ParsePrefix(n.PlatformCIDR)
+		if err != nil || !platform.Addr().Is4() || platform != platform.Masked() || pool.Overlaps(platform) {
+			return fmt.Errorf("tenant-network.platform-cidr requires a separate canonical IPv4 prefix")
+		}
+		connections = append(connections, databaseConnection{"tenant-network.database", &n.Database})
+	}
+	for _, entry := range connections {
 		name, cfg := entry.name, entry.config
 		if cfg == nil || strings.TrimSpace(cfg.Host) == "" || cfg.Port < 1 || cfg.Port > 65535 || strings.TrimSpace(cfg.Database) == "" || strings.TrimSpace(cfg.User) == "" || cfg.Password == "" {
 			return fmt.Errorf("%s requires PostgreSQL host, port, database, user and password", name)
@@ -197,7 +254,7 @@ func (c *DeployConfig) ValidateDatabases() error {
 		return fmt.Errorf("core and Gateway must use distinct database names and runtime users")
 	}
 	for _, pair := range [][2]*DBConfig{{c.DB, c.DBMigration}, {c.GatewayDB, c.GatewayDBMigration}} {
-		if pair[0].Host != pair[1].Host || pair[0].Port != pair[1].Port || pair[0].Database != pair[1].Database || pair[0].SSLMode != pair[1].SSLMode {
+		if pair[0].Host != pair[1].Host || pair[0].Port != pair[1].Port || pair[0].Database != pair[1].Database || effectiveSSLMode(pair[0].SSLMode) != effectiveSSLMode(pair[1].SSLMode) {
 			return fmt.Errorf("migration and runtime configurations must target the same PostgreSQL database")
 		}
 		if pair[0].User == pair[1].User {
@@ -206,6 +263,20 @@ func (c *DeployConfig) ValidateDatabases() error {
 	}
 	if c.DBMigration.User == c.GatewayDBMigration.User || c.DB.User == c.GatewayDBMigration.User || c.GatewayDB.User == c.DBMigration.User {
 		return fmt.Errorf("core and Gateway database accounts must be independent")
+	}
+	if reader := c.NodeAllocationDB; reader != nil {
+		target := c.GatewayDB
+		if reader.Host != target.Host || reader.Port != target.Port || reader.Database != target.Database || effectiveSSLMode(reader.SSLMode) != effectiveSSLMode(target.SSLMode) {
+			return fmt.Errorf("node-allocation-db must use the gateway-db host, port, database and ssl-mode")
+		}
+		for _, account := range []*DBConfig{c.DB, c.GatewayDB, c.DBMigration, c.GatewayDBMigration} {
+			if reader.User == "public" || reader.User == account.User {
+				return fmt.Errorf("node-allocation-db requires a dedicated read-only user")
+			}
+		}
+		if c.Postgresql != nil && c.Postgresql.Enabled && reader.User == c.Postgresql.User {
+			return fmt.Errorf("node-allocation-db cannot use the bootstrap user")
+		}
 	}
 	if c.Postgresql != nil && c.Postgresql.Enabled {
 		if !postgresIdentifier.MatchString(c.Postgresql.User) || c.Postgresql.Password == "" || strings.ContainsAny(c.Postgresql.Password, "\x00\r\n") {

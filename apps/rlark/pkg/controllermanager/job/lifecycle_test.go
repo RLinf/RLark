@@ -11,8 +11,10 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -517,7 +519,7 @@ func TestPrunedTaskResumesWhenItsTemplateIsAddedBack(t *testing.T) {
 		t.Fatalf("suspending a pruned Task kept a digest it never compiled: %q", digest)
 	}
 
-	if _, err := r.reconcileTaskInNamespace(context.Background(), job, template, "default", logr.Discard()); err != nil {
+	if _, err := r.reconcileTaskInNamespace(context.Background(), job, template, "default", logr.Discard(), nil); err != nil {
 		t.Fatal(err)
 	}
 	var resumed rlarkv1alpha1.Task
@@ -526,6 +528,57 @@ func TestPrunedTaskResumesWhenItsTemplateIsAddedBack(t *testing.T) {
 	}
 	if resumed.Spec.Suspended {
 		t.Fatalf("Task stayed suspended after its template came back: %#v", resumed)
+	}
+}
+
+func TestJobRecoveryConvergesFromObservedTaskInOnePass(t *testing.T) {
+	for _, tc := range []struct {
+		previous rlarkv1alpha1.JobPhase
+		observed rlarkv1alpha1.TaskPhase
+		want     rlarkv1alpha1.JobPhase
+		progress string
+	}{
+		{rlarkv1alpha1.JobPhaseFailed, rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.JobPhaseRunning, jobReasonTasksRunning},
+		{rlarkv1alpha1.JobPhaseStopped, rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.JobPhaseRunning, jobReasonTasksRunning},
+		{rlarkv1alpha1.JobPhaseSucceeded, rlarkv1alpha1.TaskPhaseFailed, rlarkv1alpha1.JobPhaseFailed, ""},
+		{rlarkv1alpha1.JobPhaseFailed, rlarkv1alpha1.TaskPhasePending, rlarkv1alpha1.JobPhasePending, jobReasonAwaitingTasks},
+	} {
+		t.Run(string(tc.previous)+"_to_"+string(tc.want), func(t *testing.T) {
+			template := rayTaskTemplate(t, "actor", true, nil, "")
+			old := metav1.Unix(1, 0)
+			job := &rlarkv1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "job", UID: "job-uid", Generation: 7},
+				Spec:       rlarkv1alpha1.JobSpec{Tasks: []rlarkv1alpha1.JobTaskTemplate{template}},
+				Status:     rlarkv1alpha1.JobStatus{Phase: tc.previous, StartTime: &old, EndTime: &old},
+			}
+			task := buildTask(job, template, "job-actor", "default")
+			task.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, rlarkv1alpha1.GroupVersion.WithKind("Job"))}
+			task.Status.Phase = tc.observed
+			r, _ := reconcilerWithDefaultPlacement(t, task)
+
+			changed, err := r.ReconcileStateMachine(t.Context(), job)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.Equal(t, tc.observed, job.Status.Tasks[0].Phase)
+			require.Equal(t, tc.want, job.Status.Phase)
+			require.True(t, job.Status.StartTime.After(old.Time))
+			condition := apimeta.FindStatusCondition(job.Status.Conditions, jobConditionProgressing)
+			if tc.progress == "" {
+				require.Nil(t, condition)
+				require.NotNil(t, job.Status.EndTime)
+			} else {
+				require.NotNil(t, condition)
+				require.Equal(t, tc.progress, condition.Reason)
+				require.Equal(t, job.Generation, condition.ObservedGeneration)
+				require.Nil(t, job.Status.EndTime)
+			}
+
+			settled := job.Status.DeepCopy()
+			changed, err = r.ReconcileStateMachine(t.Context(), job)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Equal(t, *settled, job.Status)
+		})
 	}
 }
 

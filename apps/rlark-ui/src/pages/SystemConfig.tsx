@@ -1,3 +1,4 @@
+import { workerSSHCommand } from "../utils/sshKeys";
 import { useEffect, useState } from "react";
 import {
   Settings,
@@ -224,9 +225,11 @@ export function SystemConfigPage({ copy: c }: { copy: Copy }) {
     }
   };
 
-  const sshCommand = config.sshJumpHost
-    ? `ssh -J ${config.sshJumpHost}${config.sshJumpPort ? ":" + config.sshJumpPort : ""} root@<pod-name>`
-    : "";
+  const sshCommand = workerSSHCommand(
+    config.sshJumpHost,
+    config.sshJumpPort,
+    "",
+  );
 
   const copySSHCommand = async () => {
     if (!(await copyText(sshCommand))) return;

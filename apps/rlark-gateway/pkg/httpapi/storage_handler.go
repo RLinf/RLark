@@ -6,7 +6,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -17,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/storage"
+	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/distribution"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
@@ -25,10 +25,9 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
+
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/util/retry"
+
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 )
@@ -60,34 +59,67 @@ type Provider struct {
 // The distribution controllers own delivery to the data plane, so listing does
 // not need to contact cluster agents.
 func (g *Gateway) listStorageClass(c *gin.Context) {
-	secrets, err := listStorageClassSecrets(c.Request.Context(), g.rawClient, g.managementNamespace())
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return
+	}
+	secrets, err := g.listDeclarationSecrets(c.Request.Context(), storageClassReplicationLabel, scope)
 	if err != nil {
 		respondKubeError(c, fmt.Sprintf("list storage class replications: %v", err), err)
 		return
 	}
 	requestedClusters := parseStorageClassClusters(c.Query("clusters"))
 	data := make(map[string]*StorageClassData, len(secrets))
+	duplicate := make(map[string]bool)
 	for i := range secrets {
-		id, stored, err := storageClassFromSecret(&secrets[i])
+		item, err := storageClassData(&secrets[i])
 		if err != nil {
-			log.FromContext(c.Request.Context()).Error(err, "invalid storage class replication", "secret", secrets[i].Name)
 			respondError(c, http.StatusInternalServerError, CodeInternalError, "invalid storage class data")
 			return
 		}
-		clusters := stored.Clusters
 		if len(requestedClusters) != 0 {
-			clusters = intersectStorageClassClusters(clusters, requestedClusters)
-			if len(clusters) == 0 {
+			item.Clusters = intersectStorageClassClusters(item.Clusters, requestedClusters)
+			if len(item.Clusters) == 0 {
 				continue
 			}
 		}
-		data[stored.Name] = &StorageClassData{
-			Name: stored.Name, StorageClassName: id, Clusters: clusters, Description: stored.Description, Bucket: stored.Bucket,
-			Provider: stored.Provider, Endpoint: stored.Endpoint, Region: stored.Region, PathStyle: stored.PathStyle,
-			AccessKeyId: maskStorageAccessKeyID(stored.AccessKeyID), TenantID: tenant.IDOf(&secrets[i]), CreatedBy: secrets[i].Annotations[tenant.CreatedByAnnotation], CreatedAt: secrets[i].CreationTimestamp.UTC().Format(time.RFC3339),
+		key := item.Name
+		if previous, exists := data[key]; exists && !duplicate[key] {
+			delete(data, key)
+			data[previous.StorageClassName] = previous
+			duplicate[key] = true
 		}
+		if duplicate[key] || common.IsStorageClassID(key) {
+			key = item.StorageClassName
+		}
+		data[key] = item
 	}
 	c.JSON(http.StatusOK, gin.H{"data": data, "success": true})
+}
+
+func storageClassData(secret *v1.Secret) (*StorageClassData, error) {
+	id, stored, err := storageClassFromSecret(secret)
+	if err != nil {
+		return nil, err
+	}
+	return &StorageClassData{
+		Name: stored.Name, StorageClassName: id, Clusters: stored.Clusters, Description: stored.Description, Bucket: stored.Bucket,
+		Provider: stored.Provider, Endpoint: stored.Endpoint, Region: stored.Region, PathStyle: stored.PathStyle,
+		AccessKeyId: maskStorageAccessKeyID(stored.AccessKeyID), TenantID: tenant.IDOf(secret), CreatedBy: secret.Annotations[tenant.CreatedByAnnotation], CreatedAt: secret.CreationTimestamp.UTC().Format(time.RFC3339),
+	}, nil
+}
+
+func (g *Gateway) getStorageClass(c *gin.Context) {
+	secret, ok := g.authorizedStorageClass(c)
+	if !ok {
+		return
+	}
+	item, err := storageClassData(secret)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, CodeInternalError, "invalid storage class data")
+		return
+	}
+	c.JSON(http.StatusOK, item)
 }
 
 const storageAccessKeyMask = "*****"
@@ -151,12 +183,10 @@ const (
 	storageClassValidationTimeout = 10 * time.Second
 	storageClassNamespacePrefix   = "rlark-"
 	storageClassReplicationLabel  = "rlark.io/storageclass-replication"
-	storageClassDeliveryLabel     = "rlark.io/storageclass-delivery"
+	storageClassDeliveryLabel     = common.StorageClassDeliveryLabel
 
 	CodeStorageClassRequiredFields = "STORAGE_CLASS_REQUIRED_FIELDS"
 )
-
-var storageClassIDPattern = regexp.MustCompile(`^sc-[0-9a-f]{16}$`)
 
 type storedStorageClass struct {
 	Version     string   `json:"version"`
@@ -185,7 +215,7 @@ func parseStorageClassID(name string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSuffix(name, suffix)
-	return id, storageClassIDPattern.MatchString(id)
+	return id, common.IsStorageClassID(id)
 }
 
 // CreateStorageClassRequest defines the payload for creating a rclone-backed
@@ -238,18 +268,22 @@ func (g *Gateway) createStorageClass(c *gin.Context) {
 		respondStorageClassValidationError(c, err)
 		return
 	}
+	tenantID, createdBy, createdByUsername, ok := g.resolveWriteIdentity(c)
+	if !ok {
+		return
+	}
 	if err := validateStorageClassCredentials(c.Request.Context(), stored); err != nil {
 		respondStorageClassCredentialValidationError(c, err)
 		return
 	}
 	for range storageClassCreateAttempts {
 		id := newStorageClassID()
-		secret, err := buildStorageClassReplicationSecret(g.managementNamespace(), id, stored)
+		secret, err := buildStorageClassReplicationSecret(g.managementNamespace(), id, tenantID, stored)
 		if err != nil {
 			respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
 			return
 		}
-		tenant.SetIdentity(secret, tenant.DefaultID, c.GetString(authSubjectKey))
+		tenant.SetIdentity(secret, tenantID, createdBy, createdByUsername)
 		if _, err := g.rawClient.CoreV1().Secrets(secret.Namespace).Create(c.Request.Context(), secret, metav1.CreateOptions{}); err != nil {
 			if errors.IsAlreadyExists(err) {
 				continue
@@ -266,7 +300,16 @@ func (g *Gateway) createStorageClass(c *gin.Context) {
 // updateStorageClass updates the Replication declaration selected by the legacy
 // name route while retaining its stable internal identity.
 func (g *Gateway) updateStorageClass(c *gin.Context) {
-	name := c.Param("name")
+	secret, ok := g.authorizedStorageClass(c)
+	if !ok {
+		return
+	}
+	id, existing, err := storageClassFromSecret(secret)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, CodeInternalError, "invalid storage class data")
+		return
+	}
+	name := existing.Name
 	var req CreateStorageClassRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		respondError(c, http.StatusBadRequest, CodeInvalidRequestBody, err.Error())
@@ -279,27 +322,11 @@ func (g *Gateway) updateStorageClass(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, CodeInvalidRequest, "storage class name cannot be changed")
 		return
 	}
-	if req.AccessKeyId == "" || isMaskedStorageAccessKeyID(req.AccessKeyId) || req.AccessKeySecret == "" {
-		secret, err := getStorageClassSecretByName(c.Request.Context(), g.rawClient, g.managementNamespace(), name)
-		if err != nil {
-			if errors.IsNotFound(err) {
-				respondError(c, http.StatusNotFound, CodeResourceNotFound, "storage class not found")
-				return
-			}
-			respondKubeError(c, fmt.Sprintf("get storage class replication: %v", err), err)
-			return
-		}
-		_, existing, err := storageClassFromSecret(secret)
-		if err != nil {
-			respondKubeError(c, fmt.Sprintf("decode storage class replication: %v", err), err)
-			return
-		}
-		if req.AccessKeyId == "" || isMaskedStorageAccessKeyID(req.AccessKeyId) {
-			req.AccessKeyId = existing.AccessKeyID
-		}
-		if req.AccessKeySecret == "" {
-			req.AccessKeySecret = existing.AccessKey
-		}
+	if req.AccessKeyId == "" || isMaskedStorageAccessKeyID(req.AccessKeyId) {
+		req.AccessKeyId = existing.AccessKeyID
+	}
+	if req.AccessKeySecret == "" {
+		req.AccessKeySecret = existing.AccessKey
 	}
 	stored, err := normalizeStorageClass(req)
 	if err != nil {
@@ -310,32 +337,27 @@ func (g *Gateway) updateStorageClass(c *gin.Context) {
 		respondStorageClassCredentialValidationError(c, err)
 		return
 	}
-	if err := g.updateStorageClassByName(c.Request.Context(), name, stored); err != nil {
-		if errors.IsNotFound(err) {
-			respondError(c, http.StatusNotFound, CodeResourceNotFound, "storage class not found")
-			return
-		}
-		respondKubeError(c, fmt.Sprintf("update storage class replication: %v", err), err)
+	rebuilt, err := buildStorageClassReplicationSecret(secret.Namespace, id, tenant.IDOf(secret), stored)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, CodeInternalError, "failed to build storage class")
 		return
 	}
-	g.invalidateStorageClients(name)
+	secret.Data = rebuilt.Data
+	if _, err := g.rawClient.CoreV1().Secrets(secret.Namespace).Update(c.Request.Context(), secret, metav1.UpdateOptions{}); err != nil {
+		respondKubeError(c, "failed to update storage class declaration", err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
 // deleteStorageClass deletes the Replication declaration selected by the legacy
 // name route. Distribution finalizers clean up Delivery declarations and local objects.
 func (g *Gateway) deleteStorageClass(c *gin.Context) {
-	name := c.Param("name")
-	secret, err := getStorageClassSecretByName(c.Request.Context(), g.rawClient, g.managementNamespace(), name)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			respondError(c, http.StatusNotFound, CodeResourceNotFound, "storage class not found")
-			return
-		}
-		respondKubeError(c, fmt.Sprintf("get storage class replication: %v", err), err)
+	secret, ok := g.authorizedStorageClass(c)
+	if !ok {
 		return
 	}
-	if err := g.rawClient.CoreV1().Secrets(secret.Namespace).Delete(c.Request.Context(), secret.Name, metav1.DeleteOptions{}); err != nil {
+	if err := g.rawClient.CoreV1().Secrets(secret.Namespace).Delete(c.Request.Context(), secret.Name, declarationDeleteOptions(secret)); err != nil {
 		if errors.IsNotFound(err) {
 			respondError(c, http.StatusNotFound, CodeResourceNotFound, "storage class not found")
 			return
@@ -445,9 +467,13 @@ func normalizeStorageClass(req CreateStorageClassRequest) (storedStorageClass, e
 	}, nil
 }
 
-func buildStorageClassReplicationSecret(namespace, id string, stored storedStorageClass) (*v1.Secret, error) {
+func buildStorageClassReplicationSecret(namespace, id, tenantID string, stored storedStorageClass) (*v1.Secret, error) {
+	workloadNamespace, err := tenant.WorkloadNamespace(tenantID)
+	if err != nil {
+		return nil, err
+	}
 	req := CreateStorageClassRequest{
-		Name: stored.Name, Namespace: metav1.NamespaceSystem, Description: stored.Description, Clusters: stored.Clusters,
+		Name: stored.Name, Namespace: workloadNamespace, Description: stored.Description, Clusters: stored.Clusters,
 		Provider: stored.Provider, Endpoint: stored.Endpoint, AccessKeyId: stored.AccessKeyID, AccessKeySecret: stored.AccessKey,
 		Bucket: stored.Bucket, Region: stored.Region, PathStyle: stored.PathStyle,
 	}
@@ -458,7 +484,7 @@ func buildStorageClassReplicationSecret(namespace, id string, stored storedStora
 	secretName := id + "-secret"
 	storageSecret := v1.Secret{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: req.Namespace, Labels: map[string]string{"controller": "rlark"}},
+		ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: req.Namespace, Labels: map[string]string{"controller": "rlark", tenant.IDLabel: tenantID}},
 		StringData: map[string]string{"remote": "s3", "remotePath": req.Bucket, "configData": config.String()},
 	}
 	annotations := map[string]string{annoStorageClassDescription: req.Description}
@@ -468,14 +494,14 @@ func buildStorageClassReplicationSecret(namespace, id string, stored storedStora
 	storageClass := storagev1.StorageClass{
 		TypeMeta: metav1.TypeMeta{APIVersion: "storage.k8s.io/v1", Kind: "StorageClass"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name: id, Labels: map[string]string{"controller": "rlark"}, Annotations: annotations,
+			Name: id, Labels: map[string]string{"controller": "rlark", tenant.IDLabel: tenantID}, Annotations: annotations,
 		},
 		Provisioner: "rclone.csi.veloxpack.io", ReclaimPolicy: ptr.To(v1.PersistentVolumeReclaimRetain),
 		VolumeBindingMode: ptr.To(storagev1.VolumeBindingImmediate), AllowVolumeExpansion: ptr.To(true),
 		Parameters: map[string]string{
 			"remote": "s3", "remotePath": req.Bucket,
-			"csi.storage.k8s.io/node-publish-secret-name":      secretName,
-			"csi.storage.k8s.io/node-publish-secret-namespace": req.Namespace,
+			common.CSINodePublishSecretName:      secretName,
+			common.CSINodePublishSecretNamespace: req.Namespace,
 		},
 		// allow-other 与 umask=000 解决 FUSE 的访问限制: rclone mount 由以 root 运行
 		// 的 CSI Node 插件建立, 内核 FUSE 默认只允许挂载者本人访问挂载点, 非 root
@@ -497,7 +523,7 @@ func buildStorageClassReplicationSecret(namespace, id string, stored storedStora
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   storageClassDeliveryName(id),
-			Labels: map[string]string{storageClassDeliveryLabel: "true"},
+			Labels: map[string]string{storageClassDeliveryLabel: "true", tenant.IDLabel: tenantID},
 		},
 		Type: distribution.DeliverySecretType,
 		Data: map[string][]byte{"config": deliveryConfigYAML, "manifests": storageManifests},
@@ -521,7 +547,7 @@ func buildStorageClassReplicationSecret(namespace, id string, stored storedStora
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      storageClassReplicationName(id),
 			Namespace: namespace,
-			Labels:    map[string]string{storageClassReplicationLabel: "true"},
+			Labels:    map[string]string{storageClassReplicationLabel: "true", tenant.IDLabel: tenantID},
 		},
 		Type: distribution.ReplicationSecretType,
 		Data: map[string][]byte{"storageclass": storedJSON, "config": replicationConfigYAML, "manifests": deliveryManifest},
@@ -549,80 +575,48 @@ func storageClassFromSecret(secret *v1.Secret) (string, storedStorageClass, erro
 	return id, stored, nil
 }
 
-func listStorageClassSecrets(ctx context.Context, rawClient kubernetes.Interface, namespace string) ([]v1.Secret, error) {
-	secrets, err := rawClient.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set{storageClassReplicationLabel: "true"}.AsSelector().String(),
-	})
-	if err != nil {
-		return nil, err
+// authorizedStorageClass resolves both stable IDs and legacy display names in the
+// caller's scope. Ambiguous names require the ID. Consumers operate on this
+// exact object so a second lookup cannot change the authorization target.
+func (g *Gateway) authorizedStorageClass(c *gin.Context) (*v1.Secret, bool) {
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return nil, false
 	}
-	return secrets.Items, nil
-}
-
-func getStorageClassSecretByName(ctx context.Context, rawClient kubernetes.Interface, namespace, name string) (*v1.Secret, error) {
-	secrets, err := listStorageClassSecrets(ctx, rawClient, namespace)
+	name := c.Param("name")
+	secrets, err := g.listDeclarationSecrets(c.Request.Context(), storageClassReplicationLabel, scope)
 	if err != nil {
-		return nil, err
+		respondKubeError(c, "failed to read storage declaration", err)
+		return nil, false
 	}
+	var found *v1.Secret
 	for i := range secrets {
-		_, stored, err := storageClassFromSecret(&secrets[i])
+		id, stored, err := storageClassFromSecret(&secrets[i])
 		if err != nil {
-			continue
+			respondError(c, http.StatusInternalServerError, CodeInternalError, "invalid storage declaration")
+			return nil, false
+		}
+		if name == id {
+			return &secrets[i], true
 		}
 		if stored.Name == name {
-			return &secrets[i], nil
+			if found != nil {
+				respondError(c, http.StatusConflict, CodeResourceConflict, "ambiguous storage class name; specify the storage class ID")
+				return nil, false
+			}
+			found = &secrets[i]
 		}
 	}
-	return nil, errors.NewNotFound(v1.Resource("secrets"), name)
+	if found == nil {
+		respondError(c, http.StatusNotFound, CodeResourceNotFound, "storage class not found")
+		return nil, false
+	}
+	return found, true
 }
 
-func (g *Gateway) updateStorageClassByName(ctx context.Context, name string, stored storedStorageClass) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		secret, err := getStorageClassSecretByName(ctx, g.rawClient, g.managementNamespace(), name)
-		if err != nil {
-			return err
-		}
-		id, _, err := storageClassFromSecret(secret)
-		if err != nil {
-			return errors.NewNotFound(v1.Resource("secrets"), secret.Name)
-		}
-		rebuilt, err := buildStorageClassReplicationSecret(secret.Namespace, id, stored)
-		if err != nil {
-			return err
-		}
-		secret.Data = rebuilt.Data
-		_, err = g.rawClient.CoreV1().Secrets(secret.Namespace).Update(ctx, secret, metav1.UpdateOptions{})
-		return err
-	})
-}
-
-// --- Storage class file operation handlers ---
-
-// getStorageClient resolves the storage.Client from the management-plane
-// StorageClass declaration rather than reading data-plane resources.
-func (g *Gateway) invalidateStorageClients(name string) {
-	g.storageClientsMu.Lock()
-	defer g.storageClientsMu.Unlock()
-	for cacheKey := range g.storageClients {
-		if strings.HasSuffix(cacheKey, "/"+name) {
-			delete(g.storageClients, cacheKey)
-		}
-	}
-}
-
-func (g *Gateway) getStorageClient(ctx context.Context, name string) (*storage.Client, error) {
-	cacheKey := name
-	g.storageClientsMu.RLock()
-	if client, ok := g.storageClients[cacheKey]; ok {
-		g.storageClientsMu.RUnlock()
-		return client, nil
-	}
-	g.storageClientsMu.RUnlock()
-
-	secret, err := getStorageClassSecretByName(ctx, g.rawClient, g.managementNamespace(), name)
-	if err != nil {
-		return nil, fmt.Errorf("get storage class declaration: %w", err)
-	}
+// Construct the client from the authorized snapshot. Caching by display name
+// can select a different tenant or retain credentials after rotation.
+func storageClientFor(secret *v1.Secret) (*storage.Client, error) {
 	_, stored, err := storageClassFromSecret(secret)
 	if err != nil {
 		return nil, fmt.Errorf("decode storage class declaration: %w", err)
@@ -639,26 +633,38 @@ func (g *Gateway) getStorageClient(ctx context.Context, name string) (*storage.C
 	if err != nil {
 		return nil, fmt.Errorf("create storage client: %w", err)
 	}
-	g.storageClientsMu.Lock()
-	g.storageClients[cacheKey] = client
-	g.storageClientsMu.Unlock()
 	return client, nil
+}
+
+func (g *Gateway) storageObjectClient(c *gin.Context) (*storage.Client, *v1.Secret, bool) {
+	secret, ok := g.authorizedStorageClass(c)
+	if !ok {
+		return nil, nil, false
+	}
+	client, err := storageClientFor(secret)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, "storage credentials are unavailable")
+		return nil, nil, false
+	}
+	return client, secret, true
 }
 
 // listStorageClassFiles handles GET /api/v1/storage/storageclass/:name/list
 // with query parameters: prefix, delimiter, marker, maxKeys.
 func (g *Gateway) listStorageClassFiles(c *gin.Context) {
-	name := c.Param("name")
 
-	client, err := g.getStorageClient(c.Request.Context(), name)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, err.Error())
+	client, _, ok := g.storageObjectClient(c)
+	if !ok {
 		return
 	}
 
 	prefix := c.Query("prefix")
 	delimiter := c.Query("delimiter")
 	marker := c.Query("marker")
+	if !storage.ValidObjectPath(prefix, true) || !storage.ValidObjectPath(marker, true) {
+		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "invalid object prefix or marker")
+		return
+	}
 	maxKeysStr := c.Query("maxKeys")
 
 	// Default to "/" so folders are grouped as common prefixes. Callers that
@@ -698,11 +704,9 @@ func (g *Gateway) listStorageClassFiles(c *gin.Context) {
 
 // uploadStorageClassFile handles POST /api/v1/storage/storageclass/:name/upload.
 func (g *Gateway) uploadStorageClassFile(c *gin.Context) {
-	name := c.Param("name")
 
-	client, err := g.getStorageClient(c.Request.Context(), name)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, err.Error())
+	client, _, ok := g.storageObjectClient(c)
+	if !ok {
 		return
 	}
 
@@ -714,6 +718,10 @@ func (g *Gateway) uploadStorageClassFile(c *gin.Context) {
 	defer utils.CloseIO(file)
 
 	objectKey, err := client.UploadFileFromMultipart(header)
+	if stderrors.Is(err, storage.ErrInvalidObjectKey) {
+		respondError(c, http.StatusBadRequest, CodeInvalidArgument, "invalid object key")
+		return
+	}
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, err.Error())
 		return
@@ -725,56 +733,64 @@ func (g *Gateway) uploadStorageClassFile(c *gin.Context) {
 // getStorageClassObject handles GET /api/v1/storage/storageclass/:name/object/*key
 // It returns a presigned URL for downloading the object.
 func (g *Gateway) getStorageClassObject(c *gin.Context) {
-	name := c.Param("name")
+	client, secret, ok := g.storageObjectClient(c)
+	if !ok {
+		return
+	}
 	// gin's *key catch-all includes the leading slash; strip it so the object
 	// key doesn't start with "/", which would produce a "//" in the presigned
 	// URL path. Browsers/HTTP clients normalize "//" to "/", breaking the
 	// signature and causing SignatureDoesNotMatch from OSS.
 	key := strings.TrimPrefix(c.Param("key"), "/")
-	if key == "" {
-		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "object key is required")
+	if !storage.ValidObjectPath(key, false) {
+		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "invalid object key")
 		return
 	}
 
-	client, err := g.getStorageClient(c.Request.Context(), name)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, err.Error())
-		return
+	maxSeconds := g.config.StorageURLTTLSeconds
+	if maxSeconds == 0 {
+		maxSeconds = 300
 	}
-
-	expireStr := c.Query("expire")
-	var expireSeconds int64 = 3600
-	if expireStr != "" {
-		if exp, err := strconv.ParseInt(expireStr, 10, 64); err == nil {
-			expireSeconds = exp
+	expireSeconds := maxSeconds
+	if requested, supplied := c.GetQuery("expire"); supplied {
+		parsed, err := strconv.ParseInt(requested, 10, 64)
+		if err != nil || parsed < 1 {
+			respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "expire must be a positive number of seconds")
+			return
 		}
+		expireSeconds = min(parsed, maxSeconds)
 	}
-
 	url, err := client.GetObjectURL(key, expireSeconds)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, err.Error())
 		return
 	}
 
+	id, _ := parseStorageClassID(secret.Name) // authorizedStorageClass validates the declaration format.
+	if g.tenancy != nil {
+		if err := g.tenancy.stores.RecordStorageDownload(c.Request.Context(), tenant.IDOf(secret), c.GetString(authSubjectKey), id, key, expireSeconds); err != nil {
+			storeUnavailableError().respond(c)
+			return
+		}
+	} else {
+		log.FromContext(c.Request.Context()).Info("issued storage download URL", "tenant", tenant.IDOf(secret), "subject", c.GetString(authSubjectKey), "storageClass", id, "objectKey", key, "expiresIn", expireSeconds)
+	}
 	c.JSON(http.StatusOK, gin.H{"url": url})
 }
 
 // deleteStorageClassObject handles DELETE /api/v1/storage/storageclass/:name/object/*key.
 func (g *Gateway) deleteStorageClassObject(c *gin.Context) {
-	name := c.Param("name")
+	client, _, ok := g.storageObjectClient(c)
+	if !ok {
+		return
+	}
 	key := strings.TrimPrefix(c.Param("key"), "/")
-	if key == "" {
-		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "object key is required")
+	if !storage.ValidObjectPath(key, false) {
+		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "invalid object key")
 		return
 	}
 
-	client, err := g.getStorageClient(c.Request.Context(), name)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, err.Error())
-		return
-	}
-
-	err = client.DeleteObject(key)
+	err := client.DeleteObject(key)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, CodeUpstreamUnavailable, err.Error())
 		return

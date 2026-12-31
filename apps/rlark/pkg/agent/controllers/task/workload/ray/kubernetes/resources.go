@@ -3,6 +3,8 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -12,6 +14,7 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 const (
@@ -32,6 +35,9 @@ const (
 // lifecycle tests are stable, convert reads to approved facts and return
 // declarative objects for the Runtime Provider instead of performing writes.
 
+// The registry API reserves these names, including while delivery is in flight.
+var registryCredentialName = regexp.MustCompile(`^ir-[0-9a-f]{16}$`)
+
 // EnsureImagePullSecrets adds matching registry credentials to a Pod template.
 func EnsureImagePullSecrets(ctx context.Context, kubeClient client.Client, template *corev1.PodTemplateSpec, namespace string) error {
 	if template == nil {
@@ -41,8 +47,26 @@ func EnsureImagePullSecrets(ctx context.Context, kubeClient client.Client, templ
 	if err := kubeClient.List(ctx, secretList, client.InNamespace(namespace), client.MatchingLabels{common.ImageRegistryCredentialLabel: "true"}); err != nil {
 		return fmt.Errorf("list image registry secrets: %w", err)
 	}
-	if len(secretList.Items) == 0 {
-		return nil
+	owner := tenant.IDOf(template)
+	owned := make(map[string]bool, len(secretList.Items))
+	for i := range secretList.Items {
+		secret := &secretList.Items[i]
+		owned[secret.Name] = tenant.IDOf(secret) == owner
+	}
+	for _, ref := range template.Spec.ImagePullSecrets {
+		isOwned, managed := owned[ref.Name]
+		if common.IsStorageCredentialName(ref.Name) {
+			return fmt.Errorf("storage credentials cannot be used to pull images")
+		}
+		if (managed || registryCredentialName.MatchString(ref.Name)) && !isOwned {
+			return fmt.Errorf("requested image pull credential is unavailable to this workload")
+		}
+	}
+	if err := validateStorageReferences(ctx, kubeClient, template, namespace); err != nil {
+		return err
+	}
+	if err := validateCredentialReferences(&template.Spec, owned); err != nil {
+		return err
 	}
 	imageRefs := make([]string, 0, len(template.Spec.Containers)+len(template.Spec.InitContainers))
 	for _, container := range template.Spec.Containers {
@@ -61,7 +85,7 @@ func EnsureImagePullSecrets(ctx context.Context, kubeClient client.Client, templ
 	type credential struct{ registry, name string }
 	credentials := make([]credential, 0, len(secretList.Items))
 	for _, secret := range secretList.Items {
-		if secret.Type != corev1.SecretTypeDockerConfigJson || len(secret.Data[corev1.DockerConfigJsonKey]) == 0 {
+		if !owned[secret.Name] || secret.Type != corev1.SecretTypeDockerConfigJson || len(secret.Data[corev1.DockerConfigJsonKey]) == 0 {
 			continue
 		}
 		registry := common.NormalizeRegistry(secret.Annotations[common.ImageRegistryAnnotationRegistry])
@@ -91,6 +115,44 @@ func EnsureImagePullSecrets(ctx context.Context, kubeClient client.Client, templ
 	sort.Strings(names)
 	for _, name := range names {
 		template.Spec.ImagePullSecrets = append(template.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: name})
+	}
+	return nil
+}
+
+// Platform credentials are kubelet and CSI inputs. A Pod must never receive their contents
+// through a Secret volume, projection, or container environment.
+func validateCredentialReferences(spec *corev1.PodSpec, managed map[string]bool) error {
+	reserved := func(name string) bool {
+		_, ok := managed[name]
+		return ok || registryCredentialName.MatchString(name) || common.IsStorageCredentialName(name)
+	}
+	for _, v := range spec.Volumes {
+		if referencesReservedVolumeSecret(&v.VolumeSource, reserved) {
+			return fmt.Errorf("platform credentials cannot be mounted")
+		}
+		if v.Projected != nil {
+			for _, p := range v.Projected.Sources {
+				if p.Secret != nil && reserved(p.Secret.Name) {
+					return fmt.Errorf("platform credentials cannot be mounted")
+				}
+			}
+		}
+	}
+	containers := slices.Concat(spec.InitContainers, spec.Containers)
+	for _, ephemeral := range spec.EphemeralContainers {
+		containers = append(containers, corev1.Container(ephemeral.EphemeralContainerCommon))
+	}
+	for _, container := range containers {
+		for _, env := range container.EnvFrom {
+			if env.SecretRef != nil && reserved(env.SecretRef.Name) {
+				return fmt.Errorf("platform credentials cannot be exposed as environment variables")
+			}
+		}
+		for _, env := range container.Env {
+			if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && reserved(env.ValueFrom.SecretKeyRef.Name) {
+				return fmt.Errorf("platform credentials cannot be exposed as environment variables")
+			}
+		}
 	}
 	return nil
 }

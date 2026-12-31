@@ -14,6 +14,13 @@ set +H  # disable history expansion (warn/err use !)
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# Runtime scratch files live under $HOME by default so Docker Desktop on macOS
+# can bind-mount the generated config files (it shares $HOME, not /tmp).
+RUNTIME_DIR="${RLARK_RUNTIME_DIR:-$HOME/.rlark/quickstart}"
+# Go module proxy and checksum settings passed to image builds, so builds work
+# behind restricted networks (defaults use the public mirror).
+GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
+GOSUMDB="${GOSUMDB:-sum.golang.org}"
 START_UI=true
 
 while [[ $# -gt 0 ]]; do
@@ -40,18 +47,11 @@ IMAGE="localhost:5555/rlark:latest"
 GATEWAY_IMAGE="localhost:5555/rlark-gateway:latest"
 
 # =============================================================================
-# Cleanup previous run
-# =============================================================================
-log "Cleaning up previous run (if any)..."
-docker compose -f "$SCRIPT_DIR/docker-compose.yml" down -v 2>/dev/null || true
-docker rm -f local-registry 2>/dev/null || true
-rm -rf /tmp/rlark /tmp/kind-kubeconfig-* /tmp/kind-config.yaml /tmp/Dockerfile.rlark /tmp/rlark-bin 2>/dev/null || true
-ok "Cleanup complete"
-
-# =============================================================================
 # Step 0: Prerequisites
 # =============================================================================
 log "Step 0: Checking prerequisites..."
+[ -f "$PROJECT_ROOT/api/go.mod" ] && [ -f "$PROJECT_ROOT/apps/rlark/Makefile" ] || \
+  err "Run this script from inside a clone of the RLark repository. Clone https://github.com/RLinf/RLark and run it from apps/rlark/docs/examples/."
 command -v docker  >/dev/null 2>&1 || err "docker is required"
 command -v kubectl >/dev/null 2>&1 || err "kubectl is required"
 command -v jq      >/dev/null 2>&1 || err "jq is required"
@@ -60,20 +60,39 @@ command -v python3 >/dev/null 2>&1 || err "python3 is required"
 if $START_UI; then
   command -v node >/dev/null 2>&1 || err "node is required (install Node.js or use --no-ui)"
 fi
+python3 -c 'import yaml' || err "PyYAML is required"
+docker compose version >/dev/null || err "Docker Compose is required"
+docker info >/dev/null || err "Docker is not running"
 ok "All prerequisites satisfied"
 
 # =============================================================================
 # Step 1: Create runtime directories
 # =============================================================================
 log "Step 1: Creating runtime directories..."
-mkdir -p /tmp/rlark
-ok "Directories created: /tmp/rlark"
+umask 077
+RUNTIME_DIR=$(python3 "$SCRIPT_DIR/quickstart-runtime.py" "$RUNTIME_DIR")
+CRD_DIR=$(mktemp -d "$RUNTIME_DIR/crds.XXXXXXXX")
+ok "Directories created: $RUNTIME_DIR"
+
+# =============================================================================
+# Cleanup previous run
+# =============================================================================
+log "Cleaning up previous run (if any)..."
+docker compose -f "$SCRIPT_DIR/docker-compose.yml" down -v 2>/dev/null || true
+docker rm -f local-registry 2>/dev/null || true
+ok "Cleanup complete"
 
 # =============================================================================
 # Step 2: Start local registry
 # =============================================================================
 log "Step 2: Starting local Docker registry..."
 docker rm -f local-registry 2>/dev/null || true
+if ! docker pull registry:2 2>/dev/null; then
+  if docker pull docker.m.daocloud.io/library/registry:2 2>/dev/null; then
+    docker tag docker.m.daocloud.io/library/registry:2 registry:2
+    docker rmi docker.m.daocloud.io/library/registry:2 2>/dev/null
+  fi
+fi
 docker run -d --name local-registry --restart=always -p 5555:5000 registry:2
 REGISTRY_IP=$(container_ip local-registry)
 [ -n "$REGISTRY_IP" ] || err "Cannot determine the local registry IP address"
@@ -84,7 +103,7 @@ ok "Local registry: localhost:5555 (IP: $REGISTRY_IP)"
 # =============================================================================
 log "Step 3: Building and pushing core and Gateway app images..."
 cd "$PROJECT_ROOT/apps/rlark"
-mkdir -p /tmp/rlark-bin
+mkdir -p "$RUNTIME_DIR/rlark-bin"
 
 # Pull busybox for sample workloads (try Docker Hub, then mirror).
 if ! docker pull busybox:latest 2>/dev/null; then
@@ -126,8 +145,10 @@ case "$(uname -m)" in
   arm64|aarch64) IMAGE_PLATFORM=linux/arm64 ;;
   *) IMAGE_PLATFORM=linux/amd64 ;;
 esac
-make docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM"
-make -C ../rlark-gateway docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM"
+make docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM" \
+  GOPROXY="$GOPROXY" GOSUMDB="$GOSUMDB"
+make -C ../rlark-gateway docker-push REGISTRY=localhost:5555 IMAGE_TAG=latest BUILDX_PLATFORMS="$IMAGE_PLATFORM" \
+  GOPROXY="$GOPROXY" GOSUMDB="$GOSUMDB"
 
 ok "Images pushed: $IMAGE, $GATEWAY_IMAGE, localhost:5555/busybox:latest, localhost:5555/ray:quickstart"
 
@@ -135,6 +156,7 @@ ok "Images pushed: $IMAGE, $GATEWAY_IMAGE, localhost:5555/busybox:latest, localh
 # Step 4: Start kcp and PostgreSQL
 # =============================================================================
 log "Step 4: Starting kcp and PostgreSQL..."
+KCP_IMAGE="${KCP_IMAGE:-}" POSTGRES_IMAGE="${POSTGRES_IMAGE:-}" \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d kcp postgresql
 log "  kcp and PostgreSQL containers started"
 log "Waiting for kcp to be healthy (may take up to 2 min)..."
@@ -155,12 +177,14 @@ ok "kcp and PostgreSQL are running"
 # =============================================================================
 log "Step 5: Configuring kubeconfig..."
 
-docker cp kcp:/.kcp/admin.kubeconfig /tmp/rlark/kcp-raw.kubeconfig
+docker cp kcp:/.kcp/admin.kubeconfig "$RUNTIME_DIR/kcp-raw.kubeconfig"
 
 # Docker-internal kubeconfig
 python3 -c "
-import yaml
-with open('/tmp/rlark/kcp-raw.kubeconfig') as f:
+import sys, yaml
+from pathlib import Path
+root = Path(sys.argv[1])
+with open(root / 'kcp-raw.kubeconfig') as f:
     cfg = yaml.safe_load(f)
 new_clusters, new_users = [], []
 for cluster in cfg.get('clusters', []):
@@ -176,14 +200,16 @@ cfg['clusters'] = new_clusters
 cfg['users'] = new_users
 cfg['contexts'] = [{'context': {'cluster': 'root', 'user': 'shard-admin'}, 'name': 'root'}]
 cfg['current-context'] = 'root'
-with open('/tmp/rlark/kcp-kubeconfig.yaml', 'w') as f:
+with open(root / 'kcp-kubeconfig.yaml', 'w') as f:
     yaml.dump(cfg, f)
-"
+" "$RUNTIME_DIR"
 
 # User-facing kubeconfig
 python3 -c "
-import yaml
-with open('/tmp/rlark/kcp-raw.kubeconfig') as f:
+import sys, yaml
+from pathlib import Path
+root = Path(sys.argv[1])
+with open(root / 'kcp-raw.kubeconfig') as f:
     cfg = yaml.safe_load(f)
 for cluster in cfg.get('clusters', []):
     if cluster['name'] == 'root':
@@ -198,19 +224,15 @@ cfg['contexts'].append({
     'context': {'cluster': 'root', 'user': 'shard-admin'},
     'name': 'root-shard'
 })
-with open('/tmp/rlark/admin.kubeconfig', 'w') as f:
+with open(root / 'admin.kubeconfig', 'w') as f:
     yaml.dump(cfg, f)
-"
+" "$RUNTIME_DIR"
 
-# DB config
-cat > /tmp/rlark/db-config.yaml << 'EOF'
-host: postgresql
-port: 5432
-user: postgres
-password: postgres
-database: rlark
-sslmode: disable
-EOF
+# Use the same disposable database connections as the Compose example.
+install -m 600 "$SCRIPT_DIR/compose-db-config.yaml" "$RUNTIME_DIR/db-config.yaml"
+install -m 600 "$SCRIPT_DIR/app-db-config.yaml" "$RUNTIME_DIR/app-db-config.yaml"
+install -m 600 "$SCRIPT_DIR/tenant-domain-db.yaml" "$RUNTIME_DIR/tenant-domain-db.yaml"
+install -m 600 "$SCRIPT_DIR/node-allocation-db.yaml" "$RUNTIME_DIR/node-allocation-db.yaml"
 
 # Install CRDs
 # Use the pinned generator from api/bin instead of whatever sits in GOPATH/bin,
@@ -221,16 +243,16 @@ CONTROLLER_GEN="$(make -s -C "$PROJECT_ROOT/api" print-controller-gen)"
 log "Regenerating CRDs for kcp (maxDescLen=0)..."
 "$CONTROLLER_GEN" crd:maxDescLen=0,allowDangerousTypes=true \
   paths="$PROJECT_ROOT/api/rlark.io/..." \
-  output:crd:artifacts:config=/tmp/rlark/crds
-log "  CRDs generated to /tmp/rlark/crds"
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
-  apply -f /tmp/rlark/crds/ --validate=false
+  output:crd:artifacts:config="$CRD_DIR"
+log "  CRDs generated to $CRD_DIR"
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
+  apply -f "$CRD_DIR/" --validate=false
 log "  CRDs installed to kcp"
 # The controller manager builds field indexes for these kinds at startup and
 # exits if a CRD is not yet served, so block until the API server accepts them.
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   wait --for=condition=Established --timeout=120s \
-  -f /tmp/rlark/crds/
+  -f "$CRD_DIR/"
 log "  CRDs established"
 
 # UI credentials
@@ -239,12 +261,12 @@ ADMIN_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
 USER_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
 # The Gateway refuses to start unless jwt-signing-key holds at least 32 bytes.
 JWT_SIGNING_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   create namespace default --dry-run=client -o yaml 2>/dev/null | \
-  kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard apply --validate=false -f - 2>/dev/null || true
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard apply --validate=false -f - 2>/dev/null || true
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   delete secret rlark-ui-auth -n default --ignore-not-found 2>/dev/null || true
-kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
   create secret generic rlark-ui-auth -n default \
   --from-literal="admin-password=$ADMIN_PASSWORD" \
   --from-literal="user-password=$USER_PASSWORD" \
@@ -256,21 +278,22 @@ ok "kubeconfig, DB config, CRDs, and UI credentials ready"
 # Step 6: Start control plane
 # =============================================================================
 log "Step 6: Starting control plane..."
-KCP_KUBECONFIG=/tmp/rlark/kcp-kubeconfig.yaml \
-DB_CONFIG=/tmp/rlark/db-config.yaml \
+KCP_KUBECONFIG="$RUNTIME_DIR/kcp-kubeconfig.yaml" \
+DB_CONFIG="$RUNTIME_DIR/db-config.yaml" \
+APP_DB_CONFIG="$RUNTIME_DIR/app-db-config.yaml" \
 CORE_IMAGE="$IMAGE" GATEWAY_IMAGE="$GATEWAY_IMAGE" \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d --force-recreate rlark-server
 
 log "Waiting for Server to initialize Gateway certificates..."
 CERTS_READY=false
 for i in $(seq 1 60); do
-  ADMIN_CERT=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  ADMIN_CERT=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
     get secret rlark-admin-cert -n default \
     -o jsonpath='{.data.client\.crt}' 2>/dev/null || true)
-  ADMIN_KEY=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  ADMIN_KEY=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
     get secret rlark-admin-cert -n default \
     -o jsonpath='{.data.client\.key}' 2>/dev/null || true)
-  TLS_CA=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  TLS_CA=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
     get secret rlark-tls-ca -n default \
     -o jsonpath='{.data.ca\.crt}' 2>/dev/null || true)
   if [ -n "$ADMIN_CERT" ] && [ -n "$ADMIN_KEY" ] && [ -n "$TLS_CA" ]; then
@@ -281,17 +304,22 @@ for i in $(seq 1 60); do
 done
 $CERTS_READY || err "Server did not initialize Gateway certificates"
 
-KCP_KUBECONFIG=/tmp/rlark/kcp-kubeconfig.yaml \
-DB_CONFIG=/tmp/rlark/db-config.yaml \
+KCP_KUBECONFIG="$RUNTIME_DIR/kcp-kubeconfig.yaml" \
+DB_CONFIG="$RUNTIME_DIR/db-config.yaml" \
+APP_DB_CONFIG="$RUNTIME_DIR/app-db-config.yaml" \
 CORE_IMAGE="$IMAGE" GATEWAY_IMAGE="$GATEWAY_IMAGE" \
+TENANT_DOMAIN_DB_CONFIG="$RUNTIME_DIR/tenant-domain-db.yaml" \
+NODE_ALLOCATION_DB_CONFIG="$RUNTIME_DIR/node-allocation-db.yaml" NODE_ALLOCATION_READER=rlark_node_reader \
 docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d --no-deps --force-recreate rlark-gateway rlark-controller-manager
 
 log "Waiting for Gateway..."
 # Every /api/v1 route except the login endpoint requires a JWT, so an anonymous
 # probe always returns 401. Log in instead: a successful login proves the
 # Gateway is serving and yields a token usable for manual API calls.
+# The Gateway runs database migrations and imports default accounts on first
+# start, so allow a longer readiness window than a simple HTTP probe would need.
 RLARK_TOKEN=""
-for i in $(seq 1 30); do
+for i in $(seq 1 90); do
   RLARK_TOKEN=$(jq -n --arg password "$ADMIN_PASSWORD" '{username:"admin",password:$password}' | \
     curl -fsS --connect-timeout 5 --max-time 15 \
       -H 'Content-Type: application/json' --data-binary @- \
@@ -339,7 +367,7 @@ echo "Credentials:"
 echo "  admin / $ADMIN_PASSWORD"
 echo "  user  / $USER_PASSWORD"
 echo ""
-echo "Kubeconfig: /tmp/rlark/admin.kubeconfig"
+echo "Kubeconfig: $RUNTIME_DIR/admin.kubeconfig"
 echo ""
 
 if $START_UI; then
