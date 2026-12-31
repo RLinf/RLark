@@ -24,6 +24,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
 )
 
@@ -315,7 +316,12 @@ func TestSignalRechecksPodBeforeExec(t *testing.T) {
 }
 
 func TestSignalDoesNotDependOnManagementPodReporting(t *testing.T) {
-	c, pod, _, _ := signalFixture(t)
+	c, pod, job, task := signalFixture(t)
+	// A maintenance-window Pod has a reportable placement and a Task-owned Job root.
+	pod.Namespace = apis.Namespace
+	job.Namespace, job.Name = pod.Namespace, task.Name
+	pod.OwnerReferences[0].Name = job.Name
+	c.LocalKubeClient = fake.NewClientBuilder().WithScheme(c.LocalKubeClient.Scheme()).WithObjects(pod, job).Build()
 	c.ManagementClient = &failingNamedGetClient{Client: c.ManagementClient, name: string(pod.UID), err: errors.New("reporting unavailable")}
 	calls := 0
 	c.signalContainer = func(context.Context, *corev1.Pod, string) error { calls++; return nil }

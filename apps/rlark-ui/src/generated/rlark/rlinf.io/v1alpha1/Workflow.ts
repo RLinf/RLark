@@ -32,6 +32,10 @@ export interface IWorkflow {
       "name"?: string;
       "spec"?: {
         "domain"?: string;
+        /**
+         * DomainID is the stable network identifier. Domain retains the legacy lookup name.
+         */
+        "domainId"?: string;
         "sshPublicKey"?: string;
         /**
          * Setting spec.suspended to true starts an orderly stop without deleting the Job resource. The Job becomes Stopped and is archived into the persistence backend after ArchiveTTL (default 5 minutes), while the Job CR is deleted from kcp. Starting the Job via POST /jobs/:name/start restores it from the persistence backend with the same name and spec but a new Kubernetes UID.

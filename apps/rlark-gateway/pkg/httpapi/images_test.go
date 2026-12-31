@@ -11,7 +11,7 @@ import (
 )
 
 func TestRecordJobImagesAggregatesUniqueImages(t *testing.T) {
-	gateway := &Gateway{images: make(map[string]imageUsage)}
+	gateway := &Gateway{images: make(map[imageHistoryKey]imageUsage)}
 	older := time.Now().Add(-time.Hour)
 	newer := time.Now()
 
@@ -35,13 +35,13 @@ func TestRecordJobImagesAggregatesUniqueImages(t *testing.T) {
 		}}},
 	})
 
-	if got := gateway.images["app:1"].UseCount; got != 2 {
+	if got := gateway.images[imageHistoryKey{"default", "app:1"}].UseCount; got != 2 {
 		t.Fatalf("app:1 use count = %d, want 2", got)
 	}
-	if got := gateway.images["init:1"].UseCount; got != 1 {
+	if got := gateway.images[imageHistoryKey{"default", "init:1"}].UseCount; got != 1 {
 		t.Fatalf("init:1 use count = %d, want 1", got)
 	}
-	if got := gateway.images["app:1"].LastUsedAt; !got.Equal(newer) {
+	if got := gateway.images[imageHistoryKey{"default", "app:1"}].LastUsedAt; !got.Equal(newer) {
 		t.Fatalf("app:1 last used at = %s, want %s", got, newer)
 	}
 }

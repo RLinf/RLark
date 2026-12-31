@@ -28,6 +28,22 @@ stringData:
     ALTER DEFAULT PRIVILEGES FOR ROLE "{{ $migration.user }}" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "{{ $runtime.user }}";
     \connect postgres
     {{- end }}
+    {{- with .Values.nodeAllocationDB }}
+    SET standard_conforming_strings = on;
+    CREATE ROLE "{{ .user }}" LOGIN PASSWORD '{{ .password | replace "'" "''" }}' NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    ALTER ROLE "{{ .user }}" SET default_transaction_read_only = on;
+    GRANT CONNECT ON DATABASE "{{ .database }}" TO "{{ .user }}";
+    \connect "{{ .database }}"
+    GRANT USAGE ON SCHEMA public TO "{{ .user }}";
+    \connect postgres
+    {{- end }}
+    {{- with (default dict .Values.tenantNetwork).database }}
+    SET standard_conforming_strings = on;
+    CREATE ROLE "{{ .user }}" LOGIN PASSWORD '{{ .password | replace "'" "''" }}' NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    GRANT CONNECT ON DATABASE "{{ .database }}" TO "{{ .user }}";
+    \connect "{{ .database }}"
+    GRANT USAGE ON SCHEMA public TO "{{ .user }}";
+    {{- end }}
 ---
 apiVersion: v1
 kind: Secret

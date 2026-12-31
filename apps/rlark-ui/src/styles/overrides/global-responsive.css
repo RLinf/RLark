@@ -90,7 +90,7 @@
     object-position: left center;
   }
 
-  .sidebar nav button span,
+  .sidebar nav :is(button, a) span,
   .sidebar nav button em,
   .sidebar .nav-label,
   .sidebar .environment-card div,
@@ -99,7 +99,7 @@
     display: none;
   }
 
-  .sidebar nav button,
+  .sidebar nav :is(button, a),
   .sidebar .sidebar-bottom > button {
     justify-content: center;
     padding-inline: 0;
@@ -210,7 +210,7 @@
     height: 42px;
   }
 
-  .sub-tabs button {
+  .sub-tabs :is(button, a) {
     height: 34px;
   }
 }

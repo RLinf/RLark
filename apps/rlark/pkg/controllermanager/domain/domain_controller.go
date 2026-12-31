@@ -32,6 +32,7 @@ import (
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
 	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 	"github.com/rlinf/rlark/apps/rlark/pkg/server"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 	"golang.org/x/crypto/ssh"
 )
@@ -206,6 +207,11 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	// finalizer update.
 	before := domain.DeepCopy()
 
+	if domain.Spec.ID == "" {
+		apimeta.SetStatusCondition(&domain.Status.Conditions, metav1.Condition{Type: "IDMigrationRequired", Status: metav1.ConditionTrue, Reason: "LegacyDomainName", Message: "Create a canonical replacement Domain and migrate its workloads during a maintenance window.", ObservedGeneration: domain.Generation})
+	} else {
+		apimeta.RemoveStatusCondition(&domain.Status.Conditions, "IDMigrationRequired")
+	}
 	ippool, err := NewIPPool(domain.Spec.CIDR)
 	if err != nil {
 		// An invalid Spec cannot be fixed by retrying, so record the conclusion
@@ -226,7 +232,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 
 	// 2. List Pod CRs belonging to this domain through the cache index.
 	var podList rlarkv1alpha1.PodList
-	if err := r.List(ctx, &podList, client.MatchingFields{podDomainField: domain.Name}); err != nil {
+	if err := r.List(ctx, &podList, client.MatchingFields{podDomainField: networkID(&domain)}); err != nil {
 		logger.Error(err, "failed to list Pods")
 		return controller.Result{Reason: reasonPodListFailed}, err
 	}
@@ -243,7 +249,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	})
 	activeIdentities := make(map[string]string)
 	for _, pod := range podList.Items {
-		if pod.Spec.Domain != domain.Name || !routableDomainPod(&pod) {
+		if pod.Spec.Domain != networkID(&domain) || !routableDomainPod(&pod) {
 			continue
 		}
 		key := pod.Namespace + "/" + pod.Spec.PodNamespace + "/" + pod.Spec.PodName
@@ -259,7 +265,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 			var namespaces []string
 			retained := make(map[string]bool)
 			for _, report := range podList.Items {
-				if report.Spec.Domain == domain.Name && !retained[report.Namespace] {
+				if report.Spec.Domain == networkID(&domain) && !retained[report.Namespace] {
 					namespaces = append(namespaces, report.Namespace)
 					retained[report.Namespace] = true
 				}
@@ -304,7 +310,7 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	reusedAlloc := make(map[string]string) // podKey -> reclaimed IP
 	podTaskRefs := make(map[string]podTaskRef)
 	for _, pod := range podList.Items {
-		if pod.Spec.Domain != domain.Name {
+		if pod.Spec.Domain != networkID(&domain) {
 			continue
 		}
 		knownNamespaces[pod.Namespace] = struct{}{}
@@ -434,20 +440,14 @@ func (r *Reconciler) reconcile(ctx context.Context, req ctrl.Request) (controlle
 	})
 
 	// 8. Update Domain.Status with the new allocations and the observed generation
-	statusChanged := !reflect.DeepEqual(before.Status.IPAllocations, domain.Status.IPAllocations)
-	if domain.Status.ObservedGeneration != domain.Generation {
-		domain.Status.ObservedGeneration = domain.Generation
-		statusChanged = true
-	}
-	if apimeta.SetStatusCondition(&domain.Status.Conditions, metav1.Condition{
+	domain.Status.ObservedGeneration = domain.Generation
+	apimeta.SetStatusCondition(&domain.Status.Conditions, metav1.Condition{
 		Type:               rlarkv1alpha1.ConditionTypeValidated,
 		Status:             metav1.ConditionTrue,
 		Reason:             domainReasonCIDRValid,
 		ObservedGeneration: domain.Generation,
-	}) {
-		statusChanged = true
-	}
-	if statusChanged {
+	})
+	if !reflect.DeepEqual(before.Status, domain.Status) {
 		if err := r.Status().Patch(ctx, &domain, client.MergeFrom(before)); err != nil {
 			logger.Error(err, "failed to patch Domain status")
 			return statusWriteFailure(err), err
@@ -515,18 +515,15 @@ func statusWriteFailure(err error) controller.Result {
 // invalid Spec cannot be fixed by retrying, so the caller stops reconciling and
 // waits for a Spec change instead of requeueing forever.
 func (r *Reconciler) markDomainInvalid(ctx context.Context, domain, before *rlarkv1alpha1.Domain, message string) error {
-	changed := apimeta.SetStatusCondition(&domain.Status.Conditions, metav1.Condition{
+	apimeta.SetStatusCondition(&domain.Status.Conditions, metav1.Condition{
 		Type:               rlarkv1alpha1.ConditionTypeValidated,
 		Status:             metav1.ConditionFalse,
 		Reason:             domainReasonCIDRInvalid,
 		Message:            message,
 		ObservedGeneration: domain.Generation,
 	})
-	if domain.Status.ObservedGeneration != domain.Generation {
-		domain.Status.ObservedGeneration = domain.Generation
-		changed = true
-	}
-	if !changed {
+	domain.Status.ObservedGeneration = domain.Generation
+	if reflect.DeepEqual(before.Status, domain.Status) {
 		return nil
 	}
 	return r.Status().Patch(ctx, domain, client.MergeFrom(before))
@@ -597,10 +594,18 @@ func domainChangedPredicate() predicate.Predicate {
 			oldDomain, oldOK := e.ObjectOld.(*rlarkv1alpha1.Domain)
 			newDomain, newOK := e.ObjectNew.(*rlarkv1alpha1.Domain)
 			return !oldOK || !newOK || oldDomain.Generation != newDomain.Generation ||
+				!sameTenantIdentity(oldDomain, newDomain) ||
 				!reflect.DeepEqual(oldDomain.Finalizers, newDomain.Finalizers) ||
 				!reflect.DeepEqual(oldDomain.DeletionTimestamp, newDomain.DeletionTimestamp)
 		},
 	}
+}
+
+func networkID(domain *rlarkv1alpha1.Domain) string {
+	if domain.Spec.ID != "" {
+		return domain.Spec.ID
+	}
+	return domain.Name
 }
 
 // domainParentRef describes the Domain a DomainPeer must be attributed to.
@@ -655,12 +660,24 @@ func domainsForPeer(_ context.Context, obj client.Object) []reconcile.Request {
 	return requests
 }
 
+// sameTenantIdentity compares the three fields inherited by DomainPeers.
+func sameTenantIdentity(a, b metav1.Object) bool {
+	return a.GetLabels()[tenant.IDLabel] == b.GetLabels()[tenant.IDLabel] &&
+		a.GetAnnotations()[tenant.CreatedByAnnotation] == b.GetAnnotations()[tenant.CreatedByAnnotation] &&
+		a.GetAnnotations()[tenant.CreatedByUsernameAnnotation] == b.GetAnnotations()[tenant.CreatedByUsernameAnnotation]
+}
+
 // setPeerOwnership writes the canonical ownership metadata onto peer and
 // reports whether anything changed. It is idempotent, so it can run on every
 // reconcile.
 func (r *Reconciler) setPeerOwnership(domain *rlarkv1alpha1.Domain, peer *rlarkv1alpha1.DomainPeer) (bool, error) {
-	changed := false
-	if labelValue := utils.ParentLabelValue(domain.Name); peer.Labels[domainPeerLabel] != labelValue {
+	changed := peer.Labels[tenant.IDLabel] != tenant.IDOf(domain) ||
+		peer.Annotations[tenant.CreatedByAnnotation] != domain.Annotations[tenant.CreatedByAnnotation] ||
+		peer.Annotations[tenant.CreatedByUsernameAnnotation] != domain.Annotations[tenant.CreatedByUsernameAnnotation]
+	if changed {
+		tenant.Inherit(domain, peer)
+	}
+	if labelValue := utils.ParentLabelValue(networkID(domain)); peer.Labels[domainPeerLabel] != labelValue {
 		if peer.Labels == nil {
 			peer.Labels = map[string]string{}
 		}
@@ -815,6 +832,7 @@ func (r *Reconciler) writeDomainPeer(
 			existingPeer.Namespace, existingPeer.Name, domainName)
 	}
 
+	oldTenant := existingPeer.Labels[tenant.IDLabel]
 	changed, err := r.setPeerOwnership(domain, &existingPeer)
 	if err != nil {
 		return err
@@ -833,6 +851,10 @@ func (r *Reconciler) writeDomainPeer(
 	if changed {
 		if err := r.Update(ctx, &existingPeer); err != nil {
 			return fmt.Errorf("publish DomainPeer policy: %w", err)
+		}
+		if oldTenant != "" && oldTenant != tenant.IDOf(domain) {
+			logger.Info("corrected DomainPeer tenant ownership", "severity", "warning", "namespace", namespace, "domain", domainName, "previousTenant", oldTenant, "tenant", tenant.IDOf(domain))
+			r.Shell.Warnf(domain, "DomainPeerTenantCorrected", "Updated tenant ownership of DomainPeer %s/%s to match its Domain", namespace, domainName)
 		}
 	}
 	certData, err := cert.LoadData([]byte(existingPeer.Spec.Cert), []byte(existingPeer.Spec.Key))
@@ -904,7 +926,7 @@ func (r *Reconciler) deleteDomainPeers(ctx context.Context, logger logr.Logger, 
 			label != utils.ParentLabelValue(domainName) && label != domainName {
 			continue
 		}
-		if err := r.Delete(ctx, peer); err != nil && client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, peer, client.Preconditions{UID: &peer.UID, ResourceVersion: &peer.ResourceVersion}); err != nil && client.IgnoreNotFound(err) != nil {
 			logger.Error(err, "failed to delete DomainPeer", "namespace", peer.Namespace)
 			return err
 		}
@@ -933,7 +955,7 @@ func (r *Reconciler) cleanupStaleDomainPeers(
 			continue
 		}
 		// Namespace no longer has pods for this domain — delete DomainPeer
-		if err := r.Delete(ctx, peer); err != nil && client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, peer, client.Preconditions{UID: &peer.UID, ResourceVersion: &peer.ResourceVersion}); err != nil && client.IgnoreNotFound(err) != nil {
 			logger.Error(err, "failed to delete stale DomainPeer", "namespace", peer.Namespace)
 			return err
 		}

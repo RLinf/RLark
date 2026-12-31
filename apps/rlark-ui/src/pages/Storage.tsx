@@ -32,6 +32,10 @@ import {
   useColumnFilter,
 } from "../components/shared";
 import { ColumnFilterPopover } from "../components/ColumnFilterPopover";
+import {
+  normalizeStorageClass,
+  resolveStorageClass,
+} from "../utils/storageClass";
 import { formatChinaDateTime } from "../utils/time";
 
 type StorageClassFormState = {
@@ -91,26 +95,12 @@ function storageClassSubmissionError(
   return errorMessage(error.body) || error.message || fallback;
 }
 
-function normalizeStorageClass(raw: any): StorageClass {
-  const name = raw?.name ?? raw?.id ?? "";
-  return {
-    id: raw?.id ?? name,
-    name,
-    namespace: raw?.namespace ?? "default",
-    clusters: Array.isArray(raw?.clusters) ? raw.clusters : [],
-    provider: (raw?.provider ?? "") as StorageProvider,
-    endpoint: raw?.endpoint ?? "",
-    region: raw?.region ?? "",
-    bucket: raw?.bucket ?? "",
-    accessKeyId: raw?.accessKeyId ?? raw?.access_key_id ?? "",
-    pathStyle: Boolean(raw?.pathStyle ?? raw?.path_style),
-    description: raw?.description ?? "",
-    createdAt: raw?.createdAt ?? raw?.created_at ?? "",
-  };
-}
-
 function isMaskedAccessKeyID(value: string): boolean {
   return /^.{2}\*+.{2}$/.test(value);
+}
+
+function storageClassLabel({ name, id }: StorageClass) {
+  return id === name ? name : `${name} (${id})`;
 }
 
 function storageClassToForm(
@@ -159,7 +149,7 @@ export function StorageClassesPage({
   const [editingClass, setEditingClass] = useState<StorageClass | null>(null);
 
   const selected = useMemo(
-    () => realClasses.find((sc) => sc.id === selectedName),
+    () => resolveStorageClass(realClasses, selectedName),
     [realClasses, selectedName],
   );
 
@@ -168,10 +158,7 @@ export function StorageClassesPage({
     setLoading(true);
     try {
       const data = await storageClassesApi.list();
-      const list: StorageClass[] = Object.values(
-        data as Record<string, unknown>,
-      ).map(normalizeStorageClass);
-      setRealClasses(list);
+      setRealClasses(Object.values(data).map(normalizeStorageClass));
     } catch {
       setRealClasses([]);
     } finally {
@@ -190,15 +177,18 @@ export function StorageClassesPage({
 
   useEffect(() => setPage(1), [search, providerFilter, pageSize]);
 
-  const handleDelete = async (id: string, name: string) => {
+  const handleDelete = async (sc: StorageClass) => {
+    const label = storageClassLabel(sc);
     if (
       !confirm(
-        zh ? `确定删除存储类 "${name}" 吗?` : `Delete storage class "${name}"?`,
+        zh
+          ? `确定删除存储类 "${label}" 吗?`
+          : `Delete storage class "${label}"?`,
       )
     )
       return;
     try {
-      await storageClassesApi.remove(id || name);
+      await storageClassesApi.remove(sc.id);
       fetchClasses();
     } catch (e) {
       logger.error("Failed to delete storage class", {
@@ -220,6 +210,7 @@ export function StorageClassesPage({
   const filtered = realClasses.filter((sc) => {
     const query = search.toLowerCase();
     const matchesSearch =
+      sc.id.toLowerCase().includes(query) ||
       sc.name.toLowerCase().includes(query) ||
       sc.provider.toLowerCase().includes(query) ||
       sc.bucket.toLowerCase().includes(query);
@@ -342,13 +333,14 @@ export function StorageClassesPage({
                   <button
                     className="storage-name-cell"
                     onClick={() => onSelect(sc.id)}
-                    aria-label={`${zh ? "查看存储类" : "View storage class"} ${sc.name}`}
+                    aria-label={`${zh ? "查看存储类" : "View storage class"} ${storageClassLabel(sc)}`}
                   >
                     <span>
                       <HardDrive size={16} />
                     </span>
                     <span>
                       <strong>{sc.name}</strong>
+                      {sc.id !== sc.name && <small>{sc.id}</small>}
                     </span>
                   </button>
                 </td>
@@ -368,6 +360,7 @@ export function StorageClassesPage({
                     <button
                       className="icon-button"
                       title={c.files.eyebrow}
+                      aria-label={`${c.files.eyebrow} ${storageClassLabel(sc)}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onBrowseFiles(sc.id);
@@ -378,6 +371,7 @@ export function StorageClassesPage({
                     <button
                       className="icon-button"
                       title={zh ? "编辑存储类" : "Edit storage class"}
+                      aria-label={`${zh ? "编辑存储类" : "Edit storage class"} ${storageClassLabel(sc)}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         setEditingClass(sc);
@@ -387,9 +381,10 @@ export function StorageClassesPage({
                     </button>
                     <button
                       className="icon-button danger"
+                      aria-label={`${zh ? "删除存储类" : "Delete storage class"} ${storageClassLabel(sc)}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleDelete(sc.id, sc.name);
+                        handleDelete(sc);
                       }}
                     >
                       <Trash2 size={14} />
@@ -466,6 +461,7 @@ export function StorageClassDetailPage({
           </span>
           <h2>{storageClass.name}</h2>
           <p>
+            {storageClass.id !== storageClass.name && `${storageClass.id} · `}
             {storageClass.provider} · {storageClass.bucket}
           </p>
           <div className="storage-detail-badges">
@@ -661,8 +657,8 @@ export function StorageClassCreatePage({
     setSubmitting(true);
     setError("");
     try {
-      if (isEdit)
-        await storageClassesApi.update(initialStorageClass!.name, form);
+      if (initialStorageClass)
+        await storageClassesApi.update(initialStorageClass.id, form);
       else await storageClassesApi.create(form);
       onCreated?.();
       onBack();
@@ -970,7 +966,7 @@ export function StorageClassCreatePage({
 
 export function StorageClassFilesPage({
   copy: c,
-  sub,
+  sub: storageRef,
   onBack,
 }: {
   copy: Copy;
@@ -978,7 +974,6 @@ export function StorageClassFilesPage({
   onBack: () => void;
 }) {
   const zh = c === copy.zh;
-  const name = decodeURIComponent(sub);
   const [prefix, setPrefix] = useState("");
   const [objects, setObjects] = useState<any[]>([]);
   const [commonPrefixes, setCommonPrefixes] = useState<string[]>([]);
@@ -991,7 +986,7 @@ export function StorageClassFilesPage({
   const [pageSize, setPageSize] = useState(20);
 
   const fetchFiles = async () => {
-    if (!name) {
+    if (!storageRef) {
       setError(
         zh ? "参数错误：缺少存储类名称" : "Error: missing storage class name",
       );
@@ -1003,7 +998,7 @@ export function StorageClassFilesPage({
       const data = await storageObjectsApi.list<{
         objects?: any[];
         common_prefixes?: string[];
-      }>(name, prefix);
+      }>(storageRef, prefix);
       setObjects(data.objects || []);
       setCommonPrefixes(data.common_prefixes || []);
     } catch (e: any) {
@@ -1017,10 +1012,10 @@ export function StorageClassFilesPage({
 
   useEffect(() => {
     fetchFiles();
-  }, [name, prefix]);
+  }, [storageRef, prefix]);
 
   const handleUpload = async (files: FileList) => {
-    if (!name) return;
+    if (!storageRef) return;
     setUploading(true);
     setError("");
     try {
@@ -1032,7 +1027,7 @@ export function StorageClassFilesPage({
         setUploadProgress(
           `${zh ? "上传中" : "Uploading"}: ${file.name} (${i + 1}/${files.length})`,
         );
-        await storageObjectsApi.upload(name, formData);
+        await storageObjectsApi.upload(storageRef, formData);
       }
       setUploadProgress("");
       fetchFiles();
@@ -1046,7 +1041,7 @@ export function StorageClassFilesPage({
   const handleDownload = async (key: string) => {
     try {
       const data = await storageObjectsApi.download<{ url?: string }>(
-        name,
+        storageRef,
         key,
       );
       if (data.url) {
@@ -1063,7 +1058,7 @@ export function StorageClassFilesPage({
     if (!confirm(zh ? `确定删除文件 "${key}" 吗?` : `Delete file "${key}"?`))
       return;
     try {
-      await storageObjectsApi.remove(name, key);
+      await storageObjectsApi.remove(storageRef, key);
       fetchFiles();
     } catch (e: any) {
       alert(e?.message || (zh ? "删除失败" : "Delete failed"));
@@ -1148,9 +1143,9 @@ export function StorageClassFilesPage({
             <FolderOpen size={13} />
             {c.files.eyebrow}
           </span>
-          <h2>{name || c.files.title}</h2>
+          <h2>{storageRef || c.files.title}</h2>
           <p>
-            {c.files.storageClass}: {name || "—"}
+            {c.files.storageClass}: {storageRef || "—"}
           </p>
           <div className="storage-detail-badges">
             <span>
@@ -1181,7 +1176,7 @@ export function StorageClassFilesPage({
             <HardDrive size={17} />
           </span>
           <small>{zh ? "存储类" : "Storage class"}</small>
-          <strong>{name || "—"}</strong>
+          <strong>{storageRef || "—"}</strong>
         </div>
         <div>
           <span>

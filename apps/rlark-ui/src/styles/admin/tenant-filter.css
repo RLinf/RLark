@@ -1,0 +1,161 @@
+.admin-resource-scope {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  flex: none;
+  padding: 1rem clamp(0.8rem, 2vw, 1.75rem) 0;
+}
+.admin-tenant-filter {
+  position: relative;
+  max-width: 100%;
+}
+.admin-tenant-trigger,
+.admin-tenant-option,
+.admin-tenant-search {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+.admin-tenant-trigger {
+  max-width: 100%;
+  min-height: 2.4rem;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.65rem;
+  background: var(--panel);
+  color: var(--muted);
+  box-shadow: var(--shadow-soft);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.admin-tenant-trigger > svg:first-child {
+  color: var(--blue);
+}
+.admin-tenant-trigger strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.admin-tenant-trigger:is(:hover, [aria-expanded="true"]) {
+  border-color: var(--blue-2);
+}
+.admin-tenant-popover {
+  position: absolute;
+  inset: calc(100% + 0.4rem) auto auto 0;
+  z-index: 32;
+  width: min(21rem, calc(100vw - 3rem));
+  padding: 0.55rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+.admin-tenant-search {
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  padding: 0 0.55rem;
+  color: var(--muted);
+  background: var(--canvas);
+}
+.admin-tenant-search:focus-within {
+  border-color: var(--blue);
+}
+.admin-tenant-filter .admin-tenant-search input {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.1rem;
+  border: 0;
+  padding: 0.35rem 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  outline: 0;
+  box-shadow: none;
+  font: inherit;
+  font-size: 0.8rem;
+}
+.admin-tenant-options {
+  display: grid;
+  gap: 0.15rem;
+  max-height: min(16rem, 45dvh);
+  margin-top: 0.4rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.admin-tenant-option {
+  width: 100%;
+  min-width: 0;
+  justify-content: space-between;
+  padding: 0.5rem 0.6rem;
+  border: 0;
+  border-radius: 0.45rem;
+  color: var(--ink);
+  background: transparent;
+  font: inherit;
+  font-size: 0.8rem;
+  text-align: start;
+  cursor: pointer;
+}
+.admin-tenant-option > span {
+  display: grid;
+  min-width: 0;
+  gap: 0.12rem;
+}
+.admin-tenant-option strong,
+.admin-tenant-option small {
+  overflow-wrap: anywhere;
+}
+.admin-tenant-option small,
+.admin-resource-scope-hint,
+.admin-tenant-options p {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.admin-tenant-options p {
+  padding: 0.35rem 0.55rem;
+  margin: 0;
+}
+.admin-tenant-option:hover,
+.admin-tenant-option:focus-visible {
+  background: var(--canvas);
+}
+.admin-tenant-option[aria-pressed="true"] {
+  color: var(--blue);
+  background: var(--hover);
+}
+.admin-tenant-filter button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+.admin-resource-scope-hint {
+  margin: 0;
+}
+
+.admin-tenant-filter.in-form .admin-tenant-trigger {
+  width: 100%;
+  min-height: 42px;
+  gap: 0.65rem;
+  box-shadow: none;
+}
+.admin-tenant-filter.in-form .admin-tenant-trigger > svg {
+  flex: none;
+}
+.admin-tenant-filter.in-form .admin-tenant-trigger > strong {
+  flex: 1;
+  text-align: start;
+}
+.admin-tenant-filter.in-form .admin-tenant-popover {
+  position: static;
+  width: 100%;
+  margin-top: 6px;
+  box-sizing: border-box;
+  box-shadow: none;
+}
+.admin-tenant-filter.in-form .admin-tenant-options {
+  max-height: min(11rem, 30dvh);
+}

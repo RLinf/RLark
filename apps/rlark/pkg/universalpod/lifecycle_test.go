@@ -18,6 +18,24 @@ func observation(p *api.UniversalPod) api.UniversalPodObservation {
 	return api.UniversalPodObservation{ObjectUID: string(p.UID), ObservedGeneration: p.Generation, ExecutionID: p.Spec.Execution.ID, Version: p.Spec.Execution.Version, ReceivedAt: metav1.Now()}
 }
 
+func TestRunResultCannotBeReplacedAcrossVersions(t *testing.T) {
+	p := validPod()
+	old := observation(p)
+	old.Terminal, old.Phase = true, api.PodPhaseFailed
+	p.Status.Observation = &old
+	p.Generation++
+	p.Spec.Execution.Version++
+	next := observation(p)
+	next.Terminal, next.Phase = true, api.PodPhaseSucceeded
+	if ValidateObservation(p, next) == nil {
+		t.Fatal("accepted conflicting terminal phase")
+	}
+	next.Phase = api.PodPhaseFailed
+	if err := ValidateObservation(p, next); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestObservationIdentityFencing(t *testing.T) {
 	p := validPod()
 	if CurrentObservation(p) || CleanupConfirmed(p) {

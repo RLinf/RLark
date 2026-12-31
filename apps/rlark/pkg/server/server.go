@@ -31,8 +31,6 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 	"github.com/rlinf/rlark/apps/rlark/pkg/server/caches"
 	"github.com/rlinf/rlark/apps/rlark/pkg/server/reverseproxy"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // Server is the main struct for the server application, encapsulating all components and dependencies.
@@ -63,8 +61,10 @@ type Server struct {
 	tls   cert.Data
 	ca    []cert.Data
 
-	dialerFactory         *reverseproxy.DialerFactory
+	dialerFactory *reverseproxy.DialerFactory
+
 	defaultProxyTransport http.RoundTripper
+	clusterProxyTransport http.RoundTripper
 	defaultPeerTransport  http.RoundTripper
 
 	// health scope variables
@@ -91,6 +91,22 @@ func NewServer(config Config) *Server {
 				return nil, fmt.Errorf("get dial for address %s: %w", addr, err)
 			}
 			return dial(ctx, network, address)
+		},
+	}
+	// The general transport may pool connections to a node Agent during
+	// cluster Agent downtime. Node management and Worker reads need a separate
+	// pool so even a reused connection goes through the cluster Agent.
+	s.clusterProxyTransport = &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			agentID, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("parse cluster Agent address: %w", err)
+			}
+			dial, err := s.dialerFactory.GetDialer(ctx, agentID)
+			if err != nil {
+				return nil, fmt.Errorf("resolve cluster Agent tunnel: %w", err)
+			}
+			return dial(ctx, network, agentLocalServerAddress)
 		},
 	}
 	return s
@@ -286,16 +302,8 @@ func (s *Server) initServerData(ctx context.Context) (initErr error) {
 		store := security.NewPostgresKeys(initializationDB.DB)
 		migrationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		initialize := store.Initialize
-		if err := initialize(migrationCtx, func(ctx context.Context) ([]security.Key, error) {
-			secret, err := s.kubeClient.CoreV1().Secrets(s.config.KubeClientConfig.DefaultNamespace()).Get(ctx, common.SSHUserKeySecretName, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return []security.Key{}, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			return security.LegacyKeys(secret)
+		if err := store.Initialize(migrationCtx, func(ctx context.Context, includeDefault bool) (map[string][]security.Key, error) {
+			return security.LoadSSHKeySecrets(ctx, s.kubeClient.CoreV1().Secrets(s.config.KubeClientConfig.DefaultNamespace()), includeDefault)
 		}); err != nil {
 			return fmt.Errorf("initialize core SSH keys: %w", err)
 		}
@@ -307,6 +315,8 @@ func (s *Server) initServerData(ctx context.Context) (initErr error) {
 		if err := s.dbClient.VerifyMigrations(ctx); err != nil {
 			return err
 		}
+	} else {
+		s.securityKeys = security.NewSecretKeys(s.kubeClient.CoreV1().Secrets(s.config.KubeClientConfig.DefaultNamespace()))
 	}
 
 	return nil

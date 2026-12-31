@@ -92,16 +92,16 @@ func managementAPIRBAC(cfg *types.DeployConfig) []rbacv1.PolicyRule {
 }
 
 func dbConfigVolume() ([]corev1.Volume, []corev1.VolumeMount) {
-	return databaseConfigVolume("rlark-core-db", constants.DBConfigPath)
+	return databaseConfigVolume("db-config", "rlark-core-db", constants.DBConfigPath)
 }
 
 func readinessProbe(port int32) *corev1.Probe {
 	return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/readyz", Port: intstr.FromInt32(port)}}, PeriodSeconds: 5, TimeoutSeconds: 3, FailureThreshold: 3}
 }
 
-func databaseConfigVolume(secret, path string) ([]corev1.Volume, []corev1.VolumeMount) {
+func databaseConfigVolume(name, secret, path string) ([]corev1.Volume, []corev1.VolumeMount) {
 	return []corev1.Volume{{
-			Name: "db-config",
+			Name: name,
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName:  secret,
@@ -110,7 +110,7 @@ func databaseConfigVolume(secret, path string) ([]corev1.Volume, []corev1.Volume
 			},
 		}},
 		[]corev1.VolumeMount{{
-			Name:      "db-config",
+			Name:      name,
 			MountPath: path,
 			SubPath:   "db.yaml",
 			ReadOnly:  true,
@@ -511,15 +511,24 @@ var components = []types.Component{
 		ProbeFn: func(cfg *types.DeployConfig) (*corev1.Probe, *corev1.Probe) { return nil, readinessProbe(8090) },
 		ArgsFn: func(cfg *types.DeployConfig) []string {
 			args := []string{"--addr=:8090", "--server-address=" + serverAddress(cfg)}
+			for _, endpoint := range cfg.GatewayClusterAccessEndpoints {
+				args = append(args, "--cluster-access-endpoints="+endpoint)
+			}
+			if n := cfg.TenantNetwork; n != nil {
+				args = append(args, "--tenant-domain-writer="+n.Database.User, "--tenant-domain-pool-cidr="+n.PoolCIDR)
+			}
 			if cfg.DB != nil {
 				args = append(args, "--application-db-config="+constants.GatewayDBConfigPath, "--application-db-migration-config=/etc/rlark/gateway-db-owner.yaml", "--core-security", "--core-archive", "--storage-managed")
+			}
+			if cfg.NodeAllocationDB != nil && cfg.Postgresql != nil && cfg.Postgresql.Enabled {
+				args = append(args, "--node-allocation-reader="+cfg.NodeAllocationDB.User)
 			}
 			return append(args, commonArgs(cfg)...)
 		},
 		VolumeFn: func(cfg *types.DeployConfig) ([]corev1.Volume, []corev1.VolumeMount) {
 			vols, mounts := managementAPIVolume(cfg)
 			if cfg.DB != nil {
-				dv, dm := databaseConfigVolume("rlark-gateway-db", constants.GatewayDBConfigPath)
+				dv, dm := databaseConfigVolume("db-config", "rlark-gateway-db", constants.GatewayDBConfigPath)
 				vols = append(vols, dv...)
 				mounts = append(mounts, dm...)
 				vols = append(vols, corev1.Volume{Name: "db-owner", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "rlark-gateway-db-migration"}}})
@@ -581,8 +590,14 @@ var components = []types.Component{
 				"--server-address=" + serverAddress(cfg),
 				"--leader-election=" + leaderElectFlag(cfg, constants.ComponentControllerManager),
 			}
+			if n := cfg.TenantNetwork; n != nil {
+				args = append(args, "--tenant-domain-db-config="+constants.TenantDomainDBConfigPath, "--global-domain-cidr="+n.PlatformCIDR)
+			}
 			if cfg.DB != nil {
 				args = append(args, "--db-config="+constants.DBConfigPath, "--storage-managed")
+			}
+			if cfg.NodeAllocationDB != nil {
+				args = append(args, "--node-allocation-db-config="+constants.NodeAllocationDBConfigPath)
 			}
 			return append(args, commonArgs(cfg)...)
 		},
@@ -590,6 +605,16 @@ var components = []types.Component{
 			vols, mounts := managementAPIVolume(cfg)
 			if cfg.DB != nil {
 				dv, dm := dbConfigVolume()
+				vols = append(vols, dv...)
+				mounts = append(mounts, dm...)
+			}
+			if cfg.NodeAllocationDB != nil {
+				dv, dm := databaseConfigVolume("node-allocation-db", constants.NodeAllocationDBSecret, constants.NodeAllocationDBConfigPath)
+				vols = append(vols, dv...)
+				mounts = append(mounts, dm...)
+			}
+			if cfg.TenantNetwork != nil {
+				dv, dm := databaseConfigVolume("tenant-domain-db", constants.TenantDomainDBSecret, constants.TenantDomainDBConfigPath)
 				vols = append(vols, dv...)
 				mounts = append(mounts, dm...)
 			}
@@ -1043,6 +1068,9 @@ func ComponentsForPlane(cfg *types.DeployConfig) []types.Component {
 			continue
 		}
 		resolved := *c
+		if resolved.Name == constants.ComponentControllerManager && cfg.NodeAllocationDB != nil {
+			resolved.Dependencies = append(append([]string(nil), resolved.Dependencies...), constants.ComponentGateway)
+		}
 		if resolved.Name == constants.ComponentKCP && cfg.Kubernetes != nil && !etcdConfigured(cfg) {
 			resolved.WorkloadKind = "StatefulSet"
 			// Update HealthCheckFn so it looks up StatefulSet instead of default Deployment.

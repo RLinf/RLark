@@ -42,7 +42,7 @@
   color: var(--muted);
 }
 
-.cert-form input {
+.cert-form input:not([type="checkbox"]):not([type="radio"]) {
   padding: 10px 14px;
   border: 1px solid var(--line-strong);
   border-radius: 10px;
@@ -51,7 +51,7 @@
   transition: border-color 0.15s;
 }
 
-.cert-form input:focus {
+.cert-form input:not([type="checkbox"]):not([type="radio"]):focus {
   border-color: var(--blue);
 }
 

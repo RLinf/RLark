@@ -252,7 +252,7 @@
   color: #667489;
 }
 
-.worker-table-actions .worker-terminal-icon {
+.worker-table-actions .worker-terminal-icon:enabled {
   color: var(--blue);
   background: #f1f5ff;
   border-color: #d9e2ff;

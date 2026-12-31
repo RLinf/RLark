@@ -21,6 +21,12 @@ func CurrentObservation(pod *api.UniversalPod) bool {
 		o.Version == pod.Spec.Execution.Version && o.ObservedGeneration == pod.Generation
 }
 
+// TerminalRun identifies durable results independently of desired version.
+func TerminalRun(pod *api.UniversalPod) bool {
+	o := pod.Status.Observation
+	return o != nil && o.ObjectUID == string(pod.UID) && o.ExecutionID == pod.Spec.Execution.ID && o.Terminal
+}
+
 func CleanupConfirmed(pod *api.UniversalPod) bool {
 	return pod != nil && pod.Spec.Execution.Stopped && CurrentObservation(pod) &&
 		pod.Status.Observation.Absent && len(pod.Status.Observation.Members) == 0
@@ -83,7 +89,7 @@ func ValidateTransition(current, next *api.UniversalPod) error {
 	if n.Version != c.Version+1 {
 		return fmt.Errorf("desired-state changes require the next execution version")
 	}
-	if CurrentObservation(current) && current.Status.Observation.Terminal && !n.Stopped {
+	if TerminalRun(current) && !n.Stopped {
 		return fmt.Errorf("terminal execution requires cleanup and an explicit new run")
 	}
 	return nil
@@ -107,8 +113,11 @@ func ValidateObservation(pod *api.UniversalPod, observation api.UniversalPodObse
 		}
 		seen[m.ID] = true
 	}
-	if CurrentObservation(pod) && pod.Status.Observation.Terminal && !pod.Spec.Execution.Stopped && !observation.Terminal {
-		return fmt.Errorf("terminal run evidence cannot be forgotten")
+	if TerminalRun(pod) && !pod.Spec.Execution.Stopped {
+		previous := pod.Status.Observation
+		if !observation.Terminal || observation.Phase != previous.Phase || !reflect.DeepEqual(observation.Members, previous.Members) {
+			return fmt.Errorf("terminal run evidence cannot be replaced")
+		}
 	}
 	return nil
 }

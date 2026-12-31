@@ -1,5 +1,36 @@
 # 部署指南
 
+## 可选的集群直连（预览）
+
+平台管理员可按集群为 Pod 日志和 WebTerminal 配置直连。例如，在采用 OpenYurt 的环境中，先确认目标集群采用 Kubernetes 统一管理，且 Gateway 能访问目标 Kubernetes API。请先核对[服务访问的适用范围](user-guide/clusters-nodes.md)。
+
+### 准备访问权限
+
+Gateway 默认使用 Relay。对于 Kubernetes ClusterAgent 集群，先配置 Gateway 应用数据库。[直连地址策略](reference/configuration.md) 默认为 `*`，包括私网地址。如需限制目标，请在 `rlarkadm` 管理面部署配置顶层设置 `gateway-cluster-access-endpoints: ["api.example.com:6443=192.0.2.10"]`，将示例替换为实际地址。所有 Gateway 副本使用相同策略。限制出站流量，控制台使用 HTTPS。
+
+**凭证明文存储在应用数据库中。** 限制凭证表和备份的访问权限。使用独立身份，在业务命名空间内授予 `pods` 和 `pods/log` 的 `get` 权限，以及 `pods/exec` 的 `create` 权限。确保落位信息可信，禁止不受信主体在校验与访问之间替换 Pod。
+
+准备一份完整的 kubeconfig，要求单一上下文，以及静态令牌或内嵌客户端证书和私钥。默认通过 `certificate-authority-data` 验证服务端证书。没有可信 CA 时，可用 `insecure-skip-tls-verify: true` 代替 CA 数据。此时仍要求 HTTPS，但 Gateway 无法核实服务端身份，冒充服务端的一方可能收到令牌。要恢复验证，请更换凭证，提供 CA 并移除跳过校验的字段。
+
+### 配置并验证直连
+
+1. 在管理后台打开**集群列表**，进入目标集群的**服务访问 → 数据面服务访问方式**。核对集群名称和标有**当前方式**的卡片。
+2. 点击**配置凭证**，上传或粘贴 kubeconfig（最大 1 MiB），点击**保存凭证**。首次保存后仍使用标准访问。
+3. 等待 Agent 上报至少一个受管 Pod，再点击**测试连接**。测试检查已上报业务命名空间的访问权限，不执行容器命令，也不切换模式。测试结果只对应页面显示的配置版本。
+4. 确认所有 Gateway 副本都支持日志和终端直连后，点击**启用直连**。确认**直连访问**标为**当前方式**。在该集群选一个有权限的运行中 Worker，刷新实时 Pod 日志并新开 WebTerminal，分别确认能读取输出、执行命令。
+
+### 切回标准访问与排查
+
+更换凭证或切换模式可能中断现有会话。**切回标准访问**保留凭证。**删除配置**会移除保存的凭证并恢复标准访问。删除集群前请先删除访问配置，并在目标集群单独吊销凭证。轮换凭证时点击**更换凭证**，保存后重新测试并核对当前方式。
+
+测试或启用时遇到 `409`，请刷新页面，确认配置版本未变且目标集群已有受管 Pod 上报，再重试。已选用直连的请求失败时不会自动改走中继，详见 [API 参考](api/reference.md)。
+
+手动测试会重新解析地址。DNS 换址后，新的日志和终端请求仍可能使用旧 IP，持续访问时也最多复用 10 分钟。切换期间建议保持新旧地址均可用。已建立的连接不会自动迁移，失败操作不会自动重放。收到 `400` 时检查 kubeconfig 和地址规则：没有 `*` 时，至少要有一个符合要求的匹配 IP，Gateway 才会查询 DNS。
+
+访问配置的本地查询最多用时 10 秒，目标地址解析和所有命名空间的权限检查共用 20 秒，最终核验和保存另有 10 秒。收到 `422` 时检查目标集群凭证和权限；`502` 时检查目标网络、DNS 和 API 响应速度；`503` 时检查管理 API 和应用数据库。
+
+配置绑定 Cluster UID，同名重建的集群默认使用 Relay。Gateway 首次确认旧实例消失后，至少间隔 24 小时再次确认才删除旧配置及凭证。离线或摘除不会清理配置。配置变更需要成功写入 `cluster_access_changes` 审计表，变更失败时请检查数据库权限。Gateway 的 `/metrics` 提供 `rlark_gateway_cluster_access_operations_total`、`rlark_gateway_cluster_access_duration_seconds` 和 `rlark_gateway_cluster_access_sessions`，终端耗时指准备时间，不表示命令执行完成。
+
 ## 1. 部署架构
 
 rlark 支持三种部署方式，适用于不同场景：
@@ -30,6 +61,7 @@ Helm Chart 是 `rlarkadm` 的替代方案，适合已经使用 Helm 管理集群
 
 以下控制面命令均需 `/secure/control-plane-values.yaml`，其中提供[配置参考](reference/configuration.md)规定的四个
 PostgreSQL 连接；复制并编辑 [Helm values 示例](../examples/control-plane-values.yaml)，使用 `chmod 600` 保护该文件。
+按租户节点分配调度还需要示例中的专用读账号，授权流程见[升级指南](admin-guide/upgrade.md)。
 核心/Gateway 镜像必须是配套支持启动数据库初始化和 `--storage-managed` 的构建；不含这些能力的旧发布
 镜像无法初始化或运行此部署。自动化 Docker/Raw 控制面安装器不受支持，手工开发示例不是正式存储部署路径。
 
@@ -360,6 +392,12 @@ volumes:
   pg-data:
 ```
 
+对于 NodeOnly 的 Docker 主机数据面 Agent，控制台会生成可复制的 Docker Compose 样例
+（`compose.yaml`、`agent.yaml`），以容器方式运行 `/usr/local/bin/agent`，不依赖 systemd，
+支持状态持久化、仅本机回环健康／指标端口和可选的只读 Docker 版本探针。参见
+[Docker 容器部署样例](admin-guide/node-service-access.md)，其中也包含
+仅用于开发实验的 DinD 模拟节点说明。
+
 ## 5. 组件配置
 
 ### 5.1 Server
@@ -459,12 +497,8 @@ rlark 支持跨数据面集群的声明式 Addon 管理。Addon 定义在 addon 
 ```
 pkg/addons/catalog/
 ├── embodied-runtime-device-plugin/
-│   ├── addon.yaml          # Addon 元数据（名称、版本、描述、可配置参数）
-│   └── manifests/
-│       ├── daemonset.yaml  # 含模板值的 K8s DaemonSet
-│       ├── configmap-template.yaml  # ConfigMap 模板（camera/ROS 控制器配置）
-│       ├── headless-services.yaml   # Camera/ROS 控制器的 Headless Service
-│       └── rbac.yaml       # ClusterRole + ClusterRoleBinding
+│   ├── addon.yaml          # 元数据、renderer 与参数到 values 的映射
+│   └── values.yaml         # 唯一 chart 的原生默认配置
 ├── csi-driver-rclone/
 │   ├── addon.yaml          # Addon 元数据（名称、版本、类别：storage）
 │   └── manifests/
@@ -489,6 +523,7 @@ pkg/addons/catalog/
 | `deviceCount` | 每个节点暴露的设备数量 | `"1"` |
 | `robots` | 所有节点共用的全局机器人 YAML 配置 | `""` |
 | `macvlans` | 所有节点共用的全局 MacVlan YAML 配置 | `""` |
+| `hostMacvlans` | 宿主 macvlan YAML 配置；非空时自动部署 webhook 和开启插件 hostPID | `""` |
 | `nodeOverrides` | 以节点名为键的节点级 YAML 覆盖配置 | `""` |
 | `image` | 设备插件容器镜像 | `rlinf/embodied-runtime:v0.1.0-b4b4d6f8` |
 | `rendererImage` | 节点级配置渲染 initContainer 镜像（yq） | `yq:4.53.2` |
@@ -530,7 +565,13 @@ RClone CSI 驱动支持通过 RClone 动态配置远程存储（S3、GCS、Azure
 | `cpuLimit` | Fluent Bit CPU 限额 | `200m` |
 | `memoryLimit` | Fluent Bit 内存限额 | `256Mi` |
 
-使用 SLS 时，`endpoint` 填写 `<project>.<endpoint>:<port>`（公网端口 `10012`，私网端口 `10011`），`project` 填写 SLS Project，`logstore` 作为 Kafka topic，并提供具有 SLS 写权限的 AccessKey。DaemonSet 采集 Pod stdout/stderr，并附加 `cluster_id`、`job`、`task`、`pod`、`namespace` 等标签。
+使用 SLS 时，`endpoint` 填写 `<project>.<endpoint>:<port>`（公网端口 `10012`，私网端口 `10011`），`project` 填写 SLS Project，`logstore` 作为 Kafka topic，并提供具有 SLS 写权限的 AccessKey。
+
+内置 Fluent Bit 采集 `rlark-system`、`ns-default` 和 `ns-te-*` 中 Pod 的标准输出和标准错误。仅当 Agent 提供 Job 名和 Task 名、Task UID 一致且命名空间与租户 ID 匹配时，才向 SLS 发送租户工作负载日志。采集器自身的标准输出不会重复打印工作负载日志。
+
+要查询[任务历史日志](user-guide/jobs.md)，请在 SLS 中为 JSON 子字段 `content.tenant`、`content.job`、`content.task`、`content.pod` 和 `content.container` 开启索引和统计分析。各数据面均需升级集群 Agent 并重新应用 Fluent Bit 插件。确认 DaemonSet 已完成滚动更新，新建任务在停止前能查到已索引的日志和 Worker 列表。缺少统计分析列会导致 Worker 列表查询失败。直接读取 Pod 日志不会回填 SLS，已删除的 Pod 无法找回未采集的日志。
+
+内置 Embodied Runtime Addon 复用 `apps/embodied-runtime/charts/embodied-runtime` 中唯一的 chart，由 Agent 用 Helm SDK 离线渲染、apply 和清理，不创建 Helm release。全局或节点覆盖的 `host_macvlans` 非空时自动启用网络初始化。更新 Agent/Gateway/UI 以获取内嵌 chart 和设备编辑器。无需手写 initContainer，不需要设备 Environment 或 CRD 变更。
 
 ### 6.2 安装 Addon
 
@@ -678,7 +719,12 @@ kubernetes:
 
 根据[配置参考](reference/configuration.md)及[迁移流程](admin-guide/upgrade.md)提供四个连接并配置所有者/运行账号授权。
 
+使用 `--application-db-config` 指定 Gateway 应用库，分别配置控制面核心数据库。Gateway 在提供 HTTP 服务之前初始化应用库中的租户存储。启动失败和运行期数据库中断的排查与恢复步骤见[租户生命周期运维](admin-guide/tenant-operations.md)。
+
+Gateway 在提供服务前初始化租户表和保留租户。启用租户系统前请按[租户资源升级流程](admin-guide/upgrade.md)准备数据库角色、检查存量卷，并安排各组件的切换顺序。
+
 ## 11. 监控与运维
+
 
 ### 11.1 Prometheus 指标
 

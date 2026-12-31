@@ -29,14 +29,24 @@ ambiguous names across namespaces. Count and page use one repeatable-read transa
 as observations change. Sorting appends namespace/name/UID tie breakers. Tags aggregate the full authorized set.
 Only declared filter paths and order fields are supported; arbitrary JSON paths are not a stable API.
 
-Restoration reads the latest saved Job and creates a Job with the same name synchronously.
+Explicit Job deletion marks the authorized latest row with `deleted_at` after checking its UID and
+revision. The update compares the saved JSON again to prevent a concurrent write from changing the
+target. Synchronization preserves the mark for that UID and clears it for a new instance. The
+management API's `deletionTimestamp` also occurs during automatic archival and does not set this mark.
+Instance history remains available. Active cleanup and snapshot deletion are separate writes. If the
+second fails, the caller can refresh and delete the remaining snapshot without restoring the Job.
+
+Restoration reads the latest Job in the delegated scope and matches its UID and content revision against the
+caller's approved snapshot. Gateway owns creator authorization. The Job builder uses the creator annotations from that same in-memory observation. A stale approval returns
+a conflict before the Kubernetes create. For a full Job PUT, Gateway checks the replacement spec against
+the snapshot tenant’s scheduling grants and sends it as `replacementSpec` for creation. Start and PATCH
+omit this field and use the saved spec for both authorization and creation.
 Unknown saved desired fields and owner-referenced Jobs are rejected, not silently stripped/adopted. User custom
-metadata plus display-name/job-type survive; runtime metadata, status, finalizers and internal resource IDs do not.
+metadata, display-name/job-type and the creator annotations survive; runtime metadata, status, finalizers and internal resource IDs do not.
 Task-template delivery names and Node Drain requests are cleared because they belong to the prior execution.
 Management placement selectors use shared `nodemetadata` validation. Native Pod placement constraints
-remain unchanged. The Kubernetes Job client calls shared `nodeplacement.ValidateJob` before creating the target,
-using the same current-state preflight as Gateway Job writes; final candidate resolution belongs to the Job controller.
-Placement rejections preserve conflict semantics, while dependency errors retain their error chains. Internal metadata
+remain unchanged. Restore creates a suspended Job; Gateway checks current placement against the final
+spec when resuming it. Final candidate resolution belongs to the Job controller. Internal metadata
 includes reserved-domain subdomains and `skip-sync`; the public metadata contract is in the
 [API reference](../../docs/api/reference.md).
 The tenant comes from the source. The management API assigns a fresh target UID.

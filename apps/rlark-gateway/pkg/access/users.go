@@ -5,23 +5,35 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
-	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
-// User is the existing public Gateway identity view.
+// User is the Gateway identity view. With a tenancy store, memberships come
+// from that store and TenantIDs cannot grant access.
 type User struct {
 	ID          string   `json:"id"`
 	Username    string   `json:"username"`
 	DisplayName string   `json:"displayName"`
 	Role        string   `json:"role"`
 	TenantIDs   []string `json:"tenantIDs"`
+	// UsernameChangedAt applies to both global and tenant-local renames.
+	UsernameChangedAt *time.Time `json:"-"`
+	// Disabled prevents sign-in and invalidates existing sessions. Providers
+	// may also reject a disabled subject with ErrInvalidCredentials.
+	Disabled bool `json:"-"`
+	// MustChangePassword marks a user who must change a temporary password
+	// before using the platform. Never serialized to clients directly.
+	MustChangePassword bool `json:"-"`
 }
 
-// UserProvider supplies the identities used by the HTTP authentication layer.
+// UserProvider is the built-in identity source contract. Deployments extend the
+// Gateway through UserSystemProvider instead; this interface remains so the
+// Secret- and database-backed sources can keep their implementation.
 type UserProvider interface {
 	List(context.Context) ([]User, error)
 	Get(context.Context, string) (*User, error)
@@ -49,8 +61,8 @@ func (p secretUserProvider) users(ctx context.Context) ([]authenticatedUser, err
 		return nil, err
 	}
 	return []authenticatedUser{
-		{User: User{ID: "admin", Username: "admin", DisplayName: "Administrator", Role: "admin", TenantIDs: []string{tenant.DefaultID}}, password: strings.TrimSpace(string(secret.Data[common.UIAuthAdminPasswordKey]))},
-		{User: User{ID: "user", Username: "user", DisplayName: "User", Role: "user", TenantIDs: []string{tenant.DefaultID}}, password: strings.TrimSpace(string(secret.Data[common.UIAuthUserPasswordKey]))},
+		{User: User{ID: tenant.ReservedAdminUserID, Username: "admin", DisplayName: "Administrator", Role: "admin", TenantIDs: []string{}}, password: strings.TrimSpace(string(secret.Data[common.UIAuthAdminPasswordKey]))},
+		{User: User{ID: tenant.ReservedUserUserID, Username: "user", DisplayName: "User", Role: "user", TenantIDs: []string{tenant.DefaultID}}, password: strings.TrimSpace(string(secret.Data[common.UIAuthUserPasswordKey]))},
 	}, nil
 }
 
@@ -91,6 +103,21 @@ func (p secretUserProvider) Authenticate(ctx context.Context, username, password
 		}
 	}
 	return nil, ErrInvalidCredentials
+}
+
+// AuthenticateInTenant preserves qualified login for the built-in default workspace.
+func (p secretUserProvider) AuthenticateInTenant(ctx context.Context, username, qualifier, password string) (*User, string, error) {
+	if qualifier != tenant.DefaultID && qualifier != "Default" {
+		return nil, "", ErrInvalidCredentials
+	}
+	u, err := p.Authenticate(ctx, username, password)
+	if err != nil {
+		return nil, "", err
+	}
+	if u.Role == "admin" {
+		return nil, "", ErrInvalidCredentials
+	}
+	return u, tenant.DefaultID, nil
 }
 
 // LoadSigningKey reads and copies the startup JWT key from the UI auth Secret.

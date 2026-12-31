@@ -123,8 +123,11 @@ func TestPostgreSQLBootstrapAccountIsolation(t *testing.T) {
 	admin := open(adminURL)
 	t.Cleanup(func() { _ = admin.Close() })
 	cfg := databaseTestConfig()
+	reader := *cfg.GatewayDB
+	reader.User = "reader"
+	cfg.NodeAllocationDB = &reader
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
-	for _, c := range []*types.DBConfig{cfg.DB, cfg.DBMigration, cfg.GatewayDB, cfg.GatewayDBMigration} {
+	for _, c := range []*types.DBConfig{cfg.DB, cfg.DBMigration, cfg.GatewayDB, cfg.GatewayDBMigration, cfg.NodeAllocationDB} {
 		c.Database += "_" + suffix
 		c.User += "_" + suffix
 		c.Password = "test:p@ss'word\\" + suffix
@@ -137,7 +140,7 @@ func TestPostgreSQLBootstrapAccountIsolation(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		for _, c := range []*types.DBConfig{cfg.DB, cfg.DBMigration, cfg.GatewayDB, cfg.GatewayDBMigration} {
+		for _, c := range []*types.DBConfig{cfg.DB, cfg.DBMigration, cfg.GatewayDB, cfg.GatewayDBMigration, cfg.NodeAllocationDB} {
 			if _, err := admin.ExecContext(cleanupCtx, `DROP ROLE IF EXISTS "`+c.User+`"`); err != nil {
 				t.Error(err)
 			}
@@ -178,6 +181,26 @@ func TestPostgreSQLBootstrapAccountIsolation(t *testing.T) {
 		}
 		cfg.DB.Port = port
 	}
+	projection, err := coredb.Open(connectionConfig(cfg.NodeAllocationDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = projection.Close() }()
+	var readOnly string
+	if err := projection.QueryRowContext(ctx, "SHOW transaction_read_only").Scan(&readOnly); err != nil || readOnly != "on" {
+		t.Fatalf("reader mode=%q: %v", readOnly, err)
+	}
+	gatewayOwner, err := coredb.Open(connectionConfig(cfg.GatewayDBMigration))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gatewayOwner.Close() }()
+	if _, err := gatewayOwner.ExecContext(ctx, "CREATE TABLE private_data(id int)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projection.ExecContext(ctx, "SELECT * FROM private_data"); err == nil {
+		t.Fatal("reader inherited default table grants")
+	}
 	owner, err := coredb.Open(connectionConfig(cfg.DBMigration))
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +220,7 @@ func TestPostgreSQLBootstrapAccountIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := security.NewPostgresKeys(owner.DB).Initialize(ctx, func(context.Context) ([]security.Key, error) { return []security.Key{}, nil }); err != nil {
+	if err := security.NewPostgresKeys(owner.DB).Initialize(ctx, func(context.Context, bool) (map[string][]security.Key, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
 	runtime, err := coredb.Open(connectionConfig(cfg.DB))
@@ -208,7 +231,7 @@ func TestPostgreSQLBootstrapAccountIsolation(t *testing.T) {
 	if err := runtime.VerifyMigrations(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := security.NewPostgresKeys(runtime.DB).List(ctx, ""); err != nil {
+	if _, err := security.NewPostgresKeys(runtime.DB).ListPublicKeys(ctx, "default", "", 10, 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runtime.ExecContext(ctx, "CREATE TABLE forbidden_runtime_ddl(id integer)"); err == nil {
@@ -243,5 +266,85 @@ func TestPostgreSQLBootstrapAccountIsolation(t *testing.T) {
 	}
 	if err := runtime.VerifyMigrations(ctx); err != nil {
 		t.Fatal("recovery requires no runtime DDL:", err)
+	}
+}
+
+func TestAllocationReaderDeployment(t *testing.T) {
+	for _, mode := range []string{"legacy", "external", "managed"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := databaseTestConfig()
+			reader := *cfg.GatewayDB
+			reader.User, reader.Password = "allocation_reader", "test-reader-only"
+			if mode != "legacy" {
+				cfg.NodeAllocationDB = &reader
+			}
+			if mode == "managed" {
+				cfg.Postgresql = &types.PostgresqlConfig{Enabled: true, User: "bootstrap", Password: "bootstrap-test-only"}
+			}
+			positions := map[string]int{}
+			for i, c := range ComponentsForPlane(cfg) {
+				positions[c.Name] = i
+				if c.Name != constants.ComponentControllerManager && c.Name != constants.ComponentServer && c.Name != constants.ComponentGateway {
+					continue
+				}
+				pod := Deployment(cfg, &c).Spec.Template.Spec
+				ctr := pod.Containers[0]
+				want := c.Name == constants.ComponentControllerManager && mode != "legacy"
+				args := strings.Join(ctr.Args, " ")
+				if strings.Contains(args, "--node-allocation-db-config="+constants.NodeAllocationDBConfigPath) != want || strings.Contains(args, reader.Password) {
+					t.Fatalf("wrong allocation arguments on %s", c.Name)
+				}
+				if strings.Contains(args, "--node-allocation-reader="+reader.User) != (mode == "managed" && c.Name == constants.ComponentGateway) {
+					t.Errorf("incorrect grant configuration on %s", c.Name)
+				}
+				var mounted, secret bool
+				for _, v := range pod.Volumes {
+					if v.Secret != nil && v.Secret.SecretName == constants.NodeAllocationDBSecret {
+						secret = v.Name == "node-allocation-db" && *v.Secret.DefaultMode == 0400
+					}
+				}
+				for _, v := range ctr.VolumeMounts {
+					if v.Name == "node-allocation-db" {
+						mounted = v.ReadOnly && v.SubPath == "db.yaml" && v.MountPath == constants.NodeAllocationDBConfigPath
+					}
+				}
+				if mounted != want || secret != want {
+					t.Errorf("reader mount mismatch on %s", c.Name)
+				}
+			}
+			if mode != "legacy" && positions[constants.ComponentControllerManager] <= positions[constants.ComponentGateway] {
+				t.Fatal("controller scheduled before Gateway")
+			}
+		})
+	}
+}
+
+func TestAllocationReaderChart(t *testing.T) {
+	if strings.Contains(renderChart(t), "node-allocation") {
+		t.Fatal("legacy values enabled allocation scheduling")
+	}
+	reader := "--set=nodeAllocationDB.host=postgresql,nodeAllocationDB.port=5432,nodeAllocationDB.database=rlark_gateway,nodeAllocationDB.user=reader,nodeAllocationDB.password=reader-test-only"
+	external := renderChart(t, reader)
+	for _, want := range []string{"--node-allocation-db-config=" + constants.NodeAllocationDBConfigPath, "secretName: " + constants.NodeAllocationDBSecret, "mountPath: " + constants.NodeAllocationDBConfigPath} {
+		if strings.Count(external, want) != 1 {
+			t.Fatalf("expected one occurrence of %q", want)
+		}
+	}
+	if strings.Contains(external, "--node-allocation-reader=") {
+		t.Fatal("external database grants belong to its administrator")
+	}
+	managed := renderChart(t, reader, "--set", "postgresql.enabled=true,postgresql.user=bootstrap,postgresql.password=bootstrap-test-only")
+	cfg := databaseTestConfig()
+	r := *cfg.GatewayDB
+	r.User, r.Password = "reader", "reader-test-only"
+	cfg.NodeAllocationDB = &r
+	sql, err := PostgreSQLBootstrapSQL(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range append(strings.Split(strings.TrimSpace(sql), "\n"), "--node-allocation-reader=reader") {
+		if !strings.Contains(managed, line) {
+			t.Fatalf("chart missing %s", strings.Split(line, " PASSWORD ")[0])
+		}
 	}
 }

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/rlinf/rlark/api/kubeclients/clientset/versioned"
 	api "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/archiveapi"
 	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
 	"github.com/rlinf/rlark/apps/rlark/pkg/nodeplacement"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
@@ -25,27 +27,34 @@ type kubeJobs struct{ client versioned.Interface }
 
 func NewJobClient(c versioned.Interface) JobClient { return kubeJobs{c} }
 func (c kubeJobs) Create(ctx context.Context, job *api.Job) (*api.Job, error) {
-	if err := nodeplacement.ValidateJob(ctx, c.client, job); err != nil {
-		var placement *nodeplacement.JobPlacementError
-		if errors.As(err, &placement) {
-			return nil, fmt.Errorf("restore placement: %w: %w", ErrConflict, err)
+	if !job.Spec.Suspended {
+		if err := nodeplacement.ValidateJob(ctx, c.client, job); err != nil {
+			var placement *nodeplacement.JobPlacementError
+			if errors.As(err, &placement) {
+				return nil, fmt.Errorf("restore placement: %w: %w", ErrConflict, err)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	return c.client.RlinfV1alpha1().Jobs().Create(ctx, job, metav1.CreateOptions{})
 }
 
 // RestoreJob synchronously recreates a Job from its latest saved state. It does
 // not record an operation, adopt an existing target, or retry external effects.
-func (s *Postgres) RestoreJob(ctx context.Context, scope Scope, name string, jobs JobClient) (*api.Job, error) {
-	if len(validation.IsDNS1123Subdomain(name)) > 0 {
+func (s *Postgres) RestoreJob(ctx context.Context, req archiveapi.RestoreRequest, name string, jobs JobClient) (*api.Job, error) {
+	if len(validation.IsDNS1123Subdomain(name)) > 0 || req.SourceUID == "" || req.SourceRevision == "" {
 		return nil, ErrInvalid
 	}
-	source, err := s.Get(ctx, Lookup{Scope: scope, Ref: Ref{Kind: "jobs", Name: name}})
+	source, err := s.Get(ctx, Lookup{Scope: req.Scope, Ref: Ref{Kind: "jobs", Name: name}})
 	if err != nil {
 		return nil, err
 	}
-	job, err := buildJob(source, name)
+	// Build from this same in-memory snapshot. A concurrent archive update
+	// cannot substitute new placement or a different Job after this check.
+	if source.Ref.UID != req.SourceUID || source.Revision != req.SourceRevision {
+		return nil, ErrConflict
+	}
+	job, err := buildJob(source, name, req.ReplacementSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -53,7 +62,7 @@ func (s *Postgres) RestoreJob(ctx context.Context, scope Scope, name string, job
 }
 
 // buildJob copies workload intent without replaying runtime identity or status.
-func buildJob(source *Snapshot, name string) (*api.Job, error) {
+func buildJob(source *Snapshot, name string, replacement *api.JobSpec) (*api.Job, error) {
 	var archived api.Job
 	if err := json.Unmarshal(source.Object, &archived); err != nil {
 		return nil, fmt.Errorf("decode saved Job: %w", err)
@@ -71,6 +80,9 @@ func buildJob(source *Snapshot, name string) (*api.Job, error) {
 	}
 	if len(archived.OwnerReferences) > 0 {
 		return nil, fmt.Errorf("owned Jobs require parent restoration: %w", ErrConflict)
+	}
+	if replacement != nil {
+		archived.Spec = *replacement.DeepCopy()
 	}
 	if len(archived.Spec.Tasks) == 0 {
 		return nil, ErrInvalid
@@ -97,12 +109,18 @@ func buildJob(source *Snapshot, name string) (*api.Job, error) {
 		}
 	}
 	for key, value := range archived.Annotations {
-		if !systemMetadata(key) {
+		if key == tenant.CreatedByAnnotation || key == tenant.CreatedByUsernameAnnotation || !systemMetadata(key) {
 			annotations[key] = value
 		}
 	}
+	if original := archived.Annotations[api.JobOriginalCreatedAtAnnotation]; original != "" {
+		annotations[api.JobOriginalCreatedAtAnnotation] = original
+	} else if !archived.CreationTimestamp.IsZero() {
+		annotations[api.JobOriginalCreatedAtAnnotation] = archived.CreationTimestamp.UTC().Format(time.RFC3339)
+	}
 	job := &api.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations}, Spec: archived.Spec}
-	job.Spec.Suspended = false
+	// Restore the template without dispatching it before the caller's write.
+	job.Spec.Suspended = true
 	return job, nil
 }
 

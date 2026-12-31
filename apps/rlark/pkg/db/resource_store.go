@@ -23,7 +23,27 @@ import (
 var ErrNotFound = errors.New("resource not found")
 
 // ListOptions controls list query behavior including filtering, sorting, and pagination.
-type ListOptions = resourcequery.ListOptions
+type ListOptions struct {
+	// Namespace filters by namespace (empty means all).
+	Namespace string
+	// FieldSelector filters by raw JSONB fields, e.g. "status.phase=Running".
+	FieldSelector []FieldSelector
+	// LabelSelector filters by raw JSONB labels, e.g. "tenant=acme".
+	LabelSelector []LabelSelector
+	// TagSelector filters Job spec.tags by key/value pairs.
+	TagSelector []TagSelector
+	// Visibility restricts the result to objects that are either labelled with
+	// one of LabelValues or named in Names. It exists because a label selector
+	// cannot express the disjunction "labelled X or listed by name" that shared
+	// resource visibility requires. Nil means no visibility restriction.
+	Visibility *VisibilitySelector
+	// OrderBy specifies sorting, e.g. "created_at", "name", "created_at desc".
+	OrderBy []string
+	// Limit limits the number of results (0 means no limit).
+	Limit int
+	// Offset skips the first N results.
+	Offset int
+}
 
 // FieldSelector represents a JSONB field filter.
 type FieldSelector = resourcequery.FieldSelector
@@ -33,6 +53,19 @@ type LabelSelector = resourcequery.LabelSelector
 
 // TagSelector represents a Job spec.tags key/value filter.
 type TagSelector = resourcequery.TagSelector
+
+// VisibilitySelector restricts a list to the objects a caller may see: those
+// owned through the label LabelKey with one of LabelValues, plus those named in
+// Names. Ownership and explicit names are ORed, because a resource may be shared
+// with a tenant without transferring ownership.
+type VisibilitySelector struct {
+	// LabelKey is the JSONB label holding ownership, e.g. rlark.io/tenant-id.
+	LabelKey string
+	// LabelValues are the owner values that make an object visible.
+	LabelValues []string
+	// Names are object names that are visible regardless of ownership.
+	Names []string
+}
 
 // ListResult holds the result of a list query. Limit, Offset and HasMore echo
 // the applied pagination window so that the archive path reports the same
@@ -123,6 +156,10 @@ func (q *ResourceStore) List(ctx context.Context, opts ListOptions) (*ListResult
 
 	// Tag selectors: values of the same key are ORed; different keys are ANDed.
 	baseQuery = applyTagSelectors(baseQuery, opts.TagSelector)
+
+	// Visibility restriction is applied before the count so that total and the
+	// paging counters describe the rows the caller is allowed to see.
+	baseQuery = applyVisibilitySelector(baseQuery, q.tableAlias, opts.Visibility)
 
 	// Count total before pagination
 	total, err := baseQuery.Count(ctx)
@@ -390,6 +427,34 @@ func applyTagSelectors(query *bun.SelectQuery, selectors []TagSelector) *bun.Sel
 		)
 	}
 	return query
+}
+
+// applyVisibilitySelector restricts the query to objects that are either owned
+// through the visibility label or named explicitly. The two conditions are ORed
+// and grouped so that a preceding AND predicate is not narrowed away.
+//
+// The ownership expression normalizes a missing or empty label to the default
+// tenant, matching labelColumnExpr, so that an object stored before tenant
+// labelling is still visible to the default tenant.
+func applyVisibilitySelector(query *bun.SelectQuery, alias string, visibility *VisibilitySelector) *bun.SelectQuery {
+	if visibility == nil || (len(visibility.LabelValues) == 0 && len(visibility.Names) == 0) {
+		return query
+	}
+
+	labelExpr, labelArgs := labelColumnExpr(alias, visibility.LabelKey)
+	labelValues := visibility.LabelValues
+	names := visibility.Names
+
+	return query.WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+		if len(names) == 0 {
+			return q.Where(labelExpr+" = ANY(?)", append(labelArgs, pgdialect.Array(labelValues))...)
+		}
+		if len(labelValues) == 0 {
+			return q.Where(alias+".name = ANY(?)", pgdialect.Array(names))
+		}
+		q = q.Where(labelExpr+" = ANY(?)", append(labelArgs, pgdialect.Array(labelValues))...)
+		return q.WhereOr(alias+".name = ANY(?)", pgdialect.Array(names))
+	})
 }
 
 // scanResultsToItems extracts Raw fields from a pointer to a slice of ResourceModel types.

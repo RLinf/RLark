@@ -18,6 +18,28 @@ import (
 	kubetesting "k8s.io/client-go/testing"
 )
 
+func TestRestoreKeepsOriginalJobCreationTime(t *testing.T) {
+	const original = "2026-12-01T08:00:00Z"
+	source := &Snapshot{Tenant: "a", Object: json.RawMessage(`{"metadata":{"creationTimestamp":"2026-12-01T08:00:00Z"},"spec":{"tasks":[{"name":"worker"}]}}`)}
+	for i := 0; i < 2; i++ {
+		job, err := buildJob(source, "saved", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := job.Annotations[api.JobOriginalCreatedAtAnnotation]; got != original || !job.CreationTimestamp.IsZero() {
+			t.Fatalf("restore %d: original=%q, instance creationTimestamp=%v", i+1, got, job.CreationTimestamp)
+		}
+		// Simulate the new instance's server-assigned time in the next snapshot.
+		if err := job.CreationTimestamp.UnmarshalQueryParameter("2026-12-24T08:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+		source.Object, err = json.Marshal(job)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestRestoreClientValidatesCurrentPlacementBeforeCreate(t *testing.T) {
 	for _, reason := range []string{"eligible", "nomatch", "tenant", "nocluster", "ambiguous", "offline", "cordoned", "draining", "delisted", "unschedulable", "unsupported", "native", "cluster-outage", "node-outage"} {
 		t.Run(reason, func(t *testing.T) {
@@ -103,15 +125,60 @@ func TestRestoreClientValidatesCurrentPlacementBeforeCreate(t *testing.T) {
 	}
 }
 
-func TestRestoreMetadataOwnershipAndUnknownIntent(t *testing.T) {
-	job := api.Job{ObjectMeta: metav1.ObjectMeta{Name: "source", Annotations: map[string]string{"rlark.io/display-name": "Training", "rlark.io/resource-id": "old-id", "custom": "keep"}, Labels: map[string]string{"rlark.io/job-type": "RL"}}, Spec: api.JobSpec{Tasks: []api.JobTaskTemplate{{Name: "worker", TaskSpec: api.TaskSpec{DownstreamName: "old-workload", DrainRequests: []api.TaskDrainRequest{{OperationID: "old-drain"}}}}}, Suspended: true}}
-	raw, _ := json.Marshal(job)
-	source := &Snapshot{Tenant: "a", Object: raw}
-	result, err := buildJob(source, "target")
+func TestStoppedSnapshotRestoresSuspended(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		saved := api.Job{Spec: api.JobSpec{Suspended: suspended, Tasks: []api.JobTaskTemplate{{Name: "worker"}}}, Status: api.JobStatus{Phase: api.JobPhaseStopped}}
+		raw, err := json.Marshal(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := buildJob(&Snapshot{Tenant: "a", Object: raw}, "saved", nil)
+		if err != nil || !job.Spec.Suspended {
+			t.Fatalf("source suspended=%t: got %v, %v", suspended, job, err)
+		}
+	}
+}
+
+func TestRestoreUsesReplacementSpecWithoutChangingSourceIdentity(t *testing.T) {
+	source := &Snapshot{Tenant: "a", Object: json.RawMessage(`{"metadata":{"name":"saved","uid":"old","resourceVersion":"9","finalizers":["old"]},"spec":{"domain":"deleted","tags":[{"key":"old","values":["tag"]}],"tasks":[{"name":"previous","placement":{"nodeSelector":{"pool":"deleted"}}}]}}`)}
+	replacement := &api.JobSpec{Domain: "available", Tasks: []api.JobTaskTemplate{{Name: "worker", TaskSpec: api.TaskSpec{
+		Placement:      api.TaskPlacementSpec{NodeSelector: map[string]string{"pool": "online"}},
+		DownstreamName: "previous-delivery", DrainRequests: []api.TaskDrainRequest{{OperationID: "old-drain"}},
+	}}}}
+	original := replacement.DeepCopy()
+	job, err := buildJob(source, "saved", replacement)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Spec.Suspended || result.Annotations["rlark.io/resource-id"] != "" || result.Annotations["rlark.io/display-name"] != "Training" || result.Labels["rlark.io/job-type"] != "RL" || result.Name != "target" {
+	want := original.DeepCopy()
+	want.Suspended = true
+	want.Tasks[0].DownstreamName, want.Tasks[0].DrainRequests = "", nil
+	if !reflect.DeepEqual(job.Spec, *want) || !reflect.DeepEqual(replacement, original) {
+		t.Fatalf("restored spec=%+v, replacement after build=%+v", job.Spec, replacement)
+	}
+	if job.Name != "saved" || job.Labels[tenant.IDLabel] != "a" || job.UID != "" || job.ResourceVersion != "" || len(job.Finalizers) != 0 {
+		t.Fatalf("unexpected restored identity: %+v", job.ObjectMeta)
+	}
+	replacement.Tasks[0].Placement.NodeSelector = map[string]string{"invalid key": "value"}
+	if _, err := buildJob(source, "saved", replacement); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid replacement selector: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestRestoreMetadataOwnershipAndUnknownIntent(t *testing.T) {
+	job := api.Job{ObjectMeta: metav1.ObjectMeta{Name: "source", Annotations: map[string]string{"rlark.io/display-name": "Training", "rlark.io/resource-id": "old-id", "custom": "keep"}, Labels: map[string]string{"rlark.io/job-type": "RL"}}, Spec: api.JobSpec{Tasks: []api.JobTaskTemplate{{Name: "worker", TaskSpec: api.TaskSpec{DownstreamName: "old-workload", DrainRequests: []api.TaskDrainRequest{{OperationID: "old-drain"}}}}}, Suspended: true}}
+	tenant.SetIdentity(&job, "a", "subject-1", "alice")
+	job.Labels[tenant.CreatedByAnnotation] = "foreign-label"
+	raw, _ := json.Marshal(job)
+	source := &Snapshot{Tenant: "a", Object: raw}
+	result, err := buildJob(source, "target", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Annotations[tenant.CreatedByAnnotation] != "subject-1" || result.Annotations[tenant.CreatedByUsernameAnnotation] != "alice" || result.Labels[tenant.CreatedByAnnotation] != "" {
+		t.Fatalf("restored creator metadata: labels=%v annotations=%v", result.Labels, result.Annotations)
+	}
+	if !result.Spec.Suspended || result.Annotations["rlark.io/resource-id"] != "" || result.Annotations["rlark.io/display-name"] != "Training" || result.Labels["rlark.io/job-type"] != "RL" || result.Name != "target" {
 		t.Fatalf("unsafe metadata: %#v", result)
 	}
 	if result.Spec.Tasks[0].DownstreamName != "" || len(result.Spec.Tasks[0].DrainRequests) != 0 {
@@ -119,11 +186,11 @@ func TestRestoreMetadataOwnershipAndUnknownIntent(t *testing.T) {
 	}
 	job.OwnerReferences = []metav1.OwnerReference{{UID: "parent"}}
 	source.Object, _ = json.Marshal(job)
-	if _, err := buildJob(source, "target"); !errors.Is(err, ErrConflict) {
+	if _, err := buildJob(source, "target", nil); !errors.Is(err, ErrConflict) {
 		t.Fatal("owned Job adopted")
 	}
 	source.Object = json.RawMessage(`{"spec":{"unknownDesiredField":true,"tasks":[{"name":"worker"}]}}`)
-	if _, err := buildJob(source, "target"); !errors.Is(err, ErrInvalid) {
+	if _, err := buildJob(source, "target", nil); !errors.Is(err, ErrInvalid) {
 		t.Fatal("unknown desired field silently lost")
 	}
 }
@@ -139,7 +206,7 @@ func TestRestorePreservesPlacementIntentAndRejectsInvalidSelectors(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := buildJob(&Snapshot{Tenant: "a", Object: raw}, "target")
+	restored, err := buildJob(&Snapshot{Tenant: "a", Object: raw}, "target", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +219,7 @@ func TestRestorePreservesPlacementIntentAndRejectsInvalidSelectors(t *testing.T)
 		}
 		job.Spec.Tasks[0].Placement.NodeSelector = invalid
 		raw, _ = json.Marshal(job)
-		if _, err := buildJob(&Snapshot{Tenant: "a", Object: raw}, "target"); !errors.Is(err, ErrInvalid) {
+		if _, err := buildJob(&Snapshot{Tenant: "a", Object: raw}, "target", nil); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("invalid selector accepted: %v", err)
 		}
 	}
@@ -166,7 +233,7 @@ func TestRestoreDoesNotReplayReservedSubdomainsOrSyncSwitch(t *testing.T) {
 	}
 	job := api.Job{ObjectMeta: metav1.ObjectMeta{Labels: metadata, Annotations: metadata}, Spec: api.JobSpec{Tasks: []api.JobTaskTemplate{{Name: "worker"}}}}
 	raw, _ := json.Marshal(job)
-	restored, err := buildJob(&Snapshot{Tenant: "a", Object: raw}, "target")
+	restored, err := buildJob(&Snapshot{Tenant: "a", Object: raw}, "target", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

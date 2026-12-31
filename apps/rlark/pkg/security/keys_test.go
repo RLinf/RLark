@@ -33,7 +33,7 @@ func TestLegacyKeysPreserveDatesAndRejectAmbiguity(t *testing.T) {
 	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(created)}, Data: map[string][]byte{"alice": []byte(k1 + " comment\n\n" + k2)}}
 	original := s.DeepCopy()
 	keys, err := LegacyKeys(s)
-	if err != nil || len(keys) != 2 || keys[0].PublicKey != k1+" comment" || keys[1].Index != 1 || !keys[0].AddedAt.Equal(created) {
+	if err != nil || len(keys) != 2 || keys[0].PublicKey != k1+" comment" || keys[1].ID != "alice-1" || !keys[0].CreatedAt.Equal(created) {
 		t.Fatalf("legacy import: %v %v", keys, err)
 	}
 	if !reflect.DeepEqual(original, s) {
@@ -41,7 +41,7 @@ func TestLegacyKeysPreserveDatesAndRejectAmbiguity(t *testing.T) {
 	}
 	s.Annotations = map[string]string{"rlark.io/ssh-key-added-at.alice": `["2026-02-01T00:00:00Z","2026-03-01T00:00:00Z"]`}
 	keys, err = LegacyKeys(s)
-	if err != nil || keys[0].AddedAt.Month() != time.February {
+	if err != nil || keys[0].CreatedAt.Month() != time.February {
 		t.Fatal("timestamp lost")
 	}
 	for _, raw := range []string{`["2026-02-01T00:00:00Z"]`, `["bad","2026-03-01T00:00:00Z"]`, `null`, `{`} {

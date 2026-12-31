@@ -87,6 +87,7 @@ func claimedExecutionTask(phase rlarkv1alpha1.TaskPhase) *rlarkv1alpha1.Task {
 func TestKubernetesExecutionCoordinatorEvaluatesAllBuiltinWorkloads(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 	local := executionFakeBuilder(scheme).Build()
 	execution, err := newTestKubernetesExecutionCoordinator(local, "rlark:test")
@@ -125,6 +126,7 @@ func TestKubernetesExecutionCoordinatorEvaluatesAllBuiltinWorkloads(t *testing.T
 func TestKubernetesExecutionCoordinatorRegistersProviderCapabilities(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 	execution, err := newTestKubernetesExecutionCoordinator(executionFakeBuilder(scheme).Build(), "rlark:test")
 	if err != nil {
@@ -144,6 +146,7 @@ func TestKubernetesExecutionCoordinatorRegistersProviderCapabilities(t *testing.
 func TestKubernetesExecutionCoordinatorAssemblesEnvironmentBinder(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 	execution, err := newTestKubernetesExecutionCoordinator(executionFakeBuilder(scheme).Build(), "rlark:test")
 	if err != nil {
@@ -160,6 +163,7 @@ func TestKubernetesExecutionCoordinatorAssemblesEnvironmentBinder(t *testing.T) 
 func TestKubernetesExecutionCoordinatorBindsSSHEnvironment(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 	execution, err := newTestKubernetesExecutionCoordinator(executionFakeBuilder(scheme).Build(), "rlark:test")
 	if err != nil {
@@ -205,6 +209,7 @@ func TestKubernetesExecutionCoordinatorBindsSSHEnvironment(t *testing.T) {
 func TestKubernetesExecutionCoordinatorRejectsUnknownEnvironment(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 	execution, err := newTestKubernetesExecutionCoordinator(executionFakeBuilder(scheme).Build(), "rlark:test")
 	if err != nil {
@@ -247,6 +252,7 @@ func TestKubernetesExecutionCoordinatorUsesConfiguredTensorBoardImage(t *testing
 	t.Setenv(tensorBoardImageEnv, "registry.example/tensorboard:v1")
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 	config := KubernetesExecutionConfigFromEnvironment("rlark:test")
 	config.RestartableInitContainers = true
@@ -402,6 +408,7 @@ func TestKubernetesHostDoesNotClaimUnregisteredWorkloadCombination(t *testing.T)
 func TestProductionCoordinatorIsSoleWorkloadWriter(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 	_ = rlarkv1alpha1.AddToScheme(scheme)
 	task := claimedExecutionTask(rlarkv1alpha1.TaskPhasePending)
@@ -2001,7 +2008,7 @@ func (*emitTriggerScope) End(observability.Result)    {}
 // can resolve a Kubernetes object's own Events the same way it does in
 // production.
 func executionFakeBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
-	return fake.NewClientBuilder().WithScheme(scheme).WithIndex(&corev1.Event{}, "involvedObject.uid", func(object client.Object) []string {
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(testPlacementObjects(tenant.DefaultID)...).WithIndex(&corev1.Event{}, "involvedObject.uid", func(object client.Object) []string {
 		return []string{string(object.(*corev1.Event).InvolvedObject.UID)}
 	})
 }

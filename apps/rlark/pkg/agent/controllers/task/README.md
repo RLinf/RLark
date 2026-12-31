@@ -29,9 +29,11 @@ Trusted images and the resolved native-sidecar capability are fixed at Agent sta
 
 ### Observation scope
 
-The factory constructs observers with a trusted `KubernetesObservationScope`: one Runtime ID, one local workload namespace, and one management Task namespace. The scope is not a tenant identity and cannot be supplied by remote Adapter metadata. Production uses the default `kubernetes` Runtime and the `rlark-system` workload namespace; full multi-Runtime execution and per-tenant placement are separate assembly concerns.
+The production Kubernetes assembly resolves each Task to the local namespace for its management tenant ID. A claim freezes that tenant for suspension and deletion. The Runtime and Ray Adapter use the same placement for workload roots, Services, SSH Secrets and supervisor ConfigMaps. Creation waits for a verified namespace. Identity-only cleanup checks the namespace ownership record and never creates a missing namespace. An existing or ambiguous Task object in the old shared namespace blocks execution and claim release until the operator completes the [maintenance procedure](../../../../docs/admin-guide/upgrade.md).
 
-Distinct observation factories use separate namespace-scoped caches and Runtime checks. LIST/WATCH requests are namespace-scoped, and root, Pod, owner, and management Task reads cannot cross the configured boundary. Cluster-wide Node and Pod reporting caches are separate and remain cluster-scoped.
+The Agent projects `rlark.io/management-job-name` onto the Pod template from the Job controller reference when the Task's Job UID label, parent UID and parent name agree. A template-supplied value is discarded. Missing or conflicting ownership metadata leaves the Pod without a Job attribution for [historical log collection](../../../../docs/deployment.md).
+
+The production observer watches tenant-labelled roots and Pods across namespaces, with independent caches per Runtime and management namespace. Before accepting evidence it checks the owning management Task UID, the tenant’s canonical namespace and the namespace ownership record. A fixed-namespace assembly can restrict its cache to that namespace. Pod and Node reporting use their own caches.
 
 Before constructing any observer, the factory resolves all root and dependency mappings and profiles, then performs `SelfSubjectAccessReview` for root `get/list/watch`, Pod `get/list/watch` when requested, and intermediary `get`, under a shared 30-second deadline. Intermediaries are read directly and are not added to the cache. The observer does not grant or generate RBAC and never requests root `/status` writes; operators must supply the corresponding Role or ClusterRole plus permission to create self-access reviews, which Kubernetes default basic-user authorization normally provides. Sources are built before any runnable is added to the manager.
 
@@ -73,7 +75,11 @@ Deployment, StatefulSet, and BatchJob are carrier choices within the single Ray 
 
 ### BatchJob completion and TTL
 
-Kubernetes owns TTL deletion of the native Job and dependent Pods; Task-owned helper resources remain until Task cleanup. Parameter defaults, retention, and log-access guidance are in the [Jobs guide](../../../../docs/user-guide/jobs.md).
+Kubernetes owns TTL deletion of the native Job and dependent Pods; Task-owned helper resources remain until Task cleanup. The carrier is `rlinf.io/kubernetes-batchjob/v1`. The Ray Kubernetes Adapter resolves `parameters.ttlSecondsAfterFinished`: omitting it sets 3600 seconds on the native Job, an explicit non-negative value overrides that default, `0` permits immediate cleanup, and a negative value fails compilation with `InvalidArgument` before any object is applied.
+
+The TTL clock starts only when the native Job reports its `Complete=True` or `Failed=True` terminal condition, not when an individual Pod exits. A Pod that exits while a sidecar keeps running therefore delays both completion and cleanup.
+
+How users observe retention and export logs is in the [Jobs guide](../../../../docs/user-guide/jobs.md#completing-and-retaining-ephemeral-tasks).
 
 `kubernetesLifecycle.BeforeReconcile` returns `LifecycleWait` for a BatchJob Task in `Succeeded` or `Failed` with `status.observedGeneration == metadata.generation`, before Runtime preparation or execution. `fastCandidate` uses the same predicate and routes terminal Tasks through Host, preserving the reported result after native TTL deletion or Agent restart. Host deletion/suspension and Node Drain cleanup retain their precedence. Explicit Job restart creates a new Task UID; the Runtime-neutral Host has no BatchJob-specific terminal handling.
 

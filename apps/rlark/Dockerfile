@@ -2,13 +2,19 @@
 ARG GO_BASE_IMAGE=golang:1.26-alpine
 ARG RUNTIME_BASE_IMAGE=ubuntu:22.04
 FROM ${GO_BASE_IMAGE} AS builder
+# Go module resolution settings. Override GOPROXY/GOSUMDB for restricted networks.
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
 WORKDIR /src
 COPY api/go.mod api/go.sum ./api/
 COPY sdks/execution-go/go.mod sdks/execution-go/go.sum ./sdks/execution-go/
+COPY apps/embodied-runtime/charts/go.mod ./apps/embodied-runtime/charts/
 COPY apps/rlark/go.mod apps/rlark/go.sum ./apps/rlark/
 RUN --mount=type=cache,target=/go/pkg/mod go mod download -C apps/rlark
 COPY api/ ./api/
 COPY sdks/execution-go/ ./sdks/execution-go/
+COPY apps/embodied-runtime/charts/ ./apps/embodied-runtime/charts/
 COPY apps/rlark/ ./apps/rlark/
 
 # -- Version injection -----------------------------------------------------

@@ -5,7 +5,12 @@ namespace: rlark-system
 nameOverride: ""
 fullnameOverride: ""
 
+nodeOverrides: {}
+rendererImage: yq:4.53.2
+
 devicePlugin:
+  # Optional compatibility name for an existing ConfigMap.
+  configMapName: ""
   image: rlinf/embodied-runtime:v0.1.0
   imagePullPolicy: Always
   priorityClassName: system-cluster-critical
@@ -15,17 +20,9 @@ devicePlugin:
       operator: Exists
       effect: NoSchedule
 
-# Mutating webhook that auto-injects the `devinit` init container into pods
-# requesting the rlinf.io/device resource, so operators no longer add it by
-# hand. Only meaningful alongside config.hostMacvlans: the webhook is a no-op
-# (injects nothing) when host_macvlans is empty, and the device plugin skips
-# starting it in that case. When enabled, the chart renders a Service exposing
-# the webhook port and a MutatingWebhookConfiguration (empty caBundle — the
-# device plugin auto-generates the CA and patches it in on startup).
-#
-# MutatingWebhookConfiguration and Service names are derived from the release
-# (see _helpers.tpl); the device plugin is told the same names via CLI flags
-# so its caBundle sync targets the object this chart created.
+# Opt-in: requires global hostMacvlans or nodeOverrides.*.host_macvlans.
+# The built-in Addon uses these chart defaults without enabling the webhook.
+# When enabled, all plugin Pods serve admission, even without local host_macvlans.
 webhook:
   enabled: false
   # Port the webhook listens on (containerPort + Service port). Default 9443.
@@ -46,7 +43,7 @@ webhook:
   # name is empty, the CA lives in memory and is regenerated each start (the
   # caBundle is re-synced on every startup).
   caSecret:
-    name: ""
+    name: embodied-runtime-device-plugin-webhook-ca
     namespace: ""
   # devinitImage overrides the injected init container image. The devinit
   # binary is mounted from the host (/opt/rlinf/bin/devinit) via Allocate, so
@@ -100,6 +97,9 @@ config:
   # - host_nic: eno1
   #   name: macvlan0
   #   ip: 172.16.0.0/24
+  #   # Optional inclusive bounds; specify both or neither.
+  #   # ip_start: 172.16.0.100
+  #   # ip_end: 172.16.0.149
   #   # gateway: 172.16.0.1
 
   camera:

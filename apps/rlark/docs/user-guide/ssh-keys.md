@@ -1,85 +1,62 @@
 # SSH Keys
 
-Use this guide to register a public key for RLark SSH bastion authentication and, optionally, select it when creating a Job.
+Use this guide to manage personal public keys in the current tenant for RLark SSH bastion authentication and, optionally, select it when creating a Job.
 
 > **Screenshot note:** Screenshots are from an example environment. Resource names and data are illustrative; your environment will differ.
 
-![SSH Key Management](../images/ui/ssh-key-ui.png)
+![SSH Key Management](../images/ui/ssh-key-ui-en.png)
 
-## Task 1: Add a Public Key
+## Add a personal key
 
-1. Generate a dedicated key pair for RLark. Never upload the private key.
-2. Open **SSH Keys** in the platform console and choose **Add Key**.
-3. Enter the SSH username. It must match the username used in the SSH command.
-4. Paste one OpenSSH public key, such as `ssh-ed25519` or `ssh-rsa`.
-5. Choose **Add** and confirm that the key appears in the list.
+1. Open **SSH Keys** in the platform console. **My SSH Keys** shows the keys attached to your account in the selected tenant. Select the **key name** column heading to filter the list by name.
+2. Choose **Add Key**, enter a device name such as `Work laptop`, and paste one OpenSSH **public** key. Your private key stays on your machine.
+3. Save the key. You can add several devices and rename each key. Names are unique within your account. A public key can be registered only once per tenant.
 
-RLark validates the public-key format and requires both the SSH username and public key content to be globally unique. The form shows an inline error before upload when either value already exists. The page also shows the configured jump host command when the Server SSH address is available.
+After deleting a key, you can register it again if it remains unused in the tenant. If a key is missing during a rolling upgrade, refresh the list after the upgrade. Gateway hides keys with incompatible configuration from the list and Job picker. A missing entry does not confirm deletion or revocation. If registration conflicts, the Gateway checks for matching key material without disclosing another member’s records. A match means you need a different key pair, even if you change the device name or key comment. If the console cannot confirm a match, check both your device names and the tenant’s existing registrations.
 
-Core-backed keys use stable IDs for deletion; the UI also supports Secret-backed deployments. Deleting a key
-affects subsequent bastion authentication, not existing connections or public keys already injected into
-workloads. Core storage outages do not fall back to old keys. See [security API contracts](../api/reference.md)
-and the [migration guide](../admin-guide/upgrade.md).
+Only the owner manages a personal key. In the administration console, open **SSH Keys** and select a tenant by name or ID to view its public keys. The operator view omits authentication times and source IPs. Renaming a device leaves its bastion login unchanged. See the [migration guide](../admin-guide/upgrade.md) for historical registrations.
 
-The connect command and every listed public key provide a copy button. On success the button briefly turns into a green check, matching the other copy buttons in the console; no success feedback is shown when the copy fails. When the console is served over HTTP (a non-secure context) the browser does not expose the async clipboard API, so copying automatically falls back to a compatible path and does not require switching to HTTPS.
+## Give a Worker SSH access
 
-## Task 2: Select a Key for a Job
+1. Create a Job and open **Common Config**. Turn on **Enable SSH access**.
+2. Only your registered keys in this tenant are available. Enabling SSH for a new Job selects them by default. Clear any devices that do not need access.
+3. When copying your own Job, only previously selected keys still registered to you are preselected. A copy of someone else’s Job or one with an unknown creator starts with no selections, even when you enable SSH. Select your own keys explicitly.
+4. Review the selected keys in the YAML preview and submit the Job.
 
-1. Open **Jobs** and start creating a Job.
-2. In **Common Config**, choose an uploaded key under **SSH Public Key Injection**.
-3. Review the YAML preview and confirm that every applicable Task template contains this Environment declaration:
-
-   ```yaml
-   environments:
-     - type: rlinf.io/ssh
-       version: v1
-       parameters:
-         authorizedKeys:
-           - ssh-ed25519 AAAA...
-   ```
-4. Submit the Job.
-
-Each selected public key is written into the applicable Task template's `rlinf.io/ssh/v1` Environment. Registering or changing a record on the SSH Keys page alone does not modify existing Jobs or Tasks. Job details display multiple configured keys in a scrollable list.
-
-Because a Job stores raw public keys rather than a reference to the key record, a key can outlive its owner record. Job details label such a key `User deleted` instead of a user name, with a tooltip explaining that the owner record was removed from SSH Key Management while the key stays injected in running Pods. Cloning, editing, or edit-and-restarting a Job drops those keys from the draft, because the selection list cannot render or deselect a key that has no owner record; the form reports how many keys were removed so you can add a replacement before submitting.
+Selecting or removing keys in **My SSH Keys** does not edit an existing task. When you open an existing Job for editing, its saved keys are shown. Deleted keys cannot be selected for new Jobs or copies. The form refreshes your keys when you return to the window. The Gateway checks new grants on submission. A directory read error is displayed separately.
 
 For built-in Ray-on-Kubernetes workloads, the Agent stores the Task's selected public key in a Task-incarnation-owned Secret, mounts its `authorized_key` item read-only at `/var/run/rlark/ssh/authorized_key` in each main container, and starts `rlark-tools sshd` as an optional supervised service. The mount does not use `subPath`, and `sshd` reopens the file for every authentication attempt. An empty file disables workload key authentication. An SSH service failure can make the Pod unreachable over SSH, but does not stop the Task. This automatic service lifecycle does not apply to Docker, Raw, or arbitrary custom workload implementations.
 
-The Job Controller sets the SSH port to 2222 for all Tasks. The frontend-generated SSH command forwards through the node sshd on port 2222 to reach the target Pod.
+## Connect through the bastion
 
-## Task 3: Connect Through the Bastion
+1. Open the running Worker in **Job details** and copy its SSH command. The copy button is available when an active personal key is present in the Worker’s SSH environment and the jump host and port are configured.
+2. Run the command from a machine where your SSH client can use the corresponding private key. If both your laptop key and your desktop key were selected, both machines use the same command. No key name is required.
+3. The bastion verifies the key presented by the client. For each new channel it checks that the key is still valid, verifies the Worker instance and tenant, and applies the current login policy for that key. The Worker independently checks its injected public keys. The command uses the Worker’s SSH port (22 or 2222).
 
-After an administrator configures the Server SSH endpoint, use the command displayed by the console or copy the Worker-specific command from Job or Node details. A typical Worker command is:
+Use the console-provided `account:<account-id>@<tenant-id>`. The SSH Keys page offers a command template with `RLARK_WORKER` as the target Pod name. Prefer the command in Job details for the Worker’s actual port. The copy buttons also work on HTTP through the console’s clipboard fallback.
 
-```bash
-ssh -J <bastion-host>:<port> root@<worker-name> -p 2222
-```
+If the Cluster Agent is reconnecting, the bastion briefly waits for its tunnel before opening the Worker connection. If you see `Target connection unavailable`, check that the Worker is still running and retry after the tunnel recovers. An interrupted SSH session needs a new connection.
 
-The outer SSH username must match the username attached to the registered key. The target container must provide its SSH service and accept the selected key.
-
-!!! warning "No Pod-level authorization"
-    The current SSH server authenticates a username and registered public key, but it does not implement authorization that limits that user to particular Pods. Treat bastion access as trusted-user access; do not describe key registration as granting access to selected Pods only.
-
-## Task 4: Delete or Rotate a Key
+## Delete or rotate a key
 
 1. Add the replacement public key and select it in the Job configuration.
 2. Verify access with the replacement private key.
 3. Delete the old key from **SSH Keys**.
 4. Ensure existing Jobs/Tasks have been updated or replaced so their workload SSH configuration no longer contains the old key.
 
-Deleting a registered key prevents subsequent bastion authentication with that username/key pair. It does not edit an existing Job or Task whose SSH Environment already contains the old key. Rotate workload access by replacing or clearing `parameters.authorizedKeys`. The projected file update is eventually consistent with kubelet propagation; revocation is not guaranteed to be instantaneous.
+Deleting a personal key blocks new bastion authentication and new channels with that key. When an account or membership is disabled, policy updates can lag. The bastion uses the last applied policy until it receives the update. Open channels may continue running. These operations leave existing Jobs and Tasks unchanged. To rotate Worker access, replace or clear `parameters.authorizedKeys` and allow time for kubelet to propagate the projected file.
 
 ## Security Notes
 
-- Key records are keyed by the entered SSH username, not isolated by the current console session.
+- Collaborators register their own public keys. Use separate private keys for people who need independent revocation.
 - Anyone holding a matching private key can authenticate as that SSH username.
 - Never upload or place private keys in Job YAML, scripts, or environment variables.
 - Do not copy `/var/run/rlark/ssh/authorized_key` into a durable file or configure the SSH service to cache its resolved path or an open file descriptor; doing so prevents rotation and revocation from taking effect.
 - Verify the bastion host-key fingerprint before first use and rotate keys regularly.
 
 !!! warning "Current security boundaries"
-    RLark does not currently document a durable SSH authentication/connection audit-log location; do not rely on the platform as the system of record for SSH audits. Put the bastion behind external centralized logging and retention controls. Built-in SSO/OIDC integration is not available, so production deployments should enforce identity and access policy through an external SSO/OIDC-aware access proxy or bastion. SSH key records and bastion authorization are not tenant- or Pod-scoped; use separate deployments or separately controlled bastions for mutually untrusted tenants.
+    RLark does not currently document a durable SSH authentication/connection audit-log location; do not rely on the platform as the system of record for SSH audits. Put the bastion behind external centralized logging and retention controls. Built-in SSO/OIDC integration is not available, so production deployments should enforce identity and access policy through an external SSO/OIDC-aware access proxy or bastion. Within a tenant, use workload SSH keys to control access to individual Workers.
 
-## API Equivalent
+## API reference
 
-Use `GET` and `POST /api/v1/ssh-user-keys` and `DELETE /api/v1/ssh-user-keys/{id}?user={user}`. The core-backed path requires the returned stable ID; the Secret-backed path uses a zero-based index within the user's keys. See [API Reference](../api/reference.md).
+See [SSH public keys](../api/reference.md) for the personal key collection, selection directory and tenant selection.

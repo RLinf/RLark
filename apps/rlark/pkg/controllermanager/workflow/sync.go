@@ -17,6 +17,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
@@ -403,6 +404,20 @@ func (r *Reconciler) reconcileWithStateMachine(
 		return changed, nil
 	}
 
+	suspended := r.tenantSuspended(ctx, wf, log.FromContext(ctx))
+	if markWorkflowTenantSuspended(wf, suspended) {
+		changed = true
+	}
+	if suspended {
+		// A suspended tenant may not receive new Jobs. Returning before
+		// reconcileDAG keeps derivation off without touching the Jobs already
+		// running, which the tenant suspend policy decides separately.
+		if markWorkflowProgress(wf) {
+			changed = true
+		}
+		return changed, nil
+	}
+
 	if wf.Status.Phase == rlarkv1alpha1.WorkflowPhaseRunning {
 		dagChanged, err := r.reconcileDAG(ctx, wf, log.FromContext(ctx))
 		if err != nil {
@@ -437,6 +452,59 @@ const (
 	workflowReasonSpecValidated = "SpecValidated"
 	workflowReasonInvalidDAG    = "InvalidJobDAG"
 )
+
+// workflowConditionTenantSuspended records that Job derivation is paused
+// because the owning tenant forbids new workloads. It is withdrawn, not set to
+// False, once the tenant allows them again, so "no longer gated" stays
+// distinguishable from "gate evaluated and failed".
+const workflowConditionTenantSuspended = "TenantSuspended"
+
+// workflowReasonTenantSuspended is the reason recorded with the
+// TenantSuspended condition.
+const workflowReasonTenantSuspended = "TenantSuspended"
+
+// tenantSuspended reports whether Job derivation must stop because the owning
+// tenant forbids new workloads. The decision itself belongs to the tenant
+// administration owner behind tenant.WorkloadGate; the core only applies it.
+// Only a positive answer blocks derivation: an unknown answer (a missing tenant
+// or a store failure) is logged and treated as not suspended, because one store
+// outage must not freeze every Workflow forever. A nil gate means tenant
+// administration is not configured and nothing is blocked.
+func (r *Reconciler) tenantSuspended(ctx context.Context, wf *rlarkv1alpha1.Workflow, logger logr.Logger) bool {
+	if r.WorkloadGate == nil {
+		return false
+	}
+	tenantID := tenant.IDOf(wf)
+	stop, err := r.WorkloadGate.StopNewWorkloads(ctx, tenantID)
+	if err != nil {
+		logger.V(1).Info("cannot read tenant; Job derivation stays enabled", "tenant", tenantID, "error", err.Error())
+		return false
+	}
+	return stop
+}
+
+// markWorkflowTenantSuspended publishes the TenantSuspended condition while
+// derivation is gated and withdraws it afterwards. It returns whether the
+// Workflow object changed.
+func markWorkflowTenantSuspended(wf *rlarkv1alpha1.Workflow, suspended bool) bool {
+	if !suspended {
+		return sharedreconcile.ApplyConditionMutations(&wf.Status.Conditions, wf.Generation,
+			[]sharedreconcile.ConditionMutation{{
+				Condition: metav1.Condition{Type: workflowConditionTenantSuspended},
+				Remove:    true,
+			}})
+	}
+	return sharedreconcile.ApplyConditionMutations(&wf.Status.Conditions, wf.Generation,
+		[]sharedreconcile.ConditionMutation{{
+			Condition: metav1.Condition{
+				Type:               workflowConditionTenantSuspended,
+				Status:             metav1.ConditionTrue,
+				Reason:             workflowReasonTenantSuspended,
+				Message:            "The owning tenant does not allow new workloads; no new Jobs are derived.",
+				ObservedGeneration: wf.Generation,
+			},
+		}})
+}
 
 // markWorkflowInvalid marks the Workflow as Failed due to an invalid spec and
 // records the reason in a "Validated" condition. It returns whether the

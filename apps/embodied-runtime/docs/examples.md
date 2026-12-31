@@ -72,7 +72,7 @@ End-to-end deployment and usage walkthroughs for the most common embodied-runtim
 
 C1–R3 use embodied-runtime's native capabilities. The workload pod requests `rlinf.io/device` (or `rlinf.io/device-<model>` when `config.model` is set), and the device plugin's `Allocate` then injects:
 
-- The socket directory `/var/run/rlark` (read-only) — controller gRPC sockets.
+- The socket directory `/var/run/rlark` (read-write) — controller gRPC sockets.
 - The CLI directory `/opt/rlinf/bin` (read-only) — `rosctr`, `camctr`.
 - `RLINF_EMBODIED_*` env vars telling the pod which runtimes are available and where their sockets live. The CLIs and SDKs read them automatically, so you usually don't need `--socket-path`.
 

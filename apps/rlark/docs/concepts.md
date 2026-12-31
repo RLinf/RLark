@@ -280,6 +280,8 @@ status:
 
 ### Relationship with Task
 
+For an active Job, the controller reports `Running` when at least one Task is running and every other Task is running or has succeeded. A pending Task can keep the Job pending while another Worker runs. When a failed Job’s Tasks recover, the controller updates the Job phase and its `Progressing` condition from the same Task snapshot.
+
 After Job Controller reconciliation:
 - Each Task template generates a Task CR named `<job-name>-<task-name>`
 - Tasks carry the `rlinf.io/job` label, which holds a digest of the Job name, the `rlinf.io/job-name` annotation with the readable name, and the `rlinf.io/job-uid` label. Query by the digest or by the Job UID; the Job UID identifies one Job instance, so it does not match Tasks of an earlier Job of the same name. A Task written before these keys existed is matched only after the Job controller has reconciled it once and converged its metadata. See [API Conventions](developer-guide/api-conventions.md) for the rule
@@ -382,7 +384,7 @@ status:
 | Type | Description | Use Case |
 |------|-------------|----------|
 | `Kubernetes` | Run RLark/Ray Tasks using Deployment or StatefulSet as the Kubernetes carrier | GPU clusters for large-scale training |
-| `Docker` | Planned provider that lowers the common Pod template to Docker containers; not implemented or advertised | Edge devices (robot arm, sensor, camera) |
+| `Docker` | Runs UniversalPod groups on a designated node with execution enabled (preview) | Single-host evaluation. See [capabilities](overview/capabilities.md) |
 | `Raw` | Planned provider that lowers the common Pod template to host processes; not implemented or advertised | Bare metal servers, embedded devices |
 
 `runtime.kind`, `workload.kind`, and `workload.carrier.type` are open identifiers rather than CRD enums. Openness permits provider extension without replacing the Task schema; it does not imply support. The Agent must resolve a registered Provider and Adapter and validate capabilities before any external effect. Workload semantics use `kind`, `version`, and `parameters`; the carrier independently uses `type`, `version`, and `parameters`. `environments` is an ordered list and may contain the same environment type more than once with different parameters.
@@ -501,16 +503,9 @@ A declaration in the list represents configured distribution intent. PVC provisi
 
 ## 14. User Authentication
 
-RLark authenticates Web UI and API requests with short-lived JWT access tokens. The verified `admin` and `user` roles enforce coarse-grained API authorization: platform operations are available to both roles, while control-plane configuration and credential management require `admin`.
+A user account identifies the person performing an operation. Gateway authenticates the account through the deployment's identity provider and issues a short-lived session token carrying the stable user ID and platform role. The platform role determines access to the admin console and platform operations such as certificate issuance.
 
-### Authentication Flow
-
-1. During deployment, `rlarkadm` generates random passwords and a JWT signing key and stores them in a KCP Secret (`rlark-ui-auth`)
-2. Web UI sends `POST /api/v1/auth/login` with username and password
-3. Gateway validates against the Secret and returns an HS256 JWT containing the subject, role, issue time, and expiration time
-4. The frontend stores the token in `sessionStorage` and sends it as `Authorization: Bearer <token>` on API requests; the Gateway verifies it before dispatching protected routes
-
-`user` can manage Jobs, Workflows, Tasks, Pods, terminal sessions, SSH keys, and storage objects, and read cluster, node, Domain, image, StorageClass, and system configuration data. Node and Domain mutations, certificates, image registries, system configuration updates, StorageClass management, and Addon management require `admin`. This is role-level authorization; per-user resource ownership, including SSH key ownership, is not yet enforced.
+The same account can hold different roles in different tenants. A tenant role grants capabilities, and individual operations may also require the user to be the resource creator. SSH keys and bastion access have their own authorization scope. See [Using SSH keys](user-guide/ssh-keys.md).
 
 ## 15. Addon (Component Management)
 
@@ -648,25 +643,12 @@ environments:
 
 ## 19. SSH Key Management
 
-SSH Key Management allows users to upload SSH public keys through the API or Web UI. A registered key authenticates its named user to the RLark SSH bastion. Workload SSH is declared by `rlinf.io/ssh/v1`; its `parameters.authorizedKeys` array is Task-scoped desired-state material.
+A bastion credential belongs to one tenant. Several keys may share a login name. Each key has its own Pod login and port forwarding policy. Gateway associates a personal device with an account and limits new workload grants to the caller’s registered keys in the selected tenant. Jobs keep a snapshot of the selected keys. The Worker independently verifies that snapshot for SSH login.
 
-### Concept
+Workloads declare Task-scoped public keys in `parameters.authorizedKeys` of the `rlinf.io/ssh/v1` Environment. The Agent may retain that public configuration in its local execution snapshot. Portable plans, remote workload transport, Status, logs, errors, revisions and operation keys omit these keys.
 
-Registered keys belong to core security storage. Database-configured Server imports the legacy Secret; Gateway uses that service when `--core-security` is enabled. Secret-backed access remains a compatibility mode. The SSH server verifies the named username and key. Per-user or per-Pod authorization is not implemented. Selecting a key for a Job separately places public-key material in workload configuration. See the [security API contract](api/reference.md) and [rollout procedure](admin-guide/upgrade.md).
+See [SSH Keys](user-guide/ssh-keys.md) for console workflows, [API Reference](api/reference.md) for directory operations and the [upgrade guide](admin-guide/upgrade.md) for storage migration.
 
-### API
-
-- `GET /api/v1/ssh-user-keys` — list all SSH keys (optionally filtered by user)
-- `POST /api/v1/ssh-user-keys` — add a new SSH public key for a user
-- `DELETE /api/v1/ssh-user-keys/:id` — delete a key using the backend-specific identifier; see the [API reference](api/reference.md)
-
-### Key Features
-
-- **Web UI management**: A dedicated SSH Keys page in the Web UI for viewing and managing keys
-- **Explicit workload injection**: a workload requests `rlinf.io/ssh/v1` with an `authorizedKeys` array. Authorized keys are public authentication configuration and may be retained in the Agent's local execution snapshot. They are omitted from portable plans and remote workload transport and must not be copied into status, logs, errors, revisions, or operation keys.
-- **Conflict detection**: Duplicate keys are detected and rejected with a 409 response
-- **Retry on conflict**: The API automatically retries on write conflicts (up to 5 attempts)
-- **Key validation**: Public keys are validated using `golang.org/x/crypto/ssh` before storage
 ## UniversalPod
 
 UniversalPod is a desired, node-bound container group produced from a Task by
@@ -674,5 +656,57 @@ the control plane. One group is one execution instance even when it contains
 multiple containers. Task UID identifies its owner incarnation; node business
 identity and UID identify its binding; execution ID and version fence its run
 and desired definition. Pod remains the observed-instance resource, not the
-desired definition. This is a control-plane persistence preview, not Docker
-execution support. See the [API boundary](api/reference.md#universalpod-control-plane-preview).
+desired definition. Local Docker node execution is opt-in preview with a limited
+container subset. See the [API boundary](api/reference.md#universalpod-control-plane-preview).
+
+
+## 20. Tenant, Membership, and Capability
+
+### Concept
+
+A **tenant** owns business resources. A **user** is the identity that performs an operation. A **membership** associates a stable user ID with a tenant and records the roles the person holds there. A user can belong to several tenants and hold different roles in each. On workloads, the tenant label identifies the owner and the creator annotation identifies the actor.
+
+A **usage binding** records which infrastructure resource the platform allocated to a tenant and which operations it grants. For example, an allocated node is visible to the tenant, and a scheduling grant permits workload placement on that node.
+
+### Key Properties
+
+| Concept | Identity | Scope | Notes |
+| --- | --- | --- | --- |
+| Tenant | `te-` + 16 lowercase hex characters, or the reserved `default` | Global | `displayName` matches `^[A-Za-z][A-Za-z0-9_]{0,30}$` and is mutable; the ID is not |
+| User | `u-` (human), `sa-` (service account) | Global | `u-admin` and `u-user` are reserved for the built-in accounts |
+| Membership | `m-` prefix | One tenant | Holds the role set; deleting it removes the user from the tenant |
+| UsageBinding | Opaque ID | One tenant, one infrastructure resource | `exclusive` admits one tenant at a time; `shared` does not |
+
+### Roles and Capabilities
+
+A membership role determines the account's capabilities in the tenant. Resource operations can also depend on the creator's identity.
+
+| Membership role | What it permits |
+| --- | --- |
+| `TenantOwner` | Manage tenant settings and members, and transfer ownership. |
+| `TenantAdmin` | Manage tenant settings, members and administrator roles. |
+| `Member` | View members, create business resources and manage Jobs the user created. |
+| `Viewer` | Read tenant details, membership and visible resources. |
+
+Platform operators provision tenants. Suspension, ownership transfer and tenant settings updates require full API mode. See [Gateway configuration](reference/configuration.md). Selecting a tenant role leaves the account's platform identity unchanged.
+
+### Lifecycle
+
+A tenant is `Active` or `Suspended`. A suspended tenant remains readable.
+Suspension restricts workload changes and execution. Members can still rename
+their own accounts and platform operators can still manage resource allocations
+under their existing permissions.
+
+`LetRunningFinish` allows running work to continue. `StopRunning` records the
+intent to block further derivation. The stock controller leaves this policy
+unenforced, so existing Jobs can continue. See [Tenant lifecycle operations](admin-guide/tenant-operations.md)
+and [Controller behavior](developer-guide/tenancy.md#lifecycle).
+
+### Relationship with User Authentication
+
+Section 14 describes the `admin` and `user` roles, which are platform-level and
+decide whether a caller may touch control-plane configuration at all. Tenant
+roles are a separate, per-tenant dimension: a platform `admin` can read across tenants but cannot modify or execute tenant workloads. A platform `user` acts in the selected tenant according to its membership. Both checks apply to every tenant-scoped request. See
+[Users, tenants, and workload namespaces](developer-guide/tenancy.md) for the
+data model and [Tenant scope enforcement](developer-guide/api-conventions.md#51-tenant-scope-enforcement)
+for the request contract.

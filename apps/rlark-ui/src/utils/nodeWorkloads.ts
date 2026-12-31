@@ -1,6 +1,18 @@
 import type { CRDPod } from "../types";
 import { parentNameFromLabel } from "./crd.js";
 
+/** Compare the Pod creator with the current subject at render time. */
+export function canOpenWorkerTerminal(
+  worker: { crName: string; creatorID?: string },
+  subjectID: string | undefined,
+  adminMode: boolean,
+): boolean {
+  return Boolean(
+    worker.crName &&
+    (adminMode || (subjectID && worker.creatorID === subjectID)),
+  );
+}
+
 export type NodeWorkload = {
   /** Distinct Job names owning the active Pods, sorted for stable rendering. */
   jobs: string[];

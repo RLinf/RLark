@@ -392,15 +392,20 @@
 }
 
 .registry-cluster-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+/* Only the storage picker opens a menu. Registry checkboxes stay in the form. */
+.registry-cluster-select > .registry-cluster-options {
   position: absolute;
   z-index: 3;
   top: calc(100% + 6px);
   right: 0;
   left: 0;
   max-height: 240px;
-  display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
   overflow-y: auto;
   padding: 8px;
   border: 1px solid var(--line-strong);

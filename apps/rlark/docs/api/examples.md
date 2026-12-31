@@ -10,8 +10,8 @@ Authenticate first and use the returned `token` as `Authorization: Bearer <token
 - CRD API root: `/api/v1/rlinf.io/v1alpha1`
 - Namespaced resources such as `nodes` and `tasks` accept `namespace=<namespace>` in the query string. Without `namespace`, the Node list includes only Nodes in namespaces currently claimed by a Cluster's `spec.agentNamespace`; orphaned Nodes are excluded.
 - Cluster-scoped resources such as `jobs` do not use a namespace query parameter.
-- `spec.runtime.kind` is an open Runtime identifier. Only `Kubernetes` is currently implemented; writing `Docker`, `Raw`, or an unknown value does not advertise support and must fail before external effects.
-- `spec.role` is required and accepts `Actor`, `Rollout`, or `Env`.
+- `spec.runtime.kind` is an open Runtime identifier. Kubernetes execution and the restricted Docker UniversalPod preview have distinct contracts; Raw and unknown values do not advertise support and must fail before external effects. See [runtime boundaries](reference.md#universalpod-control-plane-preview).
+- `spec.role` is required. Built-in roles include `Actor`, `Rollout` and `Env`. Custom roles can use other names.
 - `spec.workload.template` is an optional Kubernetes `corev1.PodTemplateSpec` in the general Task CRD contract. Each selected Workload Adapter and Runtime validates whether it is required and which fields it supports. The current built-in Ray-on-Kubernetes implementation requires the template and exactly one regular container named `main`; custom implementations are not bound by that implementation-specific rule.
 - `spec.workload.kind` and `spec.workload.version` select the Adapter contract, while `spec.workload.parameters` carries arbitrary JSON validated by that Adapter. `spec.workload.carrier` independently selects the Runtime carrier by `type`, `version`, and arbitrary JSON `parameters`.
 - `spec.environments` is an ordered list of independently typed capabilities. The same type and version may appear more than once with different parameters.
@@ -171,17 +171,15 @@ curl "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/tasks/ppo-cartpole-actor-head?name
 The readable Job name of a Task is in its `rlinf.io/job-name` annotation; the
 `rlinf.io/job` label value is a digest and must never be parsed back into a name.
 
-## 4. UI credential check
+## 4. Obtain a token for workload requests
 
-Only the built-in usernames `admin` and `user` are accepted. A successful response is `{"ok":true,"role":"admin"}` or `{"ok":true,"role":"user"}`.
+Sign in with the tenant account for the Job examples (the built-in `user` in a single-tenant deployment). The response includes the account's `role`, the bearer `token`, and `expiresAt`. For cluster administration, sign in separately with the platform administrator account.
 
 ```bash
 curl -X POST "$RLARK_GATEWAY/api/v1/auth/login" \
   -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"your-password"}'
+  -d '{"username":"user","password":"your-password"}'
 ```
-
-This response is for the current Web UI login gate only. It does not grant credentials for later API calls.
 
 ## 5. Other Gateway endpoints
 
@@ -192,8 +190,13 @@ curl "$RLARK_GATEWAY/api/v1/clusters"
 # Read Job logs.
 curl "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/jobs/$JOB_ID/logs"
 
-# List SSH public keys for a user.
-curl "$RLARK_GATEWAY/api/v1/ssh-user-keys?user=alice"
+# List historical Workers for the hour ending at the current time.
+curl -H "Authorization: Bearer $RLARK_TOKEN" -H "X-RLark-Tenant: $RLARK_TENANT_ID" \
+  "$RLARK_GATEWAY/api/v1/rlinf.io/v1alpha1/jobs/$JOB_ID/logs/label-values?label=pod"
+
+# List your personal SSH keys in the selected tenant.
+curl -H "Authorization: Bearer $RLARK_TOKEN" -H "X-RLark-Tenant: $RLARK_TENANT_ID" \
+  "$RLARK_GATEWAY/api/v1/ssh-user-keys"
 ```
 
 ## 6. Storage operations
@@ -282,22 +285,25 @@ workload:
 ```
 
 Kubernetes creates a PVC for each Pod from `volumeClaimTemplate` and removes it with the Pod. The volume lifecycles RLark supports are described in [Attach Storage](../user-guide/storage.md).
+
 ## Inspect UniversalPod compilation
 
-This management API example requires the UniversalPod CRD and controller-manager,
-a trusted writer, an existing same-tenant NodeOnly Cluster and an owned Docker
-Node. It does not run containers. Copy and edit the
-[Task manifest](../examples/universalpod-task.yaml), replacing namespace, tenant
-and node identity before applying it:
+This Docker execution preview is for evaluation in a test environment by authorized management API writers. Point kubectl at the **RLark management plane**. With the tenant store enabled, direct Task creation through Gateway returns `403` for tenant members.
+
+1. Confirm that the UniversalPod CRD is installed, controller-manager is running and a schedulable Docker node belongs to a NodeOnly cluster in the same tenant. Follow [node service setup](../admin-guide/node-service-access.md) to enable execution, check that the current session reports execution capability and preload `busybox:1.37` on the node.
+2. Download the [Task manifest](../examples/universalpod-task.yaml). Set `metadata.namespace` to the cluster's `spec.agentNamespace`, `rlark.io/tenant-id` to the actual tenant ID and the template's `nodeName` to the target Node's `metadata.name`. Keep the two replicas and `restartPolicy: Never`.
+3. Verify the context and check that the Task name is unused in the target namespace before creating the example.
 
 ```bash
-kubectl apply -f universalpod-task.yaml
-kubectl -n rlark-example get task container-group-demo
-kubectl -n rlark-example get universalpods
+kubectl config current-context
+kubectl create -f universalpod-task.yaml
+kubectl get -f universalpod-task.yaml -o yaml
+ns=$(kubectl get -f universalpod-task.yaml -o jsonpath='{.metadata.namespace}')
+kubectl -n "$ns" get universalpods.rlinf.io -o custom-columns='NAME:.metadata.name,TASK:.spec.task.name,PHASE:.status.observation.phase,REASON:.status.observation.reason'
 ```
 
-The expected result is two desired groups with two containers each and a Pending
-Task without node evidence. Deleting or suspending the Task requests stopped
-intent; cleanup remains pending without a runtime consumer. Review the
-[preview limits and ownership contract](reference.md#universalpod-control-plane-preview)
-before using or removing these resources.
+Look for two groups belonging to `container-group-demo`, each with `main` and `helper`. Both commands exit after printing a line, so you may see `Succeeded` immediately. Check the reported phase to confirm execution. Group creation alone only confirms the desired state.
+
+If the Task stays `Pending` without groups, check the tenant, node name and execution report. For existing groups, `LocalImageMissing` means you need to preload the requested image on the host. For `UnsupportedDockerTemplate`, simplify the template according to the [preview limits](reference.md#universalpod-control-plane-preview).
+
+After verification, confirm the Task is still the one you created and run `kubectl delete -f universalpod-task.yaml`. Keep the node Agent online until both groups are gone. If the node disconnects, restore the original executor and wait for cleanup confirmation. Leave the finalizer in place.

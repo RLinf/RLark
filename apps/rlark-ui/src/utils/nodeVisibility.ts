@@ -1,7 +1,11 @@
 import type { CRDNode, NodeCategory } from "../types";
+import {
+  getNodeCategories,
+  NODE_CATEGORY_LABEL,
+  resolveNodeCategories,
+} from "./nodeMetadata.js";
 
-export const NODE_CATEGORY_LABEL = "rlark.io/node-category";
-const NODE_CATEGORY_PREFIX = "rlark.io/node-category-";
+export { NODE_CATEGORY_LABEL, resolveNodeCategories };
 
 // RLark-managed Node marker. The data-plane Agent copies this label from the
 // local Kubernetes Node onto the management Node CR, so its presence is the
@@ -13,9 +17,8 @@ export const NODE_ENABLED_LABEL = "rlark.io/enabled";
 // getNodeAllLabels returns the labels the data-plane Agent observed on the local
 // Kubernetes Node (status.observedNodeLabels). This is the only source for label
 // display and editing: metadata.labels on the management CR only receives RLark
-// system labels written by the Agent, so it is never used as a fallback.
-// Administrator metadata such as categories and hardware models lives in
-// metadata.annotations instead.
+// system labels written by the Agent, so it is never used as a fallback except
+// for registered legacy management descriptions.
 export function getNodeAllLabels(node: CRDNode): Record<string, string> {
   return node.status?.observedNodeLabels ?? {};
 }
@@ -24,45 +27,11 @@ export function getNodeCategory(node: CRDNode): NodeCategory {
   return getNodeCategories(node)[0] ?? "unknown";
 }
 
-// Category metadata is authored on the management Node CR as annotations. The
-// legacy label forms stay readable so Nodes created before the migration keep
-// their category until an administrator saves the node again.
-function nodeCategoryValue(node: CRDNode, key: string): string | undefined {
-  return node.metadata.annotations?.[key] ?? getNodeAllLabels(node)[key];
-}
-
-export function getNodeCategories(node: CRDNode): NodeCategory[] {
-  const explicit = (["cloud", "edge", "robot"] as const).filter(
-    (category) =>
-      nodeCategoryValue(node, `${NODE_CATEGORY_PREFIX}${category}`) === "true",
-  );
-  const values = (nodeCategoryValue(node, NODE_CATEGORY_LABEL) ?? "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(
-      (value): value is Exclude<NodeCategory, "unknown"> =>
-        value === "cloud" || value === "edge" || value === "robot",
-    );
-  if (explicit.length > 0 || values.length > 0) {
-    return Array.from(new Set([...explicit, ...values]));
-  }
-  const resources = {
-    ...(node.status?.capacity ?? {}),
-    ...(node.status?.allocatable ?? {}),
-  };
-  if (
-    Object.entries(resources).some(
-      ([name, quantity]) =>
-        Number.parseFloat(quantity) > 0 && /(^|[./-])gpu($|[./-])/i.test(name),
-    )
-  ) {
-    return ["cloud"];
-  }
-  return ["unknown"];
-}
+export { getNodeCategories };
 
 export function hasNodeCategory(node: CRDNode, category: NodeCategory) {
-  return getNodeCategories(node).includes(category);
+  const resolved = resolveNodeCategories(node);
+  return !resolved.error && resolved.categories.includes(category);
 }
 
 // Reports whether a Node belongs to the RLark fleet and therefore appears in

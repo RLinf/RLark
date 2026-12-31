@@ -164,13 +164,13 @@ func TestApplicationSettingsUnavailableConflictAndValidation(t *testing.T) {
 
 type unavailableUserProvider struct{}
 
-func (unavailableUserProvider) List(context.Context) ([]access.User, error) {
+func (unavailableUserProvider) ListUsers(context.Context) ([]access.User, error) {
 	return nil, errors.New("private database error")
 }
-func (unavailableUserProvider) Get(context.Context, string) (*access.User, error) {
+func (unavailableUserProvider) GetUser(context.Context, string) (*access.User, error) {
 	return nil, errors.New("private database error")
 }
-func (unavailableUserProvider) Authenticate(context.Context, string, string) (*access.User, error) {
+func (unavailableUserProvider) ResolveIdentity(context.Context, access.AuthCredential) (*access.User, error) {
 	return nil, errors.New("private database error")
 }
 

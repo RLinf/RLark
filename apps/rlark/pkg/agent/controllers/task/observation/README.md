@@ -12,8 +12,8 @@ This package does not perform Runtime CRUD, does not write Task Spec, and never 
 
 | Area | Responsibility |
 | --- | --- |
-| Scope | One Runtime ID, one local workload namespace, one management Task namespace. Trusted assembly input, never supplied by remote Adapter metadata |
-| Sources | Namespace-scoped LIST/WATCH on declared root GVKs and optionally Pods |
+| Scope | One Runtime and management namespace. Assembly selects tenant placement or a fixed data-plane namespace |
+| Sources | LIST/WATCH on declared root GVKs and optionally Pods, restricted by tenant label or a fixed namespace |
 | Owner-chain profiles | Mapping an observed child back to its workload root |
 | Push reconcilers | Fast status reporting driven by observed events |
 | Trigger hints | Nudging the Coordinator to reconcile earlier |
@@ -26,7 +26,7 @@ An Adapter advertises its observation contracts through `Info().Observations`. E
 
 ### Namespace isolation
 
-Scoped caches and the namespace boundary are established by the assembly-provided trusted scope; see [the parent package](../README.md). Within this package, root, Pod, owner, and management Task reads cannot cross the configured boundary. Cluster-wide Node and Pod reporting caches are a separate mechanism and remain cluster-scoped.
+The production watch includes tenant-labelled roots and Pods in the cluster. A hint can trigger observation only after verification against the live management Task and its data-plane namespace. Fixed-namespace factories narrow the watch itself. [The parent package](../README.md) describes ownership checks and access reviews.
 
 ## Key mechanisms
 
@@ -48,7 +48,7 @@ Denial, indeterminate authorization, mapping errors, or API failure during the a
 Adapter Info().Observations ──► mapping + profile resolution ──► access review
                                                                       │
                                                                       ▼
-                               namespace-scoped informer sources ──► push reconcilers
+                               scoped informer sources ──► push reconcilers
                                                                       │
                                                    ┌──────────────────┴───────────────┐
                                                    ▼                                  ▼

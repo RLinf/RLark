@@ -22,8 +22,11 @@ Kubernetes workload delete-and-create revision comparison remains Runtime-specif
 
 Missing or stale observations are unavailable evidence, not running instances or
 successful cleanup. Removed replicas receive stopped intent and a deletion
-request; cleanup finalizers remain without matching backend absence. Runtime
-delivery, Docker lowering and backend cleanup closure are not implemented here.
+request; cleanup finalizers remain without matching backend absence. The
+[node execution package](node/README.md) provides opt-in Docker lowering and
+real Engine observations over scoped Server access; the resource Provider remains
+effect-free. Control-plane child reconciliation advances finalizers only after
+matching stopped-run absence.
 See [UniversalPod contracts](../universalpod/README.md) and the
 [API boundary](../../docs/api/reference.md#universalpod-control-plane-preview) for capability limits.
 

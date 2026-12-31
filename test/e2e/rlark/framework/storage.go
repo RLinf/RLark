@@ -26,6 +26,12 @@ db-migration:
   database: rlark_core
   user: core_migration
   password: core-migration-test-only
+node-allocation-db:
+  host: postgresql
+  port: 5432
+  database: rlark_gateway
+  user: rlark_node_reader
+  password: node-reader-test-only
 gateway-db-migration:
   host: postgresql
   port: 5432

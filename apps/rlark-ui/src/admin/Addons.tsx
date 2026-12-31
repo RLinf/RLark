@@ -610,6 +610,13 @@ export function AddonConfigPage({
     const init: Record<string, string> = {};
     (addon.parameters || []).forEach((p: any) => {
       init[p.name] = installed.spec?.values?.[p.name] ?? p.default ?? "";
+      if (
+        p.type === "enum" &&
+        init[p.name] === "" &&
+        !p.options?.includes("")
+      ) {
+        init[p.name] = p.default || p.options?.[0] || "";
+      }
     });
     return init;
   });

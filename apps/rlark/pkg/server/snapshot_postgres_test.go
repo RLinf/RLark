@@ -101,14 +101,28 @@ func TestSnapshotHTTPNamespaceScopeAndRestoreBinding(t *testing.T) {
 	request(http.MethodGet, archiveapi.BasePath+"/namespaces/agent-a/nodes/resources/shared/latest?scope="+url.QueryEscape(`{"tenants":["other"]}`), "", 404)
 	request(http.MethodGet, archiveapi.BasePath+"/namespaces/agent-a/nodes"+scope+"&namespace=agent-b", "", 400)
 	s.rlarkClient = fake.NewSimpleClientset()
-	body := `{"scope":{"tenants":["team-a"]}}`
-	w = request(http.MethodPost, archiveapi.BasePath+"/jobs/resources/restores/restore", body, 200)
-	var restored api.Job
-	if json.Unmarshal(w.Body.Bytes(), &restored) != nil || restored.Name != "restores" || restored.Spec.Suspended {
-		t.Fatalf("restore: %s", w.Body.String())
-	}
-	if _, err := conn.NewDelete().Model((*db.LatestJobModel)(nil)).Where("id = ?", job.Name).Exec(ctx); err != nil {
+	w = request(http.MethodGet, archiveapi.BasePath+"/jobs/resources/restores/latest"+scope, "", 200)
+	var snapshot archiveapi.Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &snapshot); err != nil {
 		t.Fatal(err)
 	}
+	approved, err := json.Marshal(archiveapi.RestoreRequest{Scope: archiveapi.Scope{Tenants: []string{"team-a"}}, SourceUID: snapshot.Ref.UID, SourceRevision: snapshot.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(approved)
+	request(http.MethodPost, archiveapi.BasePath+"/jobs/resources/restores/restore", `{"scope":{"tenants":["team-a"]}}`, 400)
+	w = request(http.MethodPost, archiveapi.BasePath+"/jobs/resources/restores/restore", body, 200)
+	var restored api.Job
+	if json.Unmarshal(w.Body.Bytes(), &restored) != nil || restored.Name != "restores" || !restored.Spec.Suspended {
+		t.Fatalf("restore: %s", w.Body.String())
+	}
+	latest := archiveapi.BasePath + "/jobs/resources/restores/latest"
+	request(http.MethodDelete, latest, `{"scope":{"tenants":["team-a"]}}`, 400)
+	request(http.MethodDelete, latest, strings.Replace(body, "source-uid", "different", 1), 409)
+	request(http.MethodDelete, latest, strings.Replace(body, "team-a", "other", 1), 404)
+	request(http.MethodDelete, latest, body, 204)
+	request(http.MethodGet, latest+scope, "", 404)
+	request(http.MethodGet, archiveapi.BasePath+"/jobs/resources/restores/instances/source-uid"+scope, "", 200)
 	request(http.MethodPost, archiveapi.BasePath+"/jobs/resources/restores/restore", body, 404)
 }

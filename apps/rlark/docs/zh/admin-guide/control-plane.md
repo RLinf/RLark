@@ -7,13 +7,15 @@
 | 组件 | 角色 | `rlarkadm` 部署端口 |
 |------|------|---------------------|
 | kcp | 多集群控制面（Kubernetes API Server） | 6443 |
-| PostgreSQL | 配置顶层 `db` 块时使用的可选持久化存储 | 5432 |
+| PostgreSQL | 控制面必需的持久化存储 | 5432 |
 | rlark-server | 证书管理、Agent 隧道、SSH、健康检查和指标 | 8443（HTTPS/WSS）、2222（SSH）、8888（内部 HTTP） |
 | rlark-gateway | 控制台和 CLI 的 REST API 网关 | 8090 |
 | rlark-controller-manager | Job/Domain 调和 | 8080（指标）、8081（健康检查） |
 | rlark-ui | Web 管理控制台和 `/api/` 反向代理 | 80 |
 
 Gateway 独立二进制默认监听 `:8080`，`rlarkadm` 部署时会覆盖为 `:8090`。
+
+启用租户默认网络时须配置专用数据库写账号并预留地址池。见[业务租户默认网络](network-security.md)。
 
 ## 部署方式
 
@@ -22,6 +24,13 @@ Gateway 独立二进制默认监听 `:8080`，`rlarkadm` 部署时会覆盖为 `
 ```bash
 docker compose -f apps/rlark/docs/examples/docker-compose.yml up -d
 ```
+
+Compose 示例以 `--use-database-user-system` 启动 Gateway，并通过 `--application-db-config` 指向挂载进来的
+`app-db-config.yaml`；该文件在首次启动前读取，且拒绝未知字段。`KCP_IMAGE`、`POSTGRES_IMAGE` 与
+`APP_DB_CONFIG` 分别覆盖 kcp 镜像、PostgreSQL 镜像和 Gateway 应用数据库配置的宿主机路径。文件字段约定见
+[配置参考](../reference/configuration.md)。
+
+Compose 示例中的凭据仅供本地测试。全新数据卷会通过 `init-db.sql` 创建专用读账号。已有卷不会重放初始化脚本，请在启动前创建该账号，授予 Gateway 应用库的 CONNECT 和 public 模式的 USAGE 权限。确保[配置参考](../reference/configuration.md)中的读账号文件指向该库，用户名与授权角色一致。使用管理员授权时，等待 Gateway 初始化后仅授予该角色 `rlark_node_scheduling_v1` 的 SELECT 权限。用读账号执行 `SELECT 1 FROM rlark_node_scheduling_v1 LIMIT 1` 验证，即使返回零行也表示成功。
 
 ### Kubernetes
 
@@ -52,16 +61,9 @@ kubernetes:
     size: 10Gi
 ```
 
-`postgresql-image` 只选择镜像，不会单独启用 PostgreSQL。RLark 组件需要使用数据库时，应添加顶层 `db` 块，并替换所有示例凭据：
-
-```yaml
-db:
-  host: postgresql
-  port: 5432
-  database: rlark
-  user: rlark
-  password: CHANGE_ME
-```
+控制面需要 PostgreSQL。部署前替换示例中的所有凭据，并使用支持节点调度参数的配套镜像。
+为租户分配节点时，保留示例中的 `node-allocation-db`，使用 Helm 时设置 `nodeAllocationDB`。
+启用步骤及已有数据卷的处理见[升级指南](upgrade.md)。
 
 全部字段参见[配置项参考](../reference/configuration.md)。
 
@@ -122,3 +124,5 @@ kubectl rollout restart deployment/rlark-controller-manager -n rlark-system
 
 !!! warning "kcp 每次重启都会重新签发服务端证书"
     在 `management-api: kcp` 部署中，分发给控制面组件的 kubeconfig 指向 kcp Pod IP：kcp 自签服务端证书的 SAN 只包含 `localhost` 和当前 Pod IP，而 kubeconfig 中的 CA 数据就是该服务端证书本身。使用外部 etcd 时，kcp Pod 的 `/.kcp` 没有持久卷，因此新 Pod 会同时更换地址和 CA。kcp Pod 被替换后，需要重新分发 kubeconfig，并重启 rlark-server、rlark-gateway 和 rlark-controller-manager。仍持有旧 kubeconfig 的组件会反复输出 `dial tcp <旧 Pod IP>:6443: i/o timeout` 并停止调和，此时控制台和 Agent 仍可正常工作，但 Job 会停留在最后记录的阶段。
+
+Gateway 对租户改密、重置和导入的本地凭据使用相同的写入格式。导入的本地账号可以使用已有密码完成改密。

@@ -49,7 +49,7 @@ func ApplyWorkloadIdentity(template *corev1.PodTemplateSpec, task *rlarkv1alpha1
 		template.Labels = map[string]string{}
 	}
 	template.Labels[ManagementTaskUIDLabel] = string(task.UID)
-	template.Labels[tenant.IDLabel] = tenant.IDOf(task)
+	tenant.Inherit(task, template)
 	if template.Annotations == nil {
 		template.Annotations = map[string]string{}
 	}
@@ -191,8 +191,11 @@ func RayHeadServiceName(taskName string) string {
 }
 
 func ensureLabels(template *corev1.PodTemplateSpec, name string) {
-	if template == nil || len(template.Labels) == 0 {
-		template.Labels = map[string]string{"app": name}
+	if template.Labels == nil {
+		template.Labels = make(map[string]string)
+	}
+	if template.Labels["app"] == "" {
+		template.Labels["app"] = name
 	}
 }
 

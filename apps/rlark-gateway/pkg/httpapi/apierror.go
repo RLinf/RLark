@@ -28,6 +28,12 @@ const (
 	CodeUpstreamUnavailable   = "UPSTREAM_UNAVAILABLE"
 	CodeInternalError         = "INTERNAL_ERROR"
 	CodeNotConfigured         = "NOT_CONFIGURED"
+	// Tenant-system error codes (multi-tenant REST contract).
+	CodeInvalidArgument    = "INVALID_ARGUMENT"
+	CodeTenantRequired     = "TENANT_REQUIRED"
+	CodeTenantSuspended    = "TENANT_SUSPENDED"
+	CodeConflict           = "CONFLICT"
+	CodeServiceUnavailable = "SERVICE_UNAVAILABLE"
 )
 
 // Response languages the gateway renders human-readable messages in. A single

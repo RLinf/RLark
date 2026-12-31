@@ -11,7 +11,7 @@ the [parent package README](../README.md). It does not reconcile resources or ex
 | Part | Responsibility |
 | --- | --- |
 | `gateway.go` | Effect-free construction, dependency initialization, route delegation, and listener lifecycle |
-| `application_data.go` | Optional application database assembly and read-only legacy Secret loader |
+| `application_data.go` | Optional application database assembly, tenancy schema and store assembly, and read-only legacy Secret loader |
 
 ## Interactions and contracts
 
@@ -28,6 +28,13 @@ arbitrary user-level or cross-tenant isolation on every resource.
 `RegisterRoutes` delegates to the HTTP adapter without changing route or middleware order.
 Application storage initialization finishes before the listener starts; its import and recovery contract is
 owned by [appdata](../appdata/README.md).
+
+The tenancy schema and store are assembled here, after the application settings schema and the legacy import
+succeed and before reserved credentials are seeded. Tenancy shares the pool `appdata` opened through
+`Store.DB()`, and the DDL runs on the migration connection when `--application-db-migration-config` names one.
+Schema and store contracts belong to [tenantstore](../tenantstore/README.md); the domain types belong to
+[tenant](../tenant/README.md). The assembly owns constructing one pool-owning store and wiring it into the HTTP
+adapter, so `cmd/gateway` carries no database configuration of its own.
 
 ## Failure and recovery
 

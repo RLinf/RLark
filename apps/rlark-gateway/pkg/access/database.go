@@ -8,9 +8,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
-	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
-	"golang.org/x/crypto/bcrypt"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -29,8 +28,8 @@ func FixedCredentials(hashes map[string]string) ([]Credential, error) {
 		return nil, fmt.Errorf("both fixed-account password hashes are required")
 	}
 	credentials := []Credential{
-		{User: User{ID: "admin", Username: "admin", DisplayName: "Administrator", Role: "admin", TenantIDs: []string{tenant.DefaultID}}, PasswordHash: hashes["admin"]},
-		{User: User{ID: "user", Username: "user", DisplayName: "User", Role: "user", TenantIDs: []string{tenant.DefaultID}}, PasswordHash: hashes["user"]},
+		{User: User{ID: tenant.ReservedAdminUserID, Username: "admin", DisplayName: "Administrator", Role: "admin", TenantIDs: []string{}}, PasswordHash: hashes["admin"]},
+		{User: User{ID: tenant.ReservedUserUserID, Username: "user", DisplayName: "User", Role: "user", TenantIDs: []string{tenant.DefaultID}}, PasswordHash: hashes["user"]},
 	}
 	for _, credential := range credentials {
 		if err := ValidateCredential(credential); err != nil {
@@ -54,14 +53,11 @@ func NewDatabaseUserProvider(reader CredentialReader) UserProvider {
 
 // ValidateCredential rejects corrupt or unsupported account records without revealing hashes.
 func ValidateCredential(c Credential) error {
-	if c.ID == "" || c.Username == "" || (c.Role != "admin" && c.Role != "user") || len(c.TenantIDs) == 0 {
+	if c.ID == "" || c.Username == "" || (c.Role != "admin" && c.Role != "user") || (c.Role == "user" && len(c.TenantIDs) == 0) {
 		return fmt.Errorf("invalid application identity")
 	}
-	if !strings.HasPrefix(c.PasswordHash, "bcrypt-sha256:") {
-		return fmt.Errorf("unsupported application password hash")
-	}
-	if _, err := bcrypt.Cost([]byte(strings.TrimPrefix(c.PasswordHash, "bcrypt-sha256:"))); err != nil {
-		return fmt.Errorf("invalid application password hash")
+	if err := ValidatePasswordHash(c.PasswordHash); err != nil {
+		return err
 	}
 	return nil
 }
@@ -77,8 +73,8 @@ func ImportSecretCredentials(ctx context.Context, secret *corev1.Secret) ([]Cred
 		return nil, fmt.Errorf("legacy UI auth Secret has an unexpected type")
 	}
 	users := []Credential{
-		{User: User{ID: "admin", Username: "admin", DisplayName: "Administrator", Role: "admin", TenantIDs: []string{tenant.DefaultID}}},
-		{User: User{ID: "user", Username: "user", DisplayName: "User", Role: "user", TenantIDs: []string{tenant.DefaultID}}},
+		{User: User{ID: tenant.ReservedAdminUserID, Username: "admin", DisplayName: "Administrator", Role: "admin", TenantIDs: []string{}}},
+		{User: User{ID: tenant.ReservedUserUserID, Username: "user", DisplayName: "User", Role: "user", TenantIDs: []string{tenant.DefaultID}}},
 	}
 	for i, key := range []string{common.UIAuthAdminPasswordKey, common.UIAuthUserPasswordKey} {
 		if err := ctx.Err(); err != nil {
@@ -88,11 +84,11 @@ func ImportSecretCredentials(ctx context.Context, secret *corev1.Secret) ([]Cred
 		if password == "" {
 			return nil, fmt.Errorf("legacy UI auth Secret has an empty %s", key)
 		}
-		hash, err := bcrypt.GenerateFromPassword(passwordInput(password), bcrypt.DefaultCost)
+		hash, err := HashPassword(password)
 		if err != nil {
 			return nil, fmt.Errorf("cannot hash legacy %s: %w", key, err)
 		}
-		users[i].PasswordHash = "bcrypt-sha256:" + string(hash)
+		users[i].PasswordHash = hash
 	}
 	return users, ctx.Err()
 }
@@ -137,7 +133,7 @@ func (p databaseUserProvider) Authenticate(ctx context.Context, username, passwo
 			if err := ValidateCredential(credential); err != nil {
 				return nil, err
 			}
-			if bcrypt.CompareHashAndPassword([]byte(strings.TrimPrefix(credential.PasswordHash, "bcrypt-sha256:")), passwordInput(password)) != nil {
+			if !CheckPassword(credential.PasswordHash, password) {
 				return nil, ErrInvalidCredentials
 			}
 			user := credential.User

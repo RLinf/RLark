@@ -149,7 +149,11 @@ func (e *nodeServiceHTTPError) Error() string {
 func (a *Agent) nodeServiceRequest(ctx context.Context, method, route, session string, body, into any) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	resp, err := a.serverClient.DoRequestWithObject(ctx, method, a.serverClient.BuildURL(apis.NodeServicePath+route), body, func(r *http.Request) {
+	endpoint := a.serverClient.BuildURL(apis.NodeServicePath + route)
+	if route == "/universalpods" && method == http.MethodGet {
+		endpoint = a.serverClient.BuildURLWithQuery(url.Values{"view": {"references"}}, apis.NodeServicePath+route)
+	}
+	resp, err := a.serverClient.DoRequestWithObject(ctx, method, endpoint, body, func(r *http.Request) {
 		if session != "" {
 			r.Header.Set(apis.NodeSessionHeader, session)
 		}
@@ -173,7 +177,12 @@ func (a *Agent) nodeServiceRequest(ctx context.Context, method, route, session s
 		return &nodeServiceHTTPError{Code: resp.StatusCode, Reason: reason}
 	}
 	if into != nil {
-		return json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(into)
+		limit := int64(256 << 10)
+		switch into.(type) {
+		case *apis.UniversalPodTargets, *v1alpha1.UniversalPod:
+			limit = 4 << 20 // Multiple replicas or a large individual template.
+		}
+		return json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(into)
 	}
 	return nil
 }
@@ -212,6 +221,15 @@ func (a *Agent) runNodeService(ctx context.Context) (resultErr error) {
 		return err
 	}
 	defer unlock()
+	var execute func(context.Context, string, apis.NodeDesired) error
+	if a.config.DockerExecutionEnabled {
+		var closeExecution func()
+		execute, closeExecution, err = a.newDockerExecution(identity)
+		if err != nil {
+			return err
+		}
+		defer closeExecution()
+	}
 	if a.config.MetricsBindAddress != "0" {
 		listener, err := net.Listen("tcp", a.config.MetricsBindAddress)
 		if err != nil {
@@ -232,6 +250,7 @@ func (a *Agent) runNodeService(ctx context.Context) (resultErr error) {
 		}()
 	}
 	return runNodeServiceLoop(ctx, nodeServiceDependencies{
+		execute: execute,
 		request: a.nodeServiceRequest,
 		labels: func(desired apis.NodeDesired) (map[string]string, *v1alpha1.NodeLabelsStatus) {
 			return maintainLocalNodeLabels(a.config.NodeStateDir, identity, desired)
@@ -249,6 +268,7 @@ func (a *Agent) runNodeService(ctx context.Context) (resultErr error) {
 }
 
 type nodeServiceDependencies struct {
+	execute     func(context.Context, string, apis.NodeDesired) error
 	request     func(context.Context, string, string, string, any, any) error
 	labels      func(apis.NodeDesired) (map[string]string, *v1alpha1.NodeLabelsStatus)
 	annotations func(apis.NodeDesired) (map[string]string, *v1alpha1.NodeAnnotationsStatus)
@@ -294,6 +314,20 @@ func nodeServiceDelay(failures int, jitter float64) time.Duration {
 }
 
 func runNodeServiceLoop(ctx context.Context, deps nodeServiceDependencies) error {
+	// A single execution worker serializes Engine effects independently of
+	// heartbeat I/O. Session changes cancel and join it before replacement.
+	var executionCancel context.CancelFunc
+	var executionDone chan struct{}
+	executionSession := ""
+	stopExecution := func() {
+		if executionCancel != nil {
+			executionCancel()
+			<-executionDone
+			executionCancel = nil
+			executionSession = ""
+		}
+	}
+	defer stopExecution()
 	instance, err := deps.newInstance()
 	if err != nil {
 		return err
@@ -303,6 +337,7 @@ func runNodeServiceLoop(ctx context.Context, deps nodeServiceDependencies) error
 	failures := 0
 	defer deps.ready(false)
 	defer func() {
+		stopExecution()
 		if session != "" {
 			end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
@@ -331,9 +366,31 @@ func runNodeServiceLoop(ctx context.Context, deps nodeServiceDependencies) error
 			annotations, annotationsStatus := deps.annotations(desired)
 			sequence++
 			observation := apis.NodeObservation{UID: desired.UID, Generation: desired.Generation, Sequence: sequence, Labels: labels, LabelsStatus: status, Annotations: annotations, AnnotationsStatus: annotationsStatus, Backend: deps.backend(ctx), Service: deps.service}
+			if deps.execute != nil {
+				observation.Service.ExecutionSupported = true
+				observation.Service.ExecutionReason = "UniversalPodDockerPreview"
+			}
 			err = deps.request(ctx, http.MethodPut, "/observation", session, observation, nil)
 		}
 		deps.ready(err == nil)
+		if err != nil {
+			stopExecution()
+		} else if deps.execute != nil && executionSession != session {
+			stopExecution()
+			workerCtx, cancel := context.WithCancel(ctx)
+			executionCancel, executionDone, executionSession = cancel, make(chan struct{}), session
+			go func(session string, desired apis.NodeDesired, done chan struct{}) {
+				defer close(done)
+				for workerCtx.Err() == nil {
+					if executionErr := deps.execute(workerCtx, session, desired); executionErr != nil && workerCtx.Err() == nil {
+						log.FromContext(workerCtx).Error(executionErr, "UniversalPod execution pass failed")
+					}
+					if waitNodeService(workerCtx, 5*time.Second) != nil {
+						return
+					}
+				}
+			}(session, desired, executionDone)
+		}
 		var statusErr *nodeServiceHTTPError
 		if errors.As(err, &statusErr) {
 			if statusErr.Reason == "NodeCredentialDenied" {

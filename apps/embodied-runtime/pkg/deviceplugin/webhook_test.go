@@ -1,10 +1,16 @@
 package deviceplugin
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"testing"
+	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -332,7 +338,7 @@ func pluginForWebhookTest(t *testing.T, wh WebhookConfig, withClientset bool) *P
 
 func TestNewWebhookServer_Disabled(t *testing.T) {
 	p := pluginForWebhookTest(t, WebhookConfig{}, false)
-	s, err := newWebhookServer(p)
+	s, err := newWebhookServer(context.Background(), p)
 	if err != nil {
 		t.Fatalf("expected nil error when disabled, got %v", err)
 	}
@@ -342,21 +348,129 @@ func TestNewWebhookServer_Disabled(t *testing.T) {
 }
 
 func TestNewWebhookServer_NoMacvlan(t *testing.T) {
-	wh := WebhookConfig{Enabled: true, MutatingWebhookConfigName: "wh", ServiceName: "svc", Namespace: "ns", DevinitImage: "img:v1"}
-	p := &Plugin{cfg: PluginConfig{}, webhookCfg: wh} // no HostMacvlans, no clientset
-	s, err := newWebhookServer(p)
-	if err != nil {
-		t.Fatalf("expected nil error when no macvlan, got %v", err)
+	original := devinitBinaryExists
+	devinitBinaryExists = func() bool { return true }
+	t.Cleanup(func() { devinitBinaryExists = original })
+
+	wh := WebhookConfig{Enabled: true, MutatingWebhookConfigName: "wh", ServiceName: "svc", Namespace: "ns", DevinitImage: "img:v1", CASecretName: "ca", CASecretNamespace: "ns"}
+	p := pluginForWebhookTest(t, wh, true)
+	p.cfg.HostMacvlans = nil
+	s, err := newWebhookServer(context.Background(), p)
+	if err != nil || s == nil {
+		t.Fatalf("enabled webhook must serve without local macvlans: server=%v, err=%v", s, err)
 	}
-	if s != nil {
-		t.Fatal("expected nil server when no host_macvlans")
+	server := NewServer(p, "")
+	if server.deviceSrv != nil || !server.plugin.webhookCfg.Enabled {
+		t.Fatal("node without local macvlans must enable admission but not device setup")
+	}
+}
+
+func TestNewWebhookServer_MixedNodeNetworks(t *testing.T) {
+	original := devinitBinaryExists
+	devinitBinaryExists = func() bool { return true }
+	t.Cleanup(func() { devinitBinaryExists = original })
+
+	wh := WebhookConfig{
+		Enabled: true, MutatingWebhookConfigName: "wh", ServiceName: "svc", Namespace: "ns",
+		DevinitImage: "img:v1", CASecretName: "webhook-ca", CASecretNamespace: "ns",
+	}
+	network := pluginForWebhookTest(t, wh, true)
+	network.cfg.Model = "camera"
+	withoutNetwork := &Plugin{cfg: PluginConfig{Model: "camera"}, clientset: network.clientset, webhookCfg: wh}
+	pod := podWithResource(network.cfg.EffectiveResourceName())
+	var firstPatch []byte
+	for _, p := range []*Plugin{network, withoutNetwork} {
+		// Reserve a loopback address without changing the production server API.
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.webhookCfg.Addr = listener.Addr().String()
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s, err := newWebhookServer(context.Background(), p)
+		if err != nil || s == nil {
+			t.Fatalf("local macvlans=%v: server=%v, err=%v", p.cfg.HostMacvlans, s, err)
+		}
+		if err := s.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Stop)
+		secret, err := network.clientset.CoreV1().Secrets("ns").Get(context.Background(), wh.CASecretName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(secret.Data["tls.crt"]) {
+			t.Fatal("missing CA certificate")
+		}
+		transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "svc.ns.svc", MinVersion: tls.VersionTLS12}}
+		t.Cleanup(transport.CloseIdleConnections)
+		client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+		admit := func(pod *corev1.Pod) *admissionv1.AdmissionResponse {
+			t.Helper()
+			review := &admissionv1.AdmissionReview{
+				TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
+				Request:  &admissionv1.AdmissionRequest{UID: "mixed-node", Kind: metav1.GroupVersionKind{Version: "v1", Kind: "Pod"}, Operation: admissionv1.Create, Object: runtime.RawExtension{Raw: rawJSON(t, pod)}},
+			}
+			resp, err := client.Post("https://"+p.webhookCfg.Addr+p.webhookCfg.EffectivePath(), "application/json", bytes.NewReader(rawJSON(t, review)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("admission status=%s", resp.Status)
+			}
+			var result admissionv1.AdmissionReview
+			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Response == nil || !result.Response.Allowed || result.Response.UID != review.Request.UID {
+				t.Fatalf("unexpected admission response: %+v", result.Response)
+			}
+			return result.Response
+		}
+		response := admit(pod)
+		if response.PatchType == nil || *response.PatchType != admissionv1.PatchTypeJSONPatch || len(response.Patch) == 0 {
+			t.Fatal("every same-model endpoint must inject devinit")
+		}
+		if firstPatch == nil {
+			firstPatch = response.Patch
+		} else if !bytes.Equal(response.Patch, firstPatch) {
+			t.Fatalf("admission depends on endpoint's local network: %s != %s", response.Patch, firstPatch)
+		}
+		var ops []struct {
+			Path  string             `json:"path"`
+			Value []corev1.Container `json:"value"`
+		}
+		if err := json.Unmarshal(response.Patch, &ops); err != nil {
+			t.Fatal(err)
+		}
+		if len(ops) != 1 || ops[0].Path != "/spec/initContainers" || len(ops[0].Value) != 1 || ops[0].Value[0].Name != devinitContainerName {
+			t.Fatalf("unexpected patch: %s", response.Patch)
+		}
+		container := ops[0].Value[0]
+		request := container.Resources.Requests[corev1.ResourceName(network.cfg.EffectiveResourceName())]
+		limit := container.Resources.Limits[corev1.ResourceName(network.cfg.EffectiveResourceName())]
+		if container.Image != wh.DevinitImage || request.Cmp(resource.MustParse("1")) != 0 || limit.Cmp(request) != 0 {
+			t.Fatalf("devinit image or device request changed: %+v", container)
+		}
+		injected := pod.DeepCopy()
+		injected.Spec.InitContainers = ops[0].Value
+		if len(admit(injected).Patch) != 0 {
+			t.Fatal("devinit must not be injected twice")
+		}
+		if len(admit(podWithResource("rlinf.io/device-franka")).Patch) != 0 {
+			t.Fatal("unrelated resource must remain untouched")
+		}
 	}
 }
 
 func TestNewWebhookServer_NoClientset(t *testing.T) {
 	wh := WebhookConfig{Enabled: true, MutatingWebhookConfigName: "wh", ServiceName: "svc", Namespace: "ns", DevinitImage: "img:v1"}
 	p := pluginForWebhookTest(t, wh, false) // clientset nil
-	if _, err := newWebhookServer(p); err == nil {
+	if _, err := newWebhookServer(context.Background(), p); err == nil {
 		t.Fatal("expected error when no clientset, got nil")
 	}
 }
@@ -364,7 +478,7 @@ func TestNewWebhookServer_NoClientset(t *testing.T) {
 func TestNewWebhookServer_NoConfigName(t *testing.T) {
 	wh := WebhookConfig{Enabled: true, ServiceName: "svc", Namespace: "ns", DevinitImage: "img:v1"}
 	p := pluginForWebhookTest(t, wh, true)
-	if _, err := newWebhookServer(p); err == nil {
+	if _, err := newWebhookServer(context.Background(), p); err == nil {
 		t.Fatal("expected error when MutatingWebhookConfigName empty, got nil")
 	}
 }
@@ -375,7 +489,7 @@ func TestNewWebhookServer_NoImage(t *testing.T) {
 
 	wh := WebhookConfig{Enabled: true, MutatingWebhookConfigName: "wh", ServiceName: "svc", Namespace: "ns"}
 	p := pluginForWebhookTest(t, wh, true) // no DevinitImage, no discovered initImage
-	s, err := newWebhookServer(p)
+	s, err := newWebhookServer(context.Background(), p)
 	if err != nil {
 		t.Fatalf("expected no error when no devinit image (falls back to busybox), got %v", err)
 	}
@@ -396,7 +510,7 @@ func TestNewWebhookServer_OK(t *testing.T) {
 		DevinitImage:              "rlinf/device-plugin:v1",
 	}
 	p := pluginForWebhookTest(t, wh, true)
-	s, err := newWebhookServer(p)
+	s, err := newWebhookServer(context.Background(), p)
 	if err != nil {
 		t.Fatalf("newWebhookServer: %v", err)
 	}
@@ -419,7 +533,7 @@ func TestNewWebhookServer_AutoDiscoversImage(t *testing.T) {
 	}
 	p := pluginForWebhookTest(t, wh, true)
 	p.disc.initImage = "auto/discovered:v1"
-	s, err := newWebhookServer(p)
+	s, err := newWebhookServer(context.Background(), p)
 	if err != nil {
 		t.Fatalf("newWebhookServer: %v", err)
 	}
@@ -455,5 +569,56 @@ func TestWebhookConfigDefaults(t *testing.T) {
 		if n != want[i] {
 			t.Errorf("dnsNames[%d] = %q, want %q", i, n, want[i])
 		}
+	}
+}
+
+func TestNewWebhookServer_CASecretOwner(t *testing.T) {
+	original := devinitBinaryExists
+	devinitBinaryExists = func() bool { return true }
+	t.Cleanup(func() { devinitBinaryExists = original })
+
+	for _, kind := range []string{"DaemonSet", "ReplicaSet", ""} {
+		t.Run("owner="+kind, func(t *testing.T) {
+			wh := WebhookConfig{
+				Enabled: true, MutatingWebhookConfigName: "wh.example.com",
+				ServiceName: "device-plugin", Namespace: "rlark",
+				CASecretName: "webhook-ca", CASecretNamespace: "rlark",
+			}
+			p := pluginForWebhookTest(t, wh, true)
+			p.disc.ownerRefs = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "plugin-pod", UID: "pod-uid"}}
+			if kind != "" {
+				controller, blockOwnerDeletion := true, true
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: kind, Name: "device-plugin", UID: "controller-uid",
+					Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion,
+				}}}}
+				p.disc.controllerRef = metav1.GetControllerOf(pod)
+			}
+			s, err := newWebhookServer(context.Background(), p)
+			if err != nil || s == nil {
+				t.Fatalf("newWebhookServer: %v", err)
+			}
+			secret, err := p.clientset.CoreV1().Secrets("rlark").Get(context.Background(), wh.CASecretName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "DaemonSet" {
+				if len(secret.OwnerReferences) != 1 {
+					t.Fatalf("expected DaemonSet owner, got %v", secret.OwnerReferences)
+				}
+				owner := secret.OwnerReferences[0]
+				if owner.APIVersion != "apps/v1" || owner.Kind != "DaemonSet" || owner.Name != "device-plugin" || owner.UID != "controller-uid" || owner.BlockOwnerDeletion != nil {
+					t.Fatalf("unexpected CA Secret owner: %v", owner)
+				}
+				if p.disc.controllerRef.BlockOwnerDeletion == nil || !*p.disc.controllerRef.BlockOwnerDeletion {
+					t.Fatal("modified the discovered controller reference")
+				}
+			} else if len(secret.OwnerReferences) != 0 {
+				t.Fatalf("CA Secret must not fall back to Pod ownership: %v", secret.OwnerReferences)
+			}
+			if len(p.disc.ownerRefs) != 1 || p.disc.ownerRefs[0].Kind != "Pod" || p.disc.ownerRefs[0].UID != "pod-uid" {
+				t.Fatal("changed controller Pod ownership")
+			}
+		})
 	}
 }

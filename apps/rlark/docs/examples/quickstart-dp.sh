@@ -17,6 +17,8 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 
 KIND_IMAGE="${KIND_IMAGE:-kindest/node:v1.31.0}"
 IMAGE="localhost:5555/rlark:latest"
+# Keep every generated file under $HOME: Docker Desktop only shares $HOME, not /tmp.
+RUNTIME_DIR="${RLARK_RUNTIME_DIR:-$HOME/.rlark/quickstart}"
 CLUSTER_IDS=()
 CLUSTER_NAME_PREFIX="rlark-data"
 
@@ -46,6 +48,7 @@ if [ ${#CLUSTER_IDS[@]} -eq 0 ]; then
 fi
 
 CLUSTER_COUNT=${#CLUSTER_IDS[@]}
+mkdir -p "$RUNTIME_DIR/rlark"
 
 # =============================================================================
 # Pre-flight checks
@@ -61,7 +64,7 @@ command -v curl    >/dev/null 2>&1 || err "curl is required"
 # before creating or deleting kind clusters. An existing admin token may be
 # supplied through RLARK_TOKEN; otherwise use the local quickstart credentials.
 if [ -z "${RLARK_TOKEN:-}" ]; then
-  ADMIN_PASSWORD=$(kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  ADMIN_PASSWORD=$(kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
     -n default get secret rlark-ui-auth -o json | \
     jq -er '.data["admin-password"] | select(type == "string" and length > 0) | @base64d') || \
     err "Cannot read quickstart admin credentials; supply an admin JWT through RLARK_TOKEN."
@@ -88,6 +91,14 @@ ok "Control plane is reachable"
 REGISTRY_IP=$(container_ip local-registry)
 if [ -z "$REGISTRY_IP" ]; then
   warn "Local registry not found, attempting to start..."
+  if ! docker pull registry:2 2>/dev/null; then
+    if docker pull docker.m.daocloud.io/library/registry:2 2>/dev/null; then
+      docker tag docker.m.daocloud.io/library/registry:2 registry:2
+      docker rmi docker.m.daocloud.io/library/registry:2 2>/dev/null
+    else
+      err "Cannot pull registry:2"
+    fi
+  fi
   docker run -d --name local-registry --restart=always -p 5555:5000 registry:2
   REGISTRY_IP=$(container_ip local-registry)
   [ -n "$REGISTRY_IP" ] || err "Cannot determine the local registry IP address"
@@ -115,7 +126,7 @@ fi
 # =============================================================================
 log "Step 2: Creating kind cluster(s)..."
 
-cat > /tmp/kind-config.yaml << KEOF
+cat > "$RUNTIME_DIR/kind-config.yaml" << KEOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 containerdConfigPatches:
@@ -133,13 +144,13 @@ for i in $(seq 1 $CLUSTER_COUNT); do
     kind delete cluster --name "$CLUSTER_NAME"
   fi
   log "Creating kind cluster: $CLUSTER_NAME"
-  kind create cluster --name "$CLUSTER_NAME" --image "$KIND_IMAGE" --config /tmp/kind-config.yaml
+  kind create cluster --name "$CLUSTER_NAME" --image "$KIND_IMAGE" --config "$RUNTIME_DIR/kind-config.yaml"
 done
 
 # Extract kubeconfigs and connect networks
 for i in $(seq 1 $CLUSTER_COUNT); do
   CLUSTER_NAME="${CLUSTER_NAME_PREFIX}-$i"
-  kind get kubeconfig --name "$CLUSTER_NAME" > "/tmp/kind-kubeconfig-$i"
+  kind get kubeconfig --name "$CLUSTER_NAME" > "$RUNTIME_DIR/kind-kubeconfig-$i"
   docker network connect "$COMPOSE_NETWORK" "${CLUSTER_NAME}-control-plane" 2>/dev/null || true
 done
 
@@ -162,13 +173,13 @@ for i in $(seq 1 $CLUSTER_COUNT); do
   log "Requesting cert for cluster-id: $CID"
   gateway_curl -X POST "http://localhost:9000/api/v1/certificates/agent" \
     -H "Content-Type: application/json" \
-    -d "$(jq -n --arg cid "$CID" '{cluster_id:$cid}')" > "/tmp/rlark/agent-cert-$i.json" || \
+    -d "$(jq -n --arg cid "$CID" '{cluster_id:$cid}')" > "$RUNTIME_DIR/rlark/agent-cert-$i.json" || \
     err "Agent certificate request failed for $CID"
   jq -e 'all(.ca_cert, .agent_cert, .agent_key; type == "string" and length > 0)' \
-    "/tmp/rlark/agent-cert-$i.json" >/dev/null || err "Incomplete agent certificate response for $CID"
-  jq -r .ca_cert "/tmp/rlark/agent-cert-$i.json" > "/tmp/rlark/ca-$i.pem"
-  jq -r .agent_cert "/tmp/rlark/agent-cert-$i.json" > "/tmp/rlark/cert-$i.pem"
-  jq -r .agent_key "/tmp/rlark/agent-cert-$i.json" > "/tmp/rlark/key-$i.pem"
+    "$RUNTIME_DIR/rlark/agent-cert-$i.json" >/dev/null || err "Incomplete agent certificate response for $CID"
+  jq -r .ca_cert "$RUNTIME_DIR/rlark/agent-cert-$i.json" > "$RUNTIME_DIR/rlark/ca-$i.pem"
+  jq -r .agent_cert "$RUNTIME_DIR/rlark/agent-cert-$i.json" > "$RUNTIME_DIR/rlark/cert-$i.pem"
+  jq -r .agent_key "$RUNTIME_DIR/rlark/agent-cert-$i.json" > "$RUNTIME_DIR/rlark/key-$i.pem"
   ok "Certificates for $CID saved"
 done
 
@@ -179,18 +190,18 @@ log "Step 4: Deploying Agents..."
 
 deploy_agent() {
   local i=$1
-  local KC="/tmp/kind-kubeconfig-$i"
+  local KC="$RUNTIME_DIR/kind-kubeconfig-$i"
   local CID="${CLUSTER_IDS[$((i-1))]}"
 
   kubectl --kubeconfig "$KC" create namespace rlark-system 2>/dev/null || true
   kubectl --kubeconfig "$KC" create configmap kcp-kubeconfig \
-    -n rlark-system --from-file=kubeconfig.yaml=/tmp/rlark/kcp-kubeconfig.yaml \
+    -n rlark-system --from-file=kubeconfig.yaml="$RUNTIME_DIR/kcp-kubeconfig.yaml" \
     --dry-run=client -o yaml | kubectl --kubeconfig "$KC" apply -f -
 
   kubectl --kubeconfig "$KC" create secret generic agent-certs -n rlark-system \
-    --from-file=ca-cert.pem="/tmp/rlark/ca-$i.pem" \
-    --from-file=cert.pem="/tmp/rlark/cert-$i.pem" \
-    --from-file=key.pem="/tmp/rlark/key-$i.pem" \
+    --from-file=ca-cert.pem="$RUNTIME_DIR/rlark/ca-$i.pem" \
+    --from-file=cert.pem="$RUNTIME_DIR/rlark/cert-$i.pem" \
+    --from-file=key.pem="$RUNTIME_DIR/rlark/key-$i.pem" \
     --dry-run=client -o yaml | kubectl --kubeconfig "$KC" apply -f -
 
   kubectl --kubeconfig "$KC" apply -f "$SCRIPT_DIR/agent-rbac.yaml"
@@ -218,15 +229,15 @@ deploy_agent() {
   kubectl --kubeconfig "$KC" label node "$NODE_NAME" "node-role.kubernetes.io/control-plane-" 2>/dev/null || true
   kubectl --kubeconfig "$KC" taint node "$NODE_NAME" node-role.kubernetes.io/control-plane:NoSchedule- 2>/dev/null || true
   # Set node-category on the management plane (the push controller treats this label as management-owned)
-  if [ -f /tmp/rlark/admin.kubeconfig ]; then
-    kubectl --kubeconfig /tmp/rlark/admin.kubeconfig --context root-shard \
+  if [ -f "$RUNTIME_DIR/admin.kubeconfig" ]; then
+    kubectl --kubeconfig "$RUNTIME_DIR/admin.kubeconfig" --context root-shard \
       -n "rlark-${CID}" label node "$NODE_NAME" "rlark.io/node-category=cloud" --overwrite 2>/dev/null || true
   fi
 
   echo -e "\033[1;32m[$(date +%H:%M:%S)] ✓\033[0m Agent $i deployed (cluster-id: $CID)"
 }
 export -f deploy_agent log ok warn err
-export SCRIPT_DIR IMAGE CLUSTER_IDS
+export SCRIPT_DIR IMAGE CLUSTER_IDS RUNTIME_DIR
 
 for i in $(seq 1 $CLUSTER_COUNT); do
   deploy_agent "$i"
@@ -262,7 +273,7 @@ echo ""
 echo "Clusters:"
 for i in $(seq 1 $CLUSTER_COUNT); do
   echo "  ${CLUSTER_NAME_PREFIX}-$i  (cluster-id: ${CLUSTER_IDS[$((i-1))]})"
-  echo "    kubeconfig: /tmp/kind-kubeconfig-$i"
+  echo "    kubeconfig: $RUNTIME_DIR/kind-kubeconfig-$i"
 done
 echo ""
 echo "Next:"

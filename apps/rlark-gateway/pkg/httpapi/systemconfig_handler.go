@@ -41,7 +41,7 @@ func validateDeploymentConfig(cfg *deploymentconfig.DeployConfig) error {
 	cfg.ControlPlaneAddress = strings.TrimSpace(cfg.ControlPlaneAddress)
 	cfg.SSHAddress = strings.TrimSpace(cfg.SSHAddress)
 	controlPlaneAddress := cfg.ControlPlaneAddress
-	if cfg.DB != nil || cfg.GatewayDB != nil || cfg.DBMigration != nil || cfg.GatewayDBMigration != nil || cfg.Postgresql != nil || cfg.Docker != nil || cfg.Raw != nil || cfg.Cert != nil {
+	if cfg.NodeAllocationDB != nil || cfg.DB != nil || cfg.GatewayDB != nil || cfg.DBMigration != nil || cfg.GatewayDBMigration != nil || cfg.Postgresql != nil || cfg.Docker != nil || cfg.Raw != nil || cfg.Cert != nil {
 		return fmt.Errorf("deployment defaults only support data-plane agent fields")
 	}
 	if cfg.Kubernetes == nil {

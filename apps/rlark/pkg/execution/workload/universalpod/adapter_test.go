@@ -20,6 +20,24 @@ func compileRequest() workload.CompileRequest {
 	}}
 }
 
+func TestOldConfigurationCannotSatisfyNewTask(t *testing.T) {
+	a := &Adapter{}
+	p, err := a.Compile(context.Background(), compileRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req workload.ObserveRequest
+	req.Plan.Objects = p.Objects
+	req.Instances.Instances = []runtime.Instance{{Phase: "Succeeded", Reason: "TerminalConfigurationConflict", Message: "new run required"}, {Phase: "Succeeded"}}
+	if o, err := a.Observe(context.Background(), req); err != nil || o.Phase != "Pending" || o.Message == "" {
+		t.Fatalf("old success satisfied changed Task: %+v %v", o, err)
+	}
+	req.Instances.Instances[1].Phase = "Failed"
+	if o, err := a.Observe(context.Background(), req); err != nil || o.Phase != "Failed" {
+		t.Fatalf("failure hidden by pending replica: %+v %v", o, err)
+	}
+}
+
 func TestCompileGroupsDeterministically(t *testing.T) {
 	a := &Adapter{}
 	req := compileRequest()

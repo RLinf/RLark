@@ -48,12 +48,11 @@ func (s *Server) registerHTTPSHandlers(r *gin.Engine) {
 	// Sign and revoke certificate endpoints
 	core := api.Group("/core/v1")
 	core.POST("/certificates/issue", s.handleIssueCertificate)
+	core.POST("/certificates/access", s.handleAccessCredentials)
+	core.POST("/certificates/access/:id/revoke", s.handleAccessCredentials)
 	core.POST("/certificates/domain-policy", s.handleDomainCredentialPolicy)
 	core.POST("/certificates/revocations", s.handleCertificateRevocation)
-	core.GET("/ssh-public-keys", s.handlePublicKeys)
-	core.POST("/ssh-public-keys", s.handlePublicKeyCreate)
-	core.GET("/ssh-public-keys/:id", s.handlePublicKeyGet)
-	core.DELETE("/ssh-public-keys/:id", s.handlePublicKeyDelete)
+	s.registerPublicKeyRoutes(core)
 	s.registerSnapshotRoutes(core)
 	node := api.Group("/agent/node")
 	node.POST("session", s.handleNodeSession)
@@ -61,6 +60,9 @@ func (s *Server) registerHTTPSHandlers(r *gin.Engine) {
 	node.POST("heartbeat", s.handleNodeHeartbeat)
 	node.GET("desired", s.handleNodeDesired)
 	node.PUT("observation", s.handleNodeObservation)
+	node.GET("universalpods", s.handleUniversalPodTargets)
+	node.GET("universalpods/:name", s.handleUniversalPodTarget)
+	node.PUT("universalpods/:name/observation", s.handleUniversalPodObservation)
 
 	// Kubernetes API proxy endpoint
 	kubernetes := api.Group("/kubernetes")

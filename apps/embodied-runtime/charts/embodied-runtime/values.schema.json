@@ -1,0 +1,84 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "nodeOverrides": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "host_macvlans": {
+            "$ref": "#/definitions/macvlans"
+          },
+          "robots": {
+            "$ref": "#/definitions/objects"
+          },
+          "macvlans": {
+            "$ref": "#/definitions/objects"
+          },
+          "ros": {
+            "$ref": "#/definitions/ros"
+          }
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "properties": {
+        "hostMacvlans": {
+          "$ref": "#/definitions/macvlans"
+        },
+        "device_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ros": {
+          "$ref": "#/definitions/ros"
+        }
+      }
+    }
+  },
+  "definitions": {
+    "macvlans": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "host_nic": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ip": {
+            "type": "string"
+          },
+          "ip_start": {"type": "string", "format": "ipv4"},
+          "ip_end": {"type": "string", "format": "ipv4"},
+          "gateway": {
+            "type": "string"
+          }
+        },
+        "dependencies": {"ip_start": ["ip_end"], "ip_end": ["ip_start"]}
+      }
+    },
+    "objects": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "ros": {
+      "type": "object",
+      "properties": {
+        "robots": {
+          "$ref": "#/definitions/objects"
+        },
+        "macvlans": {
+          "$ref": "#/definitions/objects"
+        }
+      }
+    }
+  }
+}

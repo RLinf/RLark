@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/gin-gonic/gin"
@@ -14,20 +15,27 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/rlinf/rlark/api/kubeclients/clientset/versioned"
 	listerv1alpha1 "github.com/rlinf/rlark/api/kubeclients/listers/rlark.io/v1alpha1"
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	"github.com/rlinf/rlark/apps/rlark/pkg/nodemetadata"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
 // ClusterInfo defines the aggregate information returned by the cluster APIs.
 type ClusterInfo struct {
 	ID                     string                              `json:"id"`
+	UID                    types.UID                           `json:"uid"`
+	ResourceVersion        string                              `json:"resourceVersion"`
+	TenantID               string                              `json:"tenantId"`
 	AgentNamespace         string                              `json:"agentNamespace"`
+	ClientID               string                              `json:"clientId,omitempty"`
 	Name                   string                              `json:"name"`
 	Type                   string                              `json:"type"`
 	ManagementMode         rlarkv1alpha1.ClusterManagementMode `json:"managementMode"`
@@ -93,10 +101,33 @@ func clusterAgentNamespaceConflict(cluster rlarkv1alpha1.Cluster) bool {
 	return condition != nil && condition.Reason == "AgentNamespaceConflict"
 }
 
+// clusterClientID derives the logical signing scope from the validated, canonical
+// agent namespace. It is never inferred from metadata.name and is omitted when
+// the namespace, mode, or lifecycle cannot prove a unique scope.
+func clusterClientID(cluster rlarkv1alpha1.Cluster) string {
+	if clusterAgentNamespaceConflict(cluster) {
+		return ""
+	}
+	namespace := cluster.Spec.AgentNamespace
+	prefix := apis.RLarkAgentNamespacePrefix
+	if !strings.HasPrefix(namespace, prefix) {
+		return ""
+	}
+	id := strings.TrimPrefix(namespace, prefix)
+	if len(id) > 57 || len(validation.IsDNS1123Label(id)) != 0 {
+		return ""
+	}
+	return id
+}
+
 func buildClusterInfo(cluster rlarkv1alpha1.Cluster, nodes []rlarkv1alpha1.Node, runningJobs int) ClusterInfo {
 	info := ClusterInfo{
 		ID:                     cluster.Name,
+		UID:                    cluster.UID,
+		ResourceVersion:        cluster.ResourceVersion,
+		TenantID:               tenant.IDOf(&cluster),
 		AgentNamespace:         cluster.Spec.AgentNamespace,
+		ClientID:               clusterClientID(cluster),
 		Name:                   cluster.Name,
 		ManagementMode:         cluster.Spec.EffectiveManagementMode(),
 		AccessStatus:           metav1.ConditionUnknown,
@@ -198,7 +229,7 @@ func (g *Gateway) clusterNodes(c *gin.Context) ([]rlarkv1alpha1.Node, error) {
 // writes a task label onto the Node CR, so counting Node labels always yielded
 // zero for Kubernetes clusters; counting the Task phase instead matches the
 // drain/delist gating, which is defined over non-terminal, non-stopped Tasks.
-func (g *Gateway) clusterRunningJobs(c *gin.Context) (map[string]int, error) {
+func (g *Gateway) clusterRunningJobs(c *gin.Context, scope tenantScope) (map[string]int, error) {
 	if g.kubeClient == nil {
 		return map[string]int{}, nil
 	}
@@ -211,7 +242,7 @@ func (g *Gateway) clusterRunningJobs(c *gin.Context) (map[string]int, error) {
 	running := make(map[string]int)
 	for i := range tasks.Items {
 		task := &tasks.Items[i]
-		if !task.DeletionTimestamp.IsZero() {
+		if !task.DeletionTimestamp.IsZero() || !scope.allows(tenant.IDOf(task)) {
 			continue
 		}
 		switch task.Status.Phase {
@@ -224,6 +255,9 @@ func (g *Gateway) clusterRunningJobs(c *gin.Context) (map[string]int, error) {
 
 // listClusters handles the Cluster CR list request.
 func (g *Gateway) listClusters(c *gin.Context) {
+	if g.writeTenantClusters(c, false) {
+		return
+	}
 	if g.kubeClient == nil {
 		c.JSON(http.StatusOK, gin.H{"data": []ClusterInfo{}, "success": true})
 		return
@@ -239,7 +273,7 @@ func (g *Gateway) listClusters(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
-	runningJobs, err := g.clusterRunningJobs(c)
+	runningJobs, err := g.clusterRunningJobs(c, tenantScope{admin: true})
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
@@ -354,7 +388,7 @@ func (g *Gateway) updateClusterWithCleanup(c *gin.Context, update func(*rlarkv1a
 			clusterNodes = append(clusterNodes, node)
 		}
 	}
-	runningJobs, err := g.clusterRunningJobs(c)
+	runningJobs, err := g.clusterRunningJobs(c, tenantScope{admin: true})
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
@@ -663,6 +697,9 @@ func (g *Gateway) restoreCluster(c *gin.Context) {
 }
 
 func (g *Gateway) getCluster(c *gin.Context) {
+	if g.writeTenantClusters(c, true) {
+		return
+	}
 	if g.kubeClient == nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "cluster not found"})
 		return
@@ -699,7 +736,7 @@ func (g *Gateway) getCluster(c *gin.Context) {
 			clusterNodes = append(clusterNodes, node)
 		}
 	}
-	runningJobs, err := g.clusterRunningJobs(c)
+	runningJobs, err := g.clusterRunningJobs(c, tenantScope{admin: true})
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return

@@ -16,7 +16,7 @@ data:
   # controller is enabled; a disabled controller renders just its
   # manager_mode line. http_addr is derived from <controller>.httpPort.
   device-plugin.yaml: |
-    model: {{ .Values.config.model }}
+    model: {{ .Values.config.model | quote }}
     device_count: {{ .Values.config.device_count }}
     skip_register: {{ .Values.config.skip_register }}
 {{- if .Values.config.hostDevices }}
@@ -107,4 +107,27 @@ data:
 {{ toYaml .Values.config.ros2.robots | indent 8 }}
       allowed_launch_packages:
 {{ toYaml .Values.config.ros2.allowed_launch_packages | indent 8 }}
+{{- end }}
+
+{{- if .Values.nodeOverrides }}
+  node-overrides.yaml: |
+{{- $overrides := deepCopy .Values.nodeOverrides }}
+{{- range $node, $config := $overrides }}
+{{- $ros := $config.ros | default dict }}
+{{- range $key := list "robots" "macvlans" }}
+{{- if hasKey $config $key }}
+{{- $_ := set $ros $key (get $config $key) }}
+{{- $_ := set $config "ros" $ros }}
+{{- $_ := unset $config $key }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{ toYaml $overrides | indent 4 }}
+  render.sh: |
+    #!/bin/sh
+    set -eu
+    cp /etc/rlinf/template/device-plugin.yaml /etc/rlinf/rendered/device-plugin.yaml
+    yq '.[strenv(NODE_NAME)] // {}' /etc/rlinf/template/node-overrides.yaml > /tmp/node-config.yaml
+    yq eval-all 'select(fileIndex == 0) * select(fileIndex == 1)' /etc/rlinf/rendered/device-plugin.yaml /tmp/node-config.yaml > /tmp/merged.yaml
+    cp /tmp/merged.yaml /etc/rlinf/rendered/device-plugin.yaml
 {{- end }}

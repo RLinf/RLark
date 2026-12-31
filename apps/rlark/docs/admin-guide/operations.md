@@ -178,7 +178,7 @@ Check the system from control plane to data plane in this order:
 
 #### Main has exited but a Job auxiliary is still running
 
-First check the [BatchJob sidecar prerequisites](../user-guide/jobs.md#batchjob-sidecar-requirements). Agent-driven TERM applies only in non-native sidecar mode to ordinary auxiliaries of an RLark-managed Job, not to init sidecars or persistent workloads. It treats every non-main ordinary container as following main and does not coordinate independently completing work containers.
+First check the [sidecar requirements for ephemeral tasks](../user-guide/jobs.md#sidecar-requirements-for-ephemeral-tasks). Agent-driven TERM applies only in non-native sidecar mode to ordinary auxiliaries of an RLark-managed Job, not to init sidecars or persistent workloads. It treats every non-main ordinary container as following main and does not coordinate independently completing work containers.
 
 1. Check the cluster Agent's configured sidecar mode and its startup log's `nativeSidecarContainers` value. The TERM path is active only when that value is false. On a cluster without native support, select `--sidecar-containers=disabled` if automatic inference is unsuitable, then restart the Agent; forcing `enabled` does not add support. Native mode also leaves existing ordinary-container Pods outside this path.
 2. Inspect the local Pod with `kubectl --kubeconfig <data-plane-kubeconfig> describe pod <pod-name> -n <workload-namespace>`. Confirm that `main` is currently terminated and identify running ordinary auxiliaries. Each target image must provide `sh` and `kill`, and its PID 1 must handle or forward SIGTERM. Use a network-sidecar image with the signal handler; upgrading only the Agent does not update an existing container's binary.
@@ -198,6 +198,16 @@ First check the [BatchJob sidecar prerequisites](../user-guide/jobs.md#batchjob-
    ```
 
 Missing tools or exec permission produces an error; successful exec only confirms that the command ran. Inspect each auxiliary's actual termination and exit code: nonzero exit can fail the Job, and ignoring TERM can keep it running. The Agent does not escalate to SIGKILL or force a successful result. Job completion TTL cannot unblock a non-terminal Job. Implementation details are in the [Agent README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/README.md#ordinary-job-container-shutdown).
+
+#### A Worker cannot reach the Head alias
+
+An alias reaches a Worker through three hops, and each hop can be inspected independently. The alias is published only for a scheduled, non-terminal Pod that has reported both a Node and a local IP; a terminal or deleting report keeps its namespace but stops competing for an allocation.
+
+1. **Declared and reported.** Confirm the management Pod's `spec.aliases` contains the alias, and that the alias is the value the Pod template declared: the Ray adapter derives the Head alias from the task name, so a name change produces a different alias.
+2. **Published to peers.** Confirm the participating namespace's `DomainPeer.spec.pods` lists the alias with the domain IP it should resolve to. A missing entry means the Domain controller has not accepted the report; check Domain reconciliation and any `PodIdentityConflict` reason rather than editing the peer.
+3. **Synchronized into the Pod.** Inspect the Worker's `/etc/hosts` and confirm `<alias>.rlark-domain` maps to the same domain IP, inside the `# BEGIN rlark sidecar` region. NodeServer serves `GET /get_hosts` and `GET /watch_hosts` on the local Unix socket; when the sidecar cannot watch, it falls back to polling. A hosts file that is empty or lacks `localhost` is treated as invalid and left unmodified, so a broken base file blocks every update.
+
+Propagation is asynchronous: a replaced Head reaches the alias only after the new Pod reports, the DomainPeer is updated, and the sidecar rewrites its managed region. Waiting is the correct fix during that window. The mechanism is described in the [network package README](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/network/README.md#key-mechanisms).
 
 #### Placement reports no matching Node
 
@@ -256,3 +266,21 @@ kubectl get domains -A
 
 !!! warning "Diagnostic data safety"
     Record component versions and timestamps when collecting diagnostics. Never include tokens, private keys, or generated credentials in issue reports. Redact passwords from configuration files before sharing.
+
+## Tenants and local accounts
+
+Use the built-in `admin` in the Admin Console to create tenants, assign nodes, and manage infrastructure across tenants. To submit a workload or open a Worker terminal, sign in to the Platform Console with a separate account that belongs to the target tenant. See [Jobs](../user-guide/jobs.md). In a fresh default tenant, `user` holds the ordinary Member role and the Owner is unassigned. To delegate tenant administration, assign a tenant user as Owner through the tenant ownership transfer API. The platform administrator cannot receive membership or ownership.
+
+A platform operator can supply `ownerUsername` and `initialPassword` at tenant creation. The local account, temporary credential, tenant and Owner membership commit together. Omitting the password selects an existing Owner. A tenant Owner can supply `initialPassword` when adding a new member.
+
+An optional tenant description accepts up to 200 Unicode code points on creation or edit. For a new local account or a password change, enter 8–20 characters using at least three of these four groups: A–Z, a–z, 0–9 and `.~!@#$%^&*-_+=`. Only characters from these groups are accepted. Existing accounts can sign in with their stored passwords.
+
+New tenant names are unique ignoring case. Existing duplicate names require an explicit rename by ID. Renaming an account preserves its user ID and is limited to once in seven days.
+
+When changing a membership, refresh the member list after HTTP 409 and check the current roles before retrying. Adding an existing member leaves their roles intact. Transfer ownership to promote the new owner and demote the other owners together.
+
+See [Tenant lifecycle operations](tenant-operations.md) for the scope of suspension and the account and allocation exceptions. The state, suspension policy, reason and audit event are saved together. A second suspension request returns 409 and preserves the first policy. Recording `StopRunning` does not stop existing workloads. Check their actual state separately.
+
+Before releasing a Node allocation, stop new submissions and wait for existing Tasks and Workers to leave the Node. Gateway retains the allocation and returns 409 if it observes occupancy. Dispatch that starts after the check can still race with release.
+
+The tenant overview counts Jobs and Workflows still present in the management API, including finished objects until deletion begins. Allow up to 30 seconds for a successful read to refresh. If the statistics cannot be read, the overview returns 503.

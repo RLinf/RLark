@@ -8,30 +8,29 @@ revocations remain in the same core database; this package does not move them to
 
 ## Interactions and contracts
 
-Server startup checks this table before core schema migration, using its own owner connection before serving.
-An existing table is used unchanged and skips legacy Secret reads. A missing table is created and populated from
-legacy data in one transaction. A transaction advisory lock serializes initialization and key creation.
-Duplicate normalized keys, malformed timestamps, key options and certificates block import without modifying
-source Secrets. Legacy multi-key users remain readable, but new usernames and key contents must be globally unique.
+The admin-mTLS [Core API](../../docs/api/reference.md) serves tenant credentials through either a Kubernetes Secret or PostgreSQL. Gateway owns the personal device configuration. Core treats the manager JSON as opaque and uses the access policy for channel authorization. Other trusted managers can use the same API without Gateway.
 
 ## Key mechanisms
 
-SSH key rows use `db.SSHUserKeyModel`; table and index creation use `db.CreateSSHUserKeysSchema`,
-shared with the initial core migration. Security initialization owns the missing-table check and transaction,
-including legacy import; existing tables skip this helper and import.
+A stable record ID and tenant identify the credential. Parsed public key bytes select one credential for the requested login. Comments survive storage. A unique fingerprint per tenant prevents duplicate registration. PostgreSQL uses repeatable-read pagination and row locks for configuration changes. Secret writes retry with the current resource version. Both backends check the configuration version for replacement and deletion. An optional manager reference enforces scoped uniqueness.
 
-Initialization uses the original public-key table fields and indexes. Failed imports roll back table creation
-and inserted data. Repeated starts do not reload Secrets. Stable wire IDs are
-`sk-<database row ID>`. The core HTTP resource API gets/deletes by stable ID and excludes legacy indices.
-Gateway verifies its submitted username against the retrieved resource before deletion.
-New keys and imported Secret keys retain their OpenSSH comments; only surrounding whitespace is trimmed.
-Authentication parses stored keys and compares key content, so comments and textual formatting do not affect identity.
-Duplicate detection also compares key content. Existing rows are not rewritten.
-Public-key list count/page use a repeatable-read transaction; subject filtering refers to the existing SSH
-principal, not a Gateway account or a Namespace. Fingerprints and algorithms are derived from normalized keys.
-Typed certificate profiles allow only their matching payload. Issuance generates and returns credentials
-synchronously without storing certificates, private keys or issuance operations. It has no query/catalog API;
-retry can issue another certificate. Explicit exact/any revocation matching maps to the existing revocation
+A successful authentication advances a timestamp and IP together if the tenant, record ID and fingerprint match. Replays and older observations leave both fields unchanged. Replacement preserves the summary only for the same material. Configuration versions and update times are independent of observed use. The Secret catalog uses the `rlark.io/ssh-keys.v2` annotation and is subject to the Kubernetes annotation size limit. A write first validates the complete legacy catalog and converts it to that single representation.
+
+Server startup serializes schema initialization and Secret import. A missing table imports the reserved
+default Secret. An existing table assigns unscoped rows to `default` and retains their IDs and metadata.
+The one-time scoped import discovers Secrets in the management namespace by `rlark.io/ssh-key-store=true`.
+Each business Secret has the name `rlark-ssh-keys-<tenant-id>`, the matching `rlark.io/tenant-id`,
+an Opaque type and no deletion timestamp. Historical `rlark-ssh-keys` can omit both labels.
+The database records successful import in the same transaction as the registrations. Duplicate key
+content within an imported tenant, malformed material, conflicting ownership or unavailable source data
+rolls back the import. Restart retries an incomplete import and preserves later key deletions.
+Tenant identity is independent of Namespace placement.
+
+Typed certificate profiles allow only their matching payload. For managed `agent` and `node-service`
+issuance, Server stores queryable public metadata before delivery. Unscoped bootstrap issuance creates
+no record. Node-service private keys are delivered only in the issuance response. Gateway stores Agent
+deployment bundles separately. Retrying can issue another certificate.
+Explicit exact/any revocation matching maps to the existing revocation
 table; an empty stored subject ID represents any subject. Repeated writes retain first reason/time.
 
 Certificate purposes are defined by `CertificateIssue` and its profile payloads;
@@ -45,12 +44,11 @@ directly; persistence normalization remains a Server concern.
 
 Database failures deny key authentication, without Secret fallback. Stop Secret-backed writers before migration;
 keep backups and reconcile post-migration changes before rollback. The original Secret is retained but stale.
-See the [upgrade guide](../../docs/admin-guide/upgrade.md) for operator steps. Existing SSH connections and
-workload-injected authorized keys are not terminated or changed by deleting a bastion key.
+See the [upgrade guide](../../docs/admin-guide/upgrade.md) for operator steps. Deletion denies new Pod channels on existing SSH connections. Open streams and workload keys remain unchanged.
 
 ## Dependency direction
 
-Server consumes this service. Gateway uses Server HTTPS APIs, not this PostgreSQL implementation.
+Server consumes this service. Gateway uses Server HTTPS APIs or the shared Secret implementation. PostgreSQL access stays in Server.
 
 ## Adding or changing an implementation
 

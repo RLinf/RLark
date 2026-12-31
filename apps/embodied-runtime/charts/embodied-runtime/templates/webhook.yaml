@@ -22,12 +22,11 @@ spec:
       port: {{ $port }}
       targetPort: {{ $port }}
 ---
-# MutatingWebhookConfiguration with an EMPTY caBundle. The device plugin
+# MutatingWebhookConfiguration without a declared caBundle. The device plugin
 # auto-generates a self-signed CA on startup and patches this caBundle when it
 # is empty (see pkg/deviceplugin/webhook.go + pkg/mutatingwebhook). The
-# webhook matches CREATE/UPDATE on pods in all namespaces; the handler is a
-# no-op (Allowed, no patch) for pods that do not request the rlinf.io/device
-# resource, so coexisting workloads are unaffected.
+# webhook matches CREATE/UPDATE on pods in all namespaces. Each handler
+# matches the resource advertised by its local plugin; devinit skips hostNetwork.
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
@@ -55,6 +54,5 @@ webhooks:
         namespace: {{ $namespace }}
         path: {{ .Values.webhook.path }}
         port: {{ $port }}
-      # caBundle is intentionally empty — the device plugin fills it.
-      caBundle: ""
+      # caBundle is owned and populated by the device plugin.
 {{- end }}

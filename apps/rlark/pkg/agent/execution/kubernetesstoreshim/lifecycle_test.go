@@ -126,7 +126,8 @@ func TestControlAndNodeRunnersConvergeTogether(t *testing.T) {
 		cancel()
 		for range 2 {
 			select {
-			case <-done:
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
 			case <-time.After(2 * time.Second):
 				t.Error("runner failed to exit")
 			}

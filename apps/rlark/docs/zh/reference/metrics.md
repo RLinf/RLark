@@ -4,7 +4,7 @@ RLark 各组件通过 HTTP `/metrics` 端点暴露 Prometheus 指标。指标名
 
 标签取值均来自 Go 源码中声明的闭集——HTTP 方法与路由模板、状态、outcome、retry class、reason 码、资源类型、phase 等有界维度。对象名、命名空间、UID、任务与运行 ID、原始错误字符串一律不用作标签，因此时间序列数量不会随对象数量或错误文本增长。要定位某个具体异常对象，应先读取指标，再按对象信息查询日志或追踪。
 
-抓取端点以及可选的 Prometheus Operator 集成，详见[完整部署参考](../deployment.md#111-prometheus-metrics)。
+抓取端点以及可选的 Prometheus Operator 集成，详见[完整部署参考](../deployment.md)。
 
 ## Gateway
 

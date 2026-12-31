@@ -36,9 +36,11 @@
 - **4.3 ObservedGeneration** — 是**控制器契约，不是 API Server 保证**。它只表示"写入时该控制器已完成对这个 generation 的协调"。消费者必须把落后于 `metadata.generation` 的 status 视为陈旧，不得据此推断当前 spec。
 - **4.4 Reason 基数** — reason 是**数据而非消息**，同一字符串会被用作 condition reason、Event reason 和指标标签值，取值集合必须有界；用对象名、节点名或错误串拼出的 reason 会让指标序列无限膨胀。
 
-**5. 租户与创建者元数据** — 租户与创建者身份放在 `metadata` 而非 `spec`：租户用标签 `rlark.io/tenant-id`（缺失即逻辑上属于 `default`，以兼容租户元数据出现之前的对象），创建者用注解 `rlark.io/created-by`。
+**5. 租户与创建者元数据** — 租户与创建者身份放在 `metadata` 而非 `spec`：租户用标签 `rlark.io/tenant-id`（缺失即逻辑上属于 `default`，以兼容租户元数据出现之前的对象），创建者用注解 `rlark.io/created-by`（稳定主体 ID），注解 `rlark.io/created-by-username` 保存创建时的用户名，可在无法获取当前名称时用于展示。用户名可能变更或被重新分配，授权依据稳定主体 ID。三者均由服务端按已认证身份写入并覆盖客户端提交的值；更新时从已存储对象重新对齐身份元数据，客户端无法通过改标签把对象搬到另一个租户。派生资源从父对象继承租户与创建者身份。
 
-- **5.1 租户作用域强制** — 每次请求都从已认证主体重新解析租户作用域，而不是读 token 中的值，使成员变更立即生效；`admin` 角色不受限制，无租户归属的调用方返回 403 `FORBIDDEN`，而不是回退到 `default` 租户。
+- **5.1 租户作用域** — 启用应用数据库时，Gateway 按当前租户的角色、资源归属和租户状态授权。暂停期间仍可读取，原本有权限的工作负载写入和执行请求返回 `403 TENANT_SUSPENDED`。平台管理员可跨租户读取工作负载记录；为目标租户管理存储声明等基础设施时需选择有效租户。工作负载写入能力 `workload.write` 和执行能力 `resource.execute` 仅授予相应租户角色。即使未配置应用数据库，平台管理员变更、执行租户工作负载仍返回 `403 FORBIDDEN`。Node 和 Domain 的列表与详情支持有效共享授权，快照查询也需要 `resource.read`。成员可在租户目录查看有 `tenant.read` 权限的所属租户。
+  - MVP 模式的成员会话还受登录租户限制，请求头、路径或终端参数与之冲突时返回 404。详见[当前租户解析](tenancy.md)。
+  - 更新成员时用 `If-Match` 携带上次读取的版本。遇到 409 时先重新读取成员。MVP 模式的 `last_admin` 保护最后一名有效管理员，完整 API 模式的 `last_owner` 保护最后一名有效 Owner。
 
 **6. REST 契约** — Gateway REST API 是稳定业务视图，具有统一的错误结构、统一的分页结构和严格的查询参数校验。
 
@@ -53,6 +55,7 @@
 ## 延伸阅读
 
 - [英文权威页：API Conventions](../../developer-guide/api-conventions.md)
+- [用户、租户与工作负载命名空间](tenancy.md)
 - [项目设计原则](design-principles.md)
 - [CRD 参考](../reference/crd.md)
 - [Gateway API 参考](../api/reference.md)

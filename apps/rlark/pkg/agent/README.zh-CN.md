@@ -1,12 +1,16 @@
 # Agent Startup and Role Supervision
 
+Docker node 模式可显式启用 UniversalPod 执行 preview，装配 Server 限域访问、共享
+Runner 和本机 Driver，不读取 Task Spec 重新编译。执行 worker 与心跳分离，释放或
+替换会话前取消并等待退出。Raw 不提供执行，详见 [英文文档](README.md)。
+
 > 本页描述数据面 Agent 入口包：类型化启动配置、角色构建、隧道监督与本地 HTTP 接口面。英文版 [README.md](./README.md) 为权威版本；若有歧义，以英文版为准。
 
 本目录包含数据面 Agent 的入口点：类型化启动配置、角色构建、隧道监督以及本地 HTTP 接口面。该实现所服务的设计契约记录在 [`apps/rlark/docs/developer-guide/runtime-provider.md`](../../docs/developer-guide/runtime-provider.md)。
 
 ## Scope
 
-Agent 将环境变量、文件和 CLI 输入一次性解析为类型化配置，然后只构建所选模式需要的角色。它不维护 Runtime 注册表、不支持 Runtime 热切换，也不提供 Docker 或 Raw Driver。
+Agent 将环境变量、文件和 CLI 输入一次性解析为类型化配置，然后构建所选模式需要的角色。它不支持 Runtime 热切换或 Raw Driver；Docker Driver 要求显式启用 preview。
 
 规范化的 `kubernetes` 映射到现有的 `Kubernetes` AgentType、Provider kind 和 claimant 作用域。持久化的 Runtime 选择器从不被转为小写。`cluster`+`external` 与 `cluster`+`embedded` 构建同一套单一的 Kubernetes Task 装配，并注入可信执行选项。`node`-only 模式没有 Task 装配和 assignment controller；embedded 节点服务独立于 cluster 的 leadership 运行，共享同一个 cancel/join 边界。
 

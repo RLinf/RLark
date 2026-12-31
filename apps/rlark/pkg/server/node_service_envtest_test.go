@@ -458,7 +458,7 @@ func TestNodeServiceMultiServerAgainstAPIServer(t *testing.T) {
 		for _, mutate := range []func(*v1alpha1.Cluster){
 			func(c *v1alpha1.Cluster) { c.Spec.ManagementMode = v1alpha1.ClusterManagementModeClusterAgent },
 			func(c *v1alpha1.Cluster) { c.Spec.ManagementMode = "" },
-			func(c *v1alpha1.Cluster) { tenant.SetIdentity(c, "foreign", "") },
+			func(c *v1alpha1.Cluster) { tenant.SetIdentity(c, "foreign", "", "") },
 			func(c *v1alpha1.Cluster) { c.Spec.Delisted = true },
 			func(c *v1alpha1.Cluster) { c.Spec.AgentNamespace = "other-scope" },
 		} {

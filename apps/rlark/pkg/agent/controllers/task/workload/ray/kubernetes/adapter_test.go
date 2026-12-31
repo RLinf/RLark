@@ -20,6 +20,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
 	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/workload"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 func TestRayKubernetesAdaptersCompileLegacyWorkloadWithoutResourceDrift(t *testing.T) {
@@ -37,6 +38,8 @@ func TestRayKubernetesAdaptersCompileLegacyWorkloadWithoutResourceDrift(t *testi
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			task := compileTask(test.kind)
+			tenant.SetIdentity(task, "te-business", "u-founder", "alice")
+			tenant.SetIdentity(task.Spec.Workload.Template, "wrong", "spoofed", "spoof")
 			snapshot, err := compatibility.DecodeTask(task)
 			if err != nil {
 				t.Fatal(err)
@@ -59,6 +62,9 @@ func TestRayKubernetesAdaptersCompileLegacyWorkloadWithoutResourceDrift(t *testi
 			}
 			if err := json.Unmarshal(primary.Manifest.Object, &compiled); err != nil {
 				t.Fatal(err)
+			}
+			if tenant.IDOf(&compiled.Spec.Template) != "te-business" || compiled.Spec.Template.Annotations[tenant.CreatedByAnnotation] != "u-founder" || task.Spec.Workload.Template.Annotations[tenant.CreatedByAnnotation] != "spoofed" {
+				t.Fatal("compiled Pod ownership did not come exclusively from the stored Task")
 			}
 			if _, found := compiled.Spec.Template.Annotations[kubernetesobjects.ManagementTaskDomainAnnotation]; found {
 				t.Fatalf("Workload Adapter still writes network domain annotation: %#v", compiled.Spec.Template.Annotations)

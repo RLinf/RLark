@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,6 +24,8 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
+	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
+	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
 	"github.com/rlinf/rlark/apps/rlark/pkg/testutil"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
@@ -70,6 +73,12 @@ func (c *failingNamedGetClient) Get(ctx context.Context, key client.ObjectKey, o
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := batchv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -154,10 +163,7 @@ func TestBuildManagementPodIdentityOwnerAndUnknown(t *testing.T) {
 		Status:     corev1.PodStatus{Phase: corev1.PodUnknown},
 	}
 
-	got, err := r.buildRLarkPodFromK8sPod(context.Background(), local, "task", "agent-a", "task-uid")
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := r.buildRLarkPodFromK8sPod(local, task)
 	for key, want := range map[string]string{
 		rlarkv1alpha1.PodLabelTaskName:          utils.ParentLabelValue("task"),
 		rlarkv1alpha1.PodLabelTaskUID:           "task-uid",
@@ -194,9 +200,6 @@ func TestBuildManagementPodIdentityOwnerAndUnknown(t *testing.T) {
 		t.Fatalf("owner references = %+v, want verified Task", got.OwnerReferences)
 	}
 
-	if _, err = r.buildRLarkPodFromK8sPod(context.Background(), local, "task", "agent-a", "stale-uid"); err == nil {
-		t.Fatal("stale Task UID was accepted")
-	}
 }
 
 func TestLegacyManagementPodBackfillPreservesMetadata(t *testing.T) {
@@ -539,17 +542,17 @@ func TestOrphanSweepResetsMalformedStaleSince(t *testing.T) {
 func TestOrphanSweepRecoveryUpdatesStatusAndClearsStale(t *testing.T) {
 	scheme := testScheme(t)
 	task := &rlarkv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "agent-a", UID: "task-uid"}}
-	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "work", UID: "pod-uid", Annotations: map[string]string{
+	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: apis.Namespace, UID: "pod-uid", Annotations: map[string]string{
 		"rlark.io/management-task-name": "task", "rlark.io/management-task-namespace": "agent-a", "rlark.io/management-task-uid": "task-uid",
 	}}, Spec: corev1.PodSpec{NodeName: "node-a"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2"}}
-	pod := managementPod("pod-uid", "agent-a", "work", "pod", "pod-uid")
+	pod := managementPod("pod-uid", "agent-a", apis.Namespace, "pod", "pod-uid")
 	pod.Labels[rlarkv1alpha1.PodLabelTaskName] = "task"
 	pod.Labels[rlarkv1alpha1.PodLabelTaskUID] = "task-uid"
 	pod.Spec.TaskName, pod.Spec.TaskNamespace = "task", "agent-a"
 	pod.Annotations = map[string]string{staleSinceAnnotation: time.Now().Add(-time.Minute).Format(time.RFC3339Nano)}
 	pod.Status = rlarkv1alpha1.PodStatus{Phase: rlarkv1alpha1.PodPhaseUnknown, Message: "Stale: local Pod is missing or its identity changed"}
 	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Pod{}).WithObjects(pod, task).Build()
-	sweeper := NewOrphanSweeper(NewPodController(base.Controller{ManagementClient: management, LocalKubeClient: fake.NewClientBuilder().WithScheme(scheme).WithObjects(local).Build(), ManagementNamespace: "agent-a"}), time.Minute, 10)
+	sweeper := NewOrphanSweeper(NewPodController(base.Controller{ManagementClient: management, LocalKubeClient: fake.NewClientBuilder().WithScheme(scheme).WithObjects(local, trustedStatefulSet(local, task)).Build(), ManagementNamespace: "agent-a"}), time.Minute, 10)
 	if err := sweeper.Sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -569,14 +572,14 @@ func TestOrphanSweepRecoversLegacyStatefulSetPodWithoutTaskUID(t *testing.T) {
 	}
 	task := &rlarkv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "agent-a", UID: "task-uid"}}
 	controller := true
-	statefulSet := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "work", UID: "sts-uid", Annotations: map[string]string{
+	statefulSet := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: task.Name, Namespace: apis.Namespace, UID: "sts-uid", Annotations: map[string]string{
 		"rlark.io/management-task-name": "task", "rlark.io/management-task-namespace": "agent-a", "rlark.io/management-task-uid": "task-uid",
 	}}}
-	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "work", UID: "pod-uid", Annotations: map[string]string{
+	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: apis.Namespace, UID: "pod-uid", Annotations: map[string]string{
 		"rlark.io/management-task-name": "task", "rlark.io/management-task-namespace": "agent-a",
 	}, OwnerReferences: []metav1.OwnerReference{{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "StatefulSet", Name: statefulSet.Name, UID: statefulSet.UID, Controller: &controller}}},
 		Spec: corev1.PodSpec{NodeName: "node-a"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2"}}
-	pod := managementPod("pod-uid", "agent-a", "work", "pod", "pod-uid")
+	pod := managementPod("pod-uid", "agent-a", apis.Namespace, "pod", "pod-uid")
 	pod.Labels[rlarkv1alpha1.PodLabelTaskName] = "task"
 	pod.Labels[rlarkv1alpha1.PodLabelTaskUID] = "task-uid"
 	pod.Spec.TaskName, pod.Spec.TaskNamespace = "task", "agent-a"
@@ -600,13 +603,13 @@ func TestOrphanSweepRecoversLegacyStatefulSetPodWithoutTaskUID(t *testing.T) {
 func TestOrphanSweepConservativelyBackfillsLegacyIdentity(t *testing.T) {
 	scheme := testScheme(t)
 	task := &rlarkv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "agent-a", UID: "task-uid"}, Spec: rlarkv1alpha1.TaskSpec{Placement: rlarkv1alpha1.TaskPlacementSpec{}}}
-	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "work", UID: "pod-uid", Annotations: map[string]string{
+	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: apis.Namespace, UID: "pod-uid", Annotations: map[string]string{
 		"rlark.io/management-task-name": "task", "rlark.io/management-task-namespace": "agent-a", "rlark.io/management-task-uid": "task-uid",
 	}}}
-	legacy := managementPod("pod-uid", "", "work", "pod", "")
+	legacy := managementPod("pod-uid", "", apis.Namespace, "pod", "")
 	legacy.Spec.TaskName, legacy.Spec.TaskNamespace, legacy.Spec.Domain = "task", "agent-a", "domain-a"
 	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Pod{}).WithObjects(legacy, task).Build()
-	sweeper := NewOrphanSweeper(NewPodController(base.Controller{ManagementClient: management, LocalKubeClient: fake.NewClientBuilder().WithScheme(scheme).WithObjects(local).Build(), ManagementNamespace: "agent-a"}), time.Minute, 10)
+	sweeper := NewOrphanSweeper(NewPodController(base.Controller{ManagementClient: management, LocalKubeClient: fake.NewClientBuilder().WithScheme(scheme).WithObjects(local, trustedStatefulSet(local, task)).Build(), ManagementNamespace: "agent-a"}), time.Minute, 10)
 	sweeper.now = func() time.Time { return time.Now() }
 	if err := sweeper.Sweep(context.Background()); err != nil {
 		t.Fatal(err)
@@ -724,10 +727,7 @@ func TestManagementPodLabelsHoldLongNames(t *testing.T) {
 	r := &pushPodReconciler{c: NewPodController(base.Controller{ManagementClient: management, ManagementNamespace: "agent-a"})}
 	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: localName, Namespace: "work", UID: "pod-uid"}}
 
-	got, err := r.buildRLarkPodFromK8sPod(context.Background(), local, taskName, "agent-a", "task-uid")
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := r.buildRLarkPodFromK8sPod(local, task)
 	for key, want := range map[string]string{
 		rlarkv1alpha1.PodLabelTaskName:     utils.ParentLabelValue(taskName),
 		rlarkv1alpha1.PodLabelLocalPodName: utils.ParentLabelValue(localName),
@@ -754,7 +754,7 @@ func TestOrphanSweepBackfillsLabelsForLongNames(t *testing.T) {
 	domainName := strings.Repeat("domain1domain2domain3", 4)
 	task := &rlarkv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: taskName, Namespace: "agent-a", UID: "task-uid"}}
 	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: localName, Namespace: "work", UID: "pod-uid",
+		Name: localName, Namespace: apis.Namespace, UID: "pod-uid",
 		Annotations: map[string]string{
 			"rlark.io/management-task-name":      taskName,
 			"rlark.io/management-task-namespace": "agent-a",
@@ -764,7 +764,7 @@ func TestOrphanSweepBackfillsLabelsForLongNames(t *testing.T) {
 	legacy := &rlarkv1alpha1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "pod-uid", Namespace: "agent-a"},
 		Spec: rlarkv1alpha1.PodSpec{
-			PodName: localName, PodNamespace: "work",
+			PodName: localName, PodNamespace: apis.Namespace,
 			TaskName: taskName, TaskNamespace: "agent-a", Domain: domainName,
 		},
 	}
@@ -772,7 +772,7 @@ func TestOrphanSweepBackfillsLabelsForLongNames(t *testing.T) {
 		WithStatusSubresource(&rlarkv1alpha1.Pod{}).WithObjects(task, legacy).Build()}
 	sweeper := NewOrphanSweeper(NewPodController(base.Controller{
 		ManagementClient:    management,
-		LocalKubeClient:     fake.NewClientBuilder().WithScheme(scheme).WithObjects(local).Build(),
+		LocalKubeClient:     fake.NewClientBuilder().WithScheme(scheme).WithObjects(local, trustedStatefulSet(local, task)).Build(),
 		ManagementNamespace: "agent-a",
 	}), time.Minute, 10)
 
@@ -980,7 +980,7 @@ func TestOrphanSweepMigratesNamesAlongsideDigestLabels(t *testing.T) {
 
 	task := &rlarkv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: taskName, Namespace: "agent-a", UID: "task-uid"}}
 	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: localPodName, Namespace: "work", UID: "pod-uid",
+		Name: localPodName, Namespace: apis.Namespace, UID: "pod-uid",
 		Annotations: map[string]string{
 			"rlark.io/management-task-name":      taskName,
 			"rlark.io/management-task-namespace": "agent-a",
@@ -990,7 +990,7 @@ func TestOrphanSweepMigratesNamesAlongsideDigestLabels(t *testing.T) {
 
 	// The Pod an earlier agent stored: the identity labels are present, but
 	// nothing carries the names, so only the annotations can repair it.
-	pod := managementPod("pod-uid", "agent-a", "work", localPodName, "pod-uid")
+	pod := managementPod("pod-uid", "agent-a", apis.Namespace, localPodName, "pod-uid")
 	pod.Labels[rlarkv1alpha1.PodLabelLocalPodName] = utils.ParentLabelValue(localPodName)
 	pod.Labels[rlarkv1alpha1.PodLabelTaskName] = utils.ParentLabelValue(taskName)
 	pod.Labels[rlarkv1alpha1.PodLabelTaskUID] = "task-uid"
@@ -1000,7 +1000,7 @@ func TestOrphanSweepMigratesNamesAlongsideDigestLabels(t *testing.T) {
 	management := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&rlarkv1alpha1.Pod{}).WithObjects(pod, task).Build()
 	sweeper := NewOrphanSweeper(NewPodController(base.Controller{
 		ManagementClient:    management,
-		LocalKubeClient:     fake.NewClientBuilder().WithScheme(scheme).WithObjects(local).Build(),
+		LocalKubeClient:     fake.NewClientBuilder().WithScheme(scheme).WithObjects(local, trustedStatefulSet(local, task)).Build(),
 		ManagementNamespace: "agent-a",
 	}), time.Minute, 10)
 	if err := sweeper.Sweep(context.Background()); err != nil {
@@ -1028,4 +1028,11 @@ func TestOrphanSweepMigratesNamesAlongsideDigestLabels(t *testing.T) {
 	if got.Annotations[staleSinceAnnotation] != "" {
 		t.Fatalf("swept Pod kept a stale marker: %q", got.Annotations[staleSinceAnnotation])
 	}
+}
+
+// trustedStatefulSet attaches the Pod to the UID-bound Task root observed during a sweep.
+func trustedStatefulSet(p *corev1.Pod, task *rlarkv1alpha1.Task) *appsv1.StatefulSet {
+	root := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: task.Name, Namespace: p.Namespace, UID: "workload-uid", Annotations: kubernetesobjects.WorkloadAnnotations(task)}}
+	p.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(root, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
+	return root
 }

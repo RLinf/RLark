@@ -325,3 +325,75 @@ func TestTagSelectorsWithoutSelectorsLeaveTheQueryUntouched(t *testing.T) {
 		t.Fatalf("an empty tag selector changed the query\nbefore: %s\n after: %s", before, after)
 	}
 }
+
+// TestVisibilitySelectorWithoutRestrictionLeavesTheQueryUntouched keeps the
+// unrestricted case free of a predicate, so an administrator list and a list
+// without a tenant context keep their existing SQL shape.
+func TestVisibilitySelectorWithoutRestrictionLeavesTheQueryUntouched(t *testing.T) {
+	bunDB := bun.NewDB(nil, pgdialect.New())
+	base := bunDB.NewSelect().Model(&LatestJobModel{})
+	before := base.String()
+
+	for _, visibility := range []*VisibilitySelector{
+		nil,
+		{},
+		{LabelKey: tenant.IDLabel},
+	} {
+		if after := applyVisibilitySelector(base, "lj", visibility).String(); after != before {
+			t.Fatalf("an empty visibility selector changed the query\nbefore: %s\n after: %s", before, after)
+		}
+	}
+}
+
+// TestVisibilitySelectorJoinsOwnershipAndSharedNames pins the disjunction. A
+// shared resource is visible although another tenant owns it, so the ownership
+// predicate and the name predicate have to be combined with OR. Joining them
+// with AND would hide exactly the resources the binding grants.
+func TestVisibilitySelectorJoinsOwnershipAndSharedNames(t *testing.T) {
+	bunDB := bun.NewDB(nil, pgdialect.New())
+	visibility := &VisibilitySelector{
+		LabelKey:    tenant.IDLabel,
+		LabelValues: []string{"default", "acme"},
+		Names:       []string{"node-shared"},
+	}
+
+	sql := applyVisibilitySelector(bunDB.NewSelect().Model(&LatestJobModel{}), "lj", visibility).String()
+	if !strings.Contains(sql, " OR ") {
+		t.Fatalf("ownership and shared names are not combined with OR: %s", sql)
+	}
+	if !strings.Contains(sql, "COALESCE(NULLIF(") {
+		t.Fatalf("the tenant label is not normalized: %s", sql)
+	}
+	if !strings.Contains(sql, `'{"default","acme"}'`) {
+		t.Fatalf("the caller tenants are not bound as a PostgreSQL array: %s", sql)
+	}
+	if !strings.Contains(sql, `'{"node-shared"}'`) || !strings.Contains(sql, ".name = ANY(") {
+		t.Fatalf("the shared names are not bound as a name predicate: %s", sql)
+	}
+}
+
+// TestVisibilitySelectorHandlesOneSidedRestrictions covers the two degenerate
+// cases so that a missing side does not render an empty disjunct that always
+// matches.
+func TestVisibilitySelectorHandlesOneSidedRestrictions(t *testing.T) {
+	bunDB := bun.NewDB(nil, pgdialect.New())
+
+	ownership := applyVisibilitySelector(bunDB.NewSelect().Model(&LatestJobModel{}), "lj", &VisibilitySelector{
+		LabelKey:    tenant.IDLabel,
+		LabelValues: []string{"acme"},
+	}).String()
+	if strings.Contains(ownership, " OR ") || !strings.Contains(ownership, "COALESCE(NULLIF(") {
+		t.Fatalf("an ownership only selector is not a plain label predicate: %s", ownership)
+	}
+
+	shared := applyVisibilitySelector(bunDB.NewSelect().Model(&LatestJobModel{}), "lj", &VisibilitySelector{
+		LabelKey: tenant.IDLabel,
+		Names:    []string{"node-shared"},
+	}).String()
+	if strings.Contains(shared, " OR ") || strings.Contains(shared, "COALESCE(NULLIF(") {
+		t.Fatalf("a names only selector must not restrict ownership: %s", shared)
+	}
+	if !strings.Contains(shared, "lj.name = ANY(") {
+		t.Fatalf("a names only selector lost the name predicate: %s", shared)
+	}
+}

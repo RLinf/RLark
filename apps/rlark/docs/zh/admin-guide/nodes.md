@@ -137,10 +137,13 @@ kubectl -n <agent-namespace> get tasks.rlinf.io <task> \
 
 请先排空节点，等待任务全部迁移或停止（`Draining` Condition 的 reason 达到 `DrainComplete`）。拒绝响应列出仍在节点上的 Task 名。取消纳管前需将管理 Node 暂停调度（`spec.unschedulable=true`），包括 Agent 未连接的节点。范围与实例前提以 [API 参考](../api/reference.md) 为准。
 
-控制台以 `status.activeWorkloads.rlarkManaged` 作为工作负载提示，该计数不含非 RLark
-系统 Pod。部分控制台路径仍允许尝试取消纳管未暂停调度的离线节点；API 仍要求先
-暂停调度，并在存在 Task 观察时返回 `409 Conflict`。控制台不提供暂停操作时，
-先通过管理 API 设置暂停调度。
+在**集群列表**打开集群，进入**节点管理**。未纳管节点区域会区分集群没有 Kubernetes
+节点和所有节点均已纳管。获取清单失败时，检查集群 Agent 连接和列出、读取、修改节点的权限。
+如果无法确认标签是否变更，先刷新清单核对，再决定是否重试。
+
+离线节点也要先选择**暂停调度**。暂停调度且 `status.activeWorkloads.rlarkManaged` 为零时，
+控制台允许选择**取消纳管**。该计数不含系统 Pod。API 还会独立检查 Task 观察结果，
+仍有任务时返回 `409 Conflict`。
 
 删除入口会在删除 CR 前释放受影响的 Task 中指向该节点的 `spec.drainRequests`，因此即使 Node Agent 离线、无法再 reconcile 该节点，这些 Task 也能恢复运行。作为最后兜底，控制面会为每个 Node 添加 `rlark.io/node-drain-request-cleanup` finalizer：若通过其他路径（例如 `kubectl delete`）删除节点，该 finalizer 会在删除完成前执行同样的释放逻辑，不依赖 Gateway 或 Node Agent 在线。
 
@@ -148,7 +151,21 @@ kubectl -n <agent-namespace> get tasks.rlinf.io <task> \
 
 ## 节点标签与管理元数据
 
-管理员描述使用管理 metadata 编辑器，持续后端维护通过 API 写 Spec，单次原生编辑
+管理员描述使用管理属性编辑器；持续后端维护及受支持的单次原生编辑使用数据面元数据分区。
+元数据表格提供搜索、标签／注解切换，以及支持每页数量选择的共享分页。Docker/Raw 不支持的
+单次编辑／删除，以及已持续维护键上的单次操作保持可见、置灰并说明原因；受管键使用编辑维护值
+或取消维护，系统键只读。节点列表操作及忙碌提示区分 namespace/name，本地结果不会套用到替换
+UID 的节点。排空响应未返回更新对象时重新读取，不在前端编造操作记录。
+维护反馈翻译已知状态，悬停保留机器值，未知状态原样显示。缺失反馈明确标记为尚未上报，
+不视为成功。控制台同时显示标签和注解两类反馈摘要及 `observedAt`；当前状态要求
+`observedGeneration`、`desiredRevision` 匹配，`Applied` 还要求 `appliedRevision` 匹配且
+观察时间有效。旧 generation 或错误 revision 的反馈标记为过期，不显示为当前成功。
+单次编辑、删除或持续维护写入结果不确定时不会自动重试：编辑器保留草稿与错误上下文，
+要求先重新读取并核对 Node，再由用户显式提交；丢弃不确定警告前需要确认。重新读取会以最新
+Node 作为下一次比较基线：若确认持续维护或取消维护意图已经生效，编辑器会关闭并刷新，不再
+提供重复提交；否则允许用户显式再次提交。本地校验或预检失败不会把写入结果标记为不确定。
+浮动面板操作区位于可滚动表单／预览区域之外。
+直接 API 客户端通过 Spec 或对应转发路由提交，单次原生编辑
 使用 relay。各 map 及其[写入边界](../api/reference.md)以 API 参考为准，不要把后端
 观察值当作管理员配置。手工清理前先调查归属不明确的历史管理元数据；自动发现
 不会自动规范化它们。不要删除底层 ownership 记录来绕过
@@ -158,9 +175,10 @@ HTTP 409；从 Spec 释放期望键并等待调谐，或检查实例冲突。
 清理机制与重试边界见
 [Node 包文档](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/node/README.md)。
 
-Docker/Raw 的观察是 Agent
-私有状态，不是 Docker 或容器元数据。不要在 Node annotations 中存放秘密：
-有权读取管理 Node 的主体也能读取数据面观察。
+Docker/Raw 的观察是 Agent 私有状态，不是 Docker 或容器元数据，也不是容器或进程的
+labels/annotations；控制台在元数据编辑器中标注该来源。不要在管理属性或 Node annotations
+中存放凭据、私钥或其他秘密：注解不会按 Secret 保护，有权读取管理 Node 的主体也能读取
+数据面观察。
 
 ### 持续维护数据面 annotations
 
@@ -287,7 +305,25 @@ Docker/Raw 使用私有文件而非原生 Node metadata，恢复边界见[节点
 - Kubernetes 标签归属和重试机制见
   [Node 调谐包](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/node/README.md)。
   Docker/Raw 私有持久化与恢复见[节点服务接入](node-service-access.md)，都不授予执行。
-- 管理员标签编辑器通过 `patch-labels` 单次修改底层标签，不保存 `spec.nodeLabels`，也不请求持续维护；持续维护编辑器尚不可用。仅 API 提供的 `patch-annotations` 同样单次编辑原生 Kubernetes 注解，不保存 `spec.nodeAnnotations`，没有对应的注解转发 UI。请求格式、限制和 ownership 边界见 [API 参考](../api/reference.md)。
+- 管理员节点详情使用**概览／管理属性／数据面元数据**分区。管理属性在浮动面板中
+  编辑，只写明确修改的管理面注解。清空保存空字符串；分类写规范布尔值，包括 false，
+  不删除历史元数据。数据面元数据分别展示 `spec.nodeLabels`／`spec.nodeAnnotations`
+  期望值、观察值和应用反馈，系统保留键只读。**持续维护**写持久意图；**取消维护**
+  移除意图并请求按归属清理，不是保留当前底层值。Kubernetes 未维护的键可使用
+  **单次编辑**或**删除**，分别调用 `patch-labels`／`patch-annotations`，不修改 Spec。
+  Docker/Raw 只提供持续维护。提交后需检查当前 generation 的反馈及观察状态。
+  控制台在写 Spec 前重读实例身份并检测变化，不接管归属冲突，也不提供恢复 API。
+  请求限制与归属边界见 [API 参考](../api/reference.md)。
+
+列表多选后显示**批量设置**，打开浮动面板。仅修改已启用的管理属性，清空保存显式
+空值。**预览变更**展示目标节点和前后值，随后**确认应用**。保存前按 UID 重读并核验每个目标，逐节点显示结果，不提供跨节点事务；重试
+只针对失败节点，不重复成功写入。并发变化要求关闭面板后基于刷新状态重新打开。
+请求进行中禁用关闭。未提交修改阻止应用内导航，需先关闭或取消编辑；取消前提示
+确认丢弃修改。
+写入完成后响应失败时，重试先重读目标，已匹配的值视为完成，不重复发送同一补丁。
+浏览器前进／后退遵循同一保护。周期刷新失败时保留最近加载的节点和编辑草稿，并显示错误。
+管理员节点链接包含命名空间和名称；历史名称链接仅在可见节点唯一匹配时解析，存在歧义时
+需从列表选择明确范围的节点。
 
 ### 一次性原生元数据编辑
 
@@ -305,18 +341,21 @@ curl --fail-with-body -X PATCH \
 重试前检查原生状态。Gateway 和 Agent 需安装匹配版本；不支持注解转发的 Agent
 会拒绝请求。Docker、Raw 和 NodeOnly 不支持此转发。
 
-当前控制台标签编辑器可能将观察到的保留键一并提交，即使本意只修改自定义键，
-整个请求也会被拒绝。可通过 API 仅提交目标自定义键，不要删除系统键或 ownership
+数据面元数据编辑器将保留键设为只读，只提交选中的自定义键。
+不要删除系统键或 ownership
 记录来让编辑器成功。请求限制以 [API 参考](../api/reference.md)为准。
 
 ### 编辑管理员元数据
 
-管理员在管理后台每个节点的管理面板中编辑这些元数据。管理后台还提供批量编辑：在节点列表中选中节点，只启用需要修改的字段并应用。未启用的字段保持原值，清空已启用的字段即删除对应注解。一个节点可同时属于多个分类，并同时具有 GPU 型号和具身设备型号。Agent 刷新 Kubernetes 自动发现状态时会保留这些注解。
+管理员在管理后台节点的管理属性分区编辑这些元数据。批量编辑从列表多选进入，只启用需要修改的字段；未启用字段保持原值，清空保存显式空字符串。管理属性包括物理位置、区域（`rlark.io/region`）、GPU 型号、设备型号和分类；节点可同时属于多个分类，并同时具有 GPU 型号和具身设备型号。Agent 刷新 Kubernetes 自动发现状态时会保留这些注解。
 
-当前控制台清空文本或取消分类时发送删除标记，可能使 Gateway／Job 重新读取旧值，
-不表示明确为空。需要明确清空时，通过管理 API 按 [描述契约](../api/reference.md)
-将文本设为 `""`，或将三个分类布尔值全部设为 `"false"`。控制台描述显示和分组
-限制见[集群与节点](../user-guide/clusters-nodes.md)。
+有管理面覆盖值的字段提供**移除覆盖值**操作：确认后通过 Node merge patch
+（`metadata.annotations[key] = null`）删除该注解，并恢复旧标签／观察值兼容读取；
+这与清空为 `""` 不同，后者保留键并阻断回退。移除只修改明确字段并携带
+UID／resourceVersion 前置条件。文本清空保存 `""`；分类编辑写全部三个规范布尔值，
+未选择项保存 `"false"`，不删除历史值。管理 API 使用同一
+[描述契约](../api/reference.md)，控制台描述显示和分组规则见
+[集群与节点](../user-guide/clusters-nodes.md)。
 
 ### 业务工作区中的节点可见性
 
@@ -324,6 +363,8 @@ curl --fail-with-body -X PATCH \
 可见性不授予工作负载能力，也不绕过后端放置检查。
 
 ## 查看节点资源
+
+在**集群列表 → 集群详情 → 节点资源**中，**任务数**按节点上有活跃 Worker 的任务去重统计。悬停在数字上可查看任务名称。回收节点前，请先停止或迁移活跃任务。任务数为空仍可能存在占用，能否回收以服务端校验为准。
 
 打开管理后台 → 节点，查看和管理节点：
 

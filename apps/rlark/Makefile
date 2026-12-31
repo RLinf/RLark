@@ -6,6 +6,9 @@ IMAGE_TAG       ?= $(VERSION)
 BUILDX_PLATFORMS ?= linux/amd64
 GO_BASE_IMAGE   ?= golang:1.26-alpine
 RUNTIME_BASE_IMAGE ?= ubuntu:22.04
+# Optional Go module overrides; empty leaves the Dockerfile defaults in effect.
+GOPROXY         ?=
+GOSUMDB         ?=
 GOOS    ?= linux
 GOARCH  ?= amd64
 
@@ -82,12 +85,15 @@ rlarkctl: ## Build the administration Server CLI (compatibility entry point)
 $(RLARK_TOOLS_BIN): ## Build rlark-tools binary
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags="$(LDFLAGS)" -o bin/$@ ./cmd/rlark-tools
 
-.PHONY: vet test clean
+.PHONY: vet test test-tenancy clean
 vet: ## Run go vet
 	go vet ./...
 
 test: ## Run tests
 	go test -v -count=1 ./...
+
+test-tenancy: ## Run tenancy-focused tests against a real PostgreSQL container (requires Docker); omits -short
+	go test -v -count=1 ./pkg/db/... ./pkg/tenant/...
 
 ##@ envtest
 
@@ -132,6 +138,8 @@ docker-build docker-push: ## Build the core-only rlark image (load or push)
 		$(if $(filter docker-push,$@),--push,--load) \
 		--build-arg GO_BASE_IMAGE=$(GO_BASE_IMAGE) \
 		--build-arg RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE) \
+		$(if $(GOPROXY),--build-arg GOPROXY=$(GOPROXY)) \
+		$(if $(GOSUMDB),--build-arg GOSUMDB=$(GOSUMDB)) \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg COMMIT=$(COMMIT) \
 		--build-arg BUILD_TIME=$(BUILD_TIME) \
@@ -139,7 +147,7 @@ docker-build docker-push: ## Build the core-only rlark image (load or push)
 
 .PHONY: docker-upgrade-push
 docker-upgrade-push: ## Build unified rlarkadm image and push (compatibility target)
-	$(MAKE) -C ../rlarkadm docker-upgrade-push REGISTRY=$(REGISTRY) IMAGE_TAG=$(IMAGE_TAG) BUILDX_PLATFORMS=$(BUILDX_PLATFORMS) GO_BASE_IMAGE=$(GO_BASE_IMAGE) RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE)
+	$(MAKE) -C ../rlarkadm docker-upgrade-push REGISTRY=$(REGISTRY) IMAGE_TAG=$(IMAGE_TAG) BUILDX_PLATFORMS=$(BUILDX_PLATFORMS) GO_BASE_IMAGE=$(GO_BASE_IMAGE) RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE) GOPROXY=$(GOPROXY) GOSUMDB=$(GOSUMDB)
 
 
 ##@ Help
@@ -156,3 +164,5 @@ help: ## Show this help
 	@echo "  BUILDX_PLATFORMS     Multi-arch targets (default: linux/amd64)"
 	@echo "  GO_BASE_IMAGE        Go builder image (default: golang:1.26-alpine)"
 	@echo "  RUNTIME_BASE_IMAGE   Runtime base image (default: ubuntu:22.04)"
+	@echo "  GOPROXY              Go module proxy for image builds (default: Dockerfile value)"
+	@echo "  GOSUMDB              Go checksum database for image builds (default: Dockerfile value)"

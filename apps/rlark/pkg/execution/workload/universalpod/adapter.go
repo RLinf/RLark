@@ -137,12 +137,19 @@ func (*Adapter) Observe(_ context.Context, req workload.ObserveRequest) (workloa
 		return workload.Observation{Phase: workload.Phase(api.TaskPhasePending), Reason: "AwaitingRuntimeObservation"}, nil
 	}
 	allSucceeded, allRunning := true, true
+	var blocked *workload.Observation
 	for _, instance := range req.Instances.Instances {
 		if instance.Phase == runtime.InstancePhase(api.TaskPhaseFailed) {
 			return workload.Observation{Phase: workload.Phase(api.TaskPhaseFailed), Reason: instance.Reason, Message: instance.Message}, nil
 		}
+		if blocked == nil && (instance.Reason == "TerminalConfigurationConflict" || instance.Phase == runtime.InstancePhase(api.PodPhaseUnknown)) {
+			blocked = &workload.Observation{Phase: workload.Phase(api.TaskPhasePending), Reason: instance.Reason, Message: instance.Message}
+		}
 		allSucceeded = allSucceeded && instance.Phase == runtime.InstancePhase(api.TaskPhaseSucceeded)
 		allRunning = allRunning && instance.Phase == runtime.InstancePhase(api.TaskPhaseRunning)
+	}
+	if blocked != nil {
+		return *blocked, nil
 	}
 	if allSucceeded {
 		return workload.Observation{Phase: workload.Phase(api.TaskPhaseSucceeded), Reason: "AllGroupsSucceeded"}, nil

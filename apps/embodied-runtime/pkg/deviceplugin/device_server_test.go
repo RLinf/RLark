@@ -1,10 +1,16 @@
 package deviceplugin
 
 import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/rlinf/rlark/apps/embodied-runtime/pkg/netmac"
 	devicepb "github.com/rlinf/rlark/sdks/embodied-runtime-go/gen/device/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
@@ -51,6 +57,13 @@ func TestAllocateContainer_HostMacvlans(t *testing.T) {
 			resp := p.allocateContainer(&pluginapi.ContainerAllocateRequest{
 				DevicesIds: []string{"device-0"},
 			})
+
+			if len(resp.Mounts) != 2 || resp.Mounts[0].HostPath != RunDir || resp.Mounts[0].ContainerPath != ContainerRunDir || !resp.Mounts[0].ReadOnly {
+				t.Fatal("RunDir must be mounted read-only away from nested workload mounts")
+			}
+			if resp.Mounts[1].HostPath != BinDir || resp.Mounts[1].ContainerPath != BinDir || !resp.Mounts[1].ReadOnly {
+				t.Fatal("BinDir must remain read-only")
+			}
 
 			enabled, ok := resp.Envs["RLINF_EMBODIED_DEVINIT_ENABLED"]
 			if tc.wantEnv {
@@ -110,7 +123,7 @@ func TestNewDeviceServer_EmptyHasNoMacvlans(t *testing.T) {
 	if srv.HasMacvlans() {
 		t.Error("HasMacvlans = true for nil configs, want false")
 	}
-	// A non-empty (even all-invalid) slice starts the server; Setup drops the
+	// A non-empty (even all-invalid) slice starts the server; Setup rejects the
 	// invalid entries per call.
 	srv = NewDeviceServer([]netmac.MACVLANConfig{
 		{Name: "bad", HostNIC: "eno1", IP: "172.16.0.0/24"},
@@ -120,42 +133,11 @@ func TestNewDeviceServer_EmptyHasNoMacvlans(t *testing.T) {
 	}
 }
 
-// TestEnrichForSetup_DropsInvalid verifies the per-Setup enrich+validate path
-// for configs that do not require host-network discovery. Network-address
-// placeholders are covered by netmac validation and enrichment tests because
-// their result here depends on the runner's interfaces and privileges.
-func TestEnrichForSetup_DropsInvalid(t *testing.T) {
-	cases := []struct {
-		name string
-		cfg  netmac.MACVLANConfig
-		want bool
-	}{
-		{"good", netmac.MACVLANConfig{Name: "good", HostNIC: "eno1", IP: "172.16.0.100/24"}, true},
-		{"broadcast", netmac.MACVLANConfig{Name: "bad-bcast", HostNIC: "eno1", IP: "172.16.0.255/24"}, false},
-		{"no-ip", netmac.MACVLANConfig{Name: "bad-noip", HostNIC: "eno1", IP: ""}, false},
-		{"no-name", netmac.MACVLANConfig{HostNIC: "eno1", IP: "172.16.0.100/24"}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, ok := enrichForSetup(tc.cfg)
-			if ok != tc.want {
-				t.Errorf("enrichForSetup(%s) ok = %v, want %v", tc.name, ok, tc.want)
-			}
-		})
-	}
-}
-
-// TestEnrichForSetup_DoesNotMutateInput verifies the helper enriches a COPY —
-// the caller's config is untouched, so the pristine stored config can be
-// re-enriched for the next pod (with a possibly different auto-picked IP).
-func TestEnrichForSetup_DoesNotMutateInput(t *testing.T) {
-	cfg := netmac.MACVLANConfig{Name: "m0", HostNIC: "eno1", IP: "172.16.0.100/24"}
-	orig := cfg
-	if _, ok := enrichForSetup(cfg); !ok {
-		t.Fatalf("enrichForSetup dropped a fully-specified config")
-	}
-	if cfg != orig {
-		t.Errorf("enrichForSetup mutated its input: got %+v, want %+v", cfg, orig)
+func TestSetupError(t *testing.T) {
+	for err, want := range map[error]codes.Code{netmac.ErrConfig: codes.InvalidArgument, netmac.ErrConflict: codes.AlreadyExists, netmac.ErrExhausted: codes.ResourceExhausted, context.DeadlineExceeded: codes.DeadlineExceeded, os.ErrPermission: codes.Unavailable} {
+		if got := status.Code(setupError(err)); got != want {
+			t.Errorf("%v: got %s, want %s", err, got, want)
+		}
 	}
 }
 
@@ -193,3 +175,92 @@ var _ devicepb.DeviceServiceServer = (*DeviceServer)(nil)
 // Compile-time assertion that the device plugin Server still implements the
 // kubelet DevicePlugin server interface after the macvlan wiring was added.
 var _ pluginapi.DevicePluginServer = (*Server)(nil)
+
+func TestContainerSocketPath(t *testing.T) {
+	for _, tc := range []struct{ host, container string }{
+		{ROSCtrlSocketPath, ContainerRunDir + "/ros-ctrl.sock"},
+		{ROS2CtrlSocketPath, ContainerRunDir + "/ros2-ctrl.sock"},
+		{CameraCtrlSocketPath, ContainerRunDir + "/camera-ctrl.sock"},
+		{DevinitSocketPath, ContainerRunDir + "/devinit.sock"},
+		{RunDir + "/custom/devinit.sock", ContainerRunDir + "/custom/devinit.sock"},
+		{"/custom/devinit.sock", "/custom/devinit.sock"},
+		{RunDir + "-other/devinit.sock", RunDir + "-other/devinit.sock"},
+	} {
+		if got := containerSocketPath(tc.host); got != tc.container {
+			t.Errorf("map %s = %s, want %s", tc.host, got, tc.container)
+		}
+	}
+	p := &Plugin{cfg: PluginConfig{HostMacvlans: []netmac.MACVLANConfig{{Name: "device0"}}, DevinitSocketPath: RunDir + "/custom/devinit.sock"}}
+	resp := p.allocateContainer(&pluginapi.ContainerAllocateRequest{})
+	if got := resp.Envs["RLINF_EMBODIED_DEVINIT_SOCKET_PATH"]; got != ContainerRunDir+"/custom/devinit.sock" {
+		t.Fatalf("devinit socket = %s", got)
+	}
+}
+
+type allocationTestManager struct{}
+
+func (allocationTestManager) ApplyConfig(context.Context, []byte) error { return nil }
+func (allocationTestManager) Maintain(context.Context) (bool, error)    { return false, nil }
+func (allocationTestManager) Start(context.Context) error               { return nil }
+func (allocationTestManager) Stop(context.Context)                      {}
+func (allocationTestManager) IsRunning(context.Context) bool            { return true }
+
+func TestAllocateControllerSocketAliases(t *testing.T) {
+	p := &Plugin{rosManager: allocationTestManager{}, ros2Manager: allocationTestManager{}, cameraManager: allocationTestManager{}}
+	resp := p.allocateContainer(&pluginapi.ContainerAllocateRequest{})
+	for key, path := range map[string]string{
+		"RLINF_EMBODIED_ROS_SOCKET_PATH":    ContainerRunDir + "/ros-ctrl.sock",
+		"RLINF_EMBODIED_ROS2_SOCKET_PATH":   ContainerRunDir + "/ros2-ctrl.sock",
+		"RLINF_EMBODIED_CAMERA_SOCKET_PATH": ContainerRunDir + "/camera-ctrl.sock",
+	} {
+		if resp.Envs[key] != path {
+			t.Errorf("%s = %s, want %s", key, resp.Envs[key], path)
+		}
+	}
+	if len(resp.Mounts) != 2 || !resp.Mounts[0].ReadOnly || resp.Mounts[0].ContainerPath != ContainerRunDir {
+		t.Fatal("controller sockets must use the read-only alias")
+	}
+}
+
+// This verifies socket-path aliases and recreation, not read-only bind mounts.
+func TestAllocateSocketRecreation(t *testing.T) {
+	dir, err := os.MkdirTemp("", "socket-alias-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	host := filepath.Join(dir, "host")
+	alias := filepath.Join(dir, "alias")
+	if err := os.Mkdir(host, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(host, alias); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		ln, err := net.Listen("unix", filepath.Join(host, "devinit.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted := make(chan error, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err == nil {
+				_ = c.Close()
+			}
+			accepted <- err
+		}()
+		c, err := net.Dial("unix", filepath.Join(alias, "devinit.sock"))
+		if err != nil {
+			_ = ln.Close()
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		if err := <-accepted; err != nil {
+			t.Fatal(err)
+		}
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

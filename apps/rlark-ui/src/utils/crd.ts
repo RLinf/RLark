@@ -6,6 +6,8 @@ import {
   parsePlacementModes,
 } from "./job.js";
 
+import { PLACEMENT_DEVICE_ANNOTATION } from "./taskDevices.js";
+
 // 生成稳定的 tag id：用 key:value 组合哈希，保证同一 CRD 多次转换得到相同 id。
 function tagId(key: string, value: string): string {
   const s = `${key}|${value}`;
@@ -199,6 +201,8 @@ export function crdToJob(crd: CRDJob): Job {
         })) ?? [];
     const taskMountList = taskMounts(t);
     const sharedMemorySize = sharedMemorySizeFromEnv(t);
+    const placementDevice =
+      t.workload.template?.metadata?.annotations?.[PLACEMENT_DEVICE_ANNOTATION];
     return {
       role: taskRoleName(t),
       // Job CRD 的 task 不携带集群标识，集群由 CreateJob 页面按 nodeSelector
@@ -210,6 +214,7 @@ export function crdToJob(crd: CRDJob): Job {
       memory: String(res.memory ?? ""),
       gpu: String(gpu),
       devices,
+      ...(placementDevice !== undefined ? { placementDevice } : {}),
       image: c?.image ?? "",
       prepareScript: rayScript(t, "prepare"),
       env: taskEnv,
@@ -231,10 +236,12 @@ export function crdToJob(crd: CRDJob): Job {
     id: crd.metadata?.name ?? "",
     name: crd.metadata?.name ?? "",
     uid: crd.metadata?.uid ?? "",
+    resourceVersion: crd.metadata?.resourceVersion,
     displayName,
     type: readJobType(crd, tasks),
     phase,
-    owner: "",
+    owner: crd.metadata?.annotations?.["rlark.io/created-by-username"] || "",
+    creatorID: crd.metadata?.annotations?.["rlark.io/created-by"],
     cluster: tasks
       .map((t) =>
         t.placement.nodeSelector
@@ -247,7 +254,10 @@ export function crdToJob(crd: CRDJob): Job {
     workers: tasks.length,
     runningWorkers: runningTasks,
     startedAt: crd.metadata?.creationTimestamp ?? "—",
-    submittedAt: crd.metadata?.creationTimestamp ?? "—",
+    submittedAt:
+      crd.metadata?.annotations?.["rlark.io/original-created-at"] ??
+      crd.metadata?.creationTimestamp ??
+      "—",
     stoppedAt: crd.status?.endTime ?? "—",
     roleCount,
     duration: "—",
@@ -264,6 +274,7 @@ export function crdToJob(crd: CRDJob): Job {
     headerRole: headerTask ? taskRoleName(headerTask) : "",
     headerWorker: headerTask ? taskRoleName(headerTask) : "",
     sshAddress: "",
+    tenantID: crd.metadata?.labels?.["rlark.io/tenant-id"] || "default",
     stopped: crd.spec?.suspended ?? false,
     domain: crd.spec?.domain ?? "",
     sshPublicKey: crd.spec?.sshPublicKey ?? "",

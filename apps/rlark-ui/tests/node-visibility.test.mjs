@@ -67,10 +67,25 @@ test("supports multiple Kubernetes-safe category labels", () => {
   assert.deepEqual(getNodeCategories(hybrid), ["cloud", "robot"]);
 });
 
-test("infers a cloud category from advertised GPU resources", () => {
+test("does not infer a cloud category from advertised GPU resources", () => {
   const gpuNode = node("gpu-worker");
   gpuNode.status = { allocatable: { "nvidia.com/gpu": "8" } };
-  assert.equal(getNodeCategory(gpuNode), "cloud");
+  assert.equal(getNodeCategory(gpuNode), "unknown");
+  assert.deepEqual(getNodeCategories(gpuNode), ["unknown"]);
+});
+
+test("reads legacy category labels and does not merge canonical sources", () => {
+  const legacy = node("legacy-worker");
+  legacy.metadata.labels = { "rlark.io/node-category": "edge" };
+  assert.deepEqual(getNodeCategories(legacy), ["edge"]);
+  const canonicalFalse = node("canonical-false");
+  canonicalFalse.metadata.annotations = {
+    "rlark.io/node-category-cloud": "false",
+  };
+  canonicalFalse.status.observedNodeLabels = {
+    "rlark.io/node-category": "cloud",
+  };
+  assert.deepEqual(getNodeCategories(canonicalFalse), ["unknown"]);
 });
 
 test("reports an unknown category for uncategorized nodes", () => {

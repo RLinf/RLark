@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { AdminTenantFilter } from "../components/AdminTenantFilter";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -17,7 +18,7 @@ import {
   StorageClassCreatePage,
   StorageClassFilesPage,
 } from "../pages/Storage";
-import { CreateClusterPage } from "./CreateCluster";
+import { canLeaveEnrollment } from "../utils/enrollmentNavigation";
 import { AddonsPage } from "./Addons";
 import { UpgradeJobsPage } from "./UpgradeJobs";
 import { AdminPage } from "./AdminPage";
@@ -25,17 +26,21 @@ import { AdminDashboard } from "./AdminDashboard";
 import { Header, Logo, PlatformFooter } from "../components/shared";
 import { useBackendMode, usePersistentState } from "../hooks";
 import { SSHKeysPage } from "../pages/SSHKeys";
+import { AdminTenantsPage } from "./Tenants";
 import { ImageRegistriesPage } from "../pages/ImageRegistries";
 import { SystemConfigPage } from "../pages/SystemConfig";
 import { JobsPage } from "../pages/Jobs";
 import { parseAdminRoute } from "../utils/route";
 import {
   clearAuthSession,
+  readCurrentTenant,
+  writeCurrentTenant,
   hasAuthSession,
   storeAuthSession,
   UNAUTHORIZED_EVENT,
 } from "../api";
-import { authApi } from "../backend";
+import type { TenantSummary } from "../utils/tenant";
+import { authApi, tenantsApi } from "../backend";
 
 export function AdminLogin({
   lang,
@@ -73,11 +78,22 @@ export function AdminLogin({
     authApi
       .login(username.trim(), password)
       .then((result) => {
-        if (!result.token || result.role !== "admin") {
+        if (!result.token || !result.role) {
+          throw new Error(zh ? "登录响应无效" : "Invalid login response");
+        }
+        if (result.role === "user") {
+          throw new Error(
+            zh
+              ? "这是租户用户账号，请从用户平台登录"
+              : "This is a tenant user account. Sign in to the platform console.",
+          );
+        }
+        if (result.role !== "admin") {
           throw new Error(
             zh ? "该账号没有管理员权限" : "Administrator access required",
           );
         }
+        writeCurrentTenant("");
         storeAuthSession(result.token, result.role);
         sessionStorage.setItem("rlark-admin-auth", "1");
         sessionStorage.setItem("rlark-admin-user-name", username.trim());
@@ -119,7 +135,9 @@ export function AdminLogin({
             <div className="user-login-heading">
               <h2>{zh ? "管理后台登录" : "Admin Login"}</h2>
               <p className="muted">
-                {zh ? "请输入管理员账号和密码" : "Enter your admin credentials"}
+                {zh
+                  ? "请输入后台管理员账号和密码"
+                  : "Enter your platform administrator credentials"}
               </p>
             </div>
             <div className="admin-login-field">
@@ -207,15 +225,15 @@ export function AdminLogin({
 export function AdminApp() {
   const [lang, setLang] = usePersistentState<Lang>("rlark-language", "zh");
   const [theme, setTheme] = usePersistentState<Theme>("rlark-theme", "light");
+  const { isMockMode } = useBackendMode();
   const [loggedIn, setLoggedIn] = useState(
     () =>
-      import.meta.env.DEV ||
+      (import.meta.env.DEV && isMockMode) ||
       (typeof sessionStorage !== "undefined" && hasAuthSession("admin")),
   );
   const [userName, setUserName] = useState(
     () => sessionStorage.getItem("rlark-admin-user-name") || "admin",
   );
-  const { isMockMode } = useBackendMode();
   const [collapsed, setCollapsed] = usePersistentState(
     "rlark-sidebar-collapsed",
     false,
@@ -224,8 +242,36 @@ export function AdminApp() {
   const initialRoute = parseAdminRoute();
   const [adminPage, setAdminPage] = useState(initialRoute.page);
   const [adminSub, setAdminSub] = useState(initialRoute.sub);
+  const historyPosition = useRef(0);
+  const currentPath = useRef(window.location.pathname);
+  const restoringHistory = useRef(false);
   const c = copy[lang];
   const zh = lang === "zh";
+
+  const resourcePage = [
+    "image-registries",
+    "storageClass",
+    "files",
+    "domains",
+  ].includes(adminPage);
+  const [resourceTenant, setResourceTenant] = useState(readCurrentTenant);
+  const [tenants, setTenants] = useState<TenantSummary[]>([]);
+  const [tenantError, setTenantError] = useState("");
+  useEffect(() => {
+    if (!loggedIn || !resourcePage) return;
+    const controller = new AbortController();
+    tenantsApi
+      .list(undefined, controller.signal)
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        setTenants(response.items || []);
+        setTenantError("");
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setTenantError(String(err));
+      });
+    return () => controller.abort();
+  }, [loggedIn, resourcePage]);
 
   const adminPageTitle = useMemo(() => {
     const item = adminNavItems
@@ -235,16 +281,68 @@ export function AdminApp() {
   }, [adminPage, zh]);
 
   const navigate = (id: string, sub?: string) => {
+    if (!canLeaveEnrollment()) return;
+    if (id === "create-cluster") {
+      id = "clusters-list";
+      sub = "_create";
+    }
+    if (
+      !["image-registries", "storageClass", "files", "domains"].includes(id)
+    ) {
+      writeCurrentTenant("");
+      setResourceTenant("");
+    }
     setAdminPage(id);
     setAdminSub(sub ?? "");
     let path = id === "dashboard" && !sub ? "/admin" : `/admin/${id}`;
     if (sub) path += "/" + encodeURIComponent(sub);
-    window.history.pushState({}, "", path);
+    historyPosition.current += 1;
+    currentPath.current = path;
+    window.history.pushState(
+      { rlarkAdminPosition: historyPosition.current },
+      "",
+      path,
+    );
   };
 
   useEffect(() => {
+    window.history.replaceState(
+      { ...window.history.state, rlarkAdminPosition: 0 },
+      "",
+    );
     const onPop = () => {
+      if (restoringHistory.current) {
+        restoringHistory.current = false;
+        return;
+      }
+      const position = window.history.state?.rlarkAdminPosition;
+      if (!canLeaveEnrollment()) {
+        if (
+          typeof position === "number" &&
+          position !== historyPosition.current
+        ) {
+          restoringHistory.current = true;
+          window.history.go(historyPosition.current - position);
+        } else {
+          window.history.pushState(
+            { rlarkAdminPosition: historyPosition.current },
+            "",
+            currentPath.current,
+          );
+        }
+        return;
+      }
+      historyPosition.current = typeof position === "number" ? position : 0;
+      currentPath.current = window.location.pathname;
       const route = parseAdminRoute();
+      if (
+        !["image-registries", "storageClass", "files", "domains"].includes(
+          route.page,
+        )
+      ) {
+        writeCurrentTenant("");
+        setResourceTenant("");
+      }
       setAdminPage(route.page);
       setAdminSub(route.sub);
     };
@@ -376,6 +474,7 @@ export function AdminApp() {
           onThemeChange={setTheme}
           showMockEnvironment={isMockMode}
           userName={userName}
+          userRoleLabel={c.tenant.platformAdminRole}
           onCreate={() => navigate("create-cluster")}
           onLogout={() => {
             clearAuthSession();
@@ -383,6 +482,22 @@ export function AdminApp() {
           }}
           createLabel={zh ? "创建集群" : "Create Cluster"}
         />
+        {resourcePage && (
+          <div className="admin-resource-scope">
+            <AdminTenantFilter
+              tenants={tenants}
+              value={resourceTenant}
+              zh={zh}
+              allTenants
+              onChange={(id) => {
+                writeCurrentTenant(id);
+                setResourceTenant(id);
+                navigate(adminPage === "files" ? "storageClass" : adminPage);
+              }}
+            />
+            {tenantError && <span role="alert">{tenantError}</span>}
+          </div>
+        )}
         {adminPage === "dashboard" && (
           <AdminDashboard copy={c} onNavigate={navigate} />
         )}
@@ -396,10 +511,15 @@ export function AdminApp() {
         {adminPage === "clusters-list" && (
           <ClusterManagementPage
             copy={c}
-            selectedClusterID={adminSub}
+            selectedClusterID={adminSub === "_create" ? undefined : adminSub}
+            creating={adminSub === "_create"}
+            onCancelCreate={() => navigate("clusters-list")}
             onSelectCluster={(id?: string) => navigate("clusters-list", id)}
-            onSelectNode={(name: string) => navigate("clusters-nodes", name)}
+            onSelectNode={(name: string, namespace?: string) =>
+              navigate("clusters-nodes", `${namespace ?? ""}/${name}`)
+            }
             adminMode
+            onCreateCluster={() => navigate("clusters-list", "_create")}
           />
         )}
         {adminPage === "jobs" && (
@@ -413,13 +533,13 @@ export function AdminApp() {
         )}
         {adminPage === "domains" && (
           <DomainsPage
+            key={resourceTenant}
             copy={c}
             selectedName={adminSub}
             onSelect={(name?: string) => navigate("domains", name)}
           />
         )}
         {adminPage === "api" && <ApiPage copy={c} />}
-        {adminPage === "create-cluster" && <CreateClusterPage lang={lang} />}
         {adminPage === "addons" && <AddonsPage lang={lang} />}
         {adminPage === "upgrades" && (
           <UpgradeJobsPage
@@ -432,6 +552,7 @@ export function AdminApp() {
         {adminPage === "config" && <SystemConfigPage copy={c} />}
         {adminPage === "storageClass" && adminSub === "create" && (
           <StorageClassCreatePage
+            key={resourceTenant}
             copy={c}
             onCreated={() => setStorageRefreshKey((key) => key + 1)}
             onBack={() => navigate("storageClass")}
@@ -439,6 +560,7 @@ export function AdminApp() {
         )}
         {adminPage === "storageClass" && adminSub !== "create" && (
           <StorageClassesPage
+            key={resourceTenant}
             copy={c}
             selectedName={adminSub}
             onSelect={(name?: string) => navigate("storageClass", name)}
@@ -449,6 +571,7 @@ export function AdminApp() {
         )}
         {adminPage === "files" && (
           <StorageClassFilesPage
+            key={resourceTenant}
             copy={c}
             sub={adminSub}
             onBack={() => navigate("storageClass")}
@@ -456,13 +579,21 @@ export function AdminApp() {
         )}
         {adminPage === "image-registries" && (
           <ImageRegistriesPage
+            canWrite={false}
+            key={resourceTenant}
+            tenants={tenants}
             copy={c}
             selectedID={adminSub || undefined}
             onSelect={(id?: string) => navigate("image-registries", id ?? "")}
           />
         )}
-        {adminPage === "ssh-keys" && (
-          <SSHKeysPage copy={c} userName={userName} />
+        {adminPage === "ssh-keys" && <SSHKeysPage copy={c} admin />}
+        {adminPage === "tenants" && (
+          <AdminTenantsPage
+            copy={c}
+            selectedID={adminSub}
+            onSelect={(id) => navigate("tenants", id || "")}
+          />
         )}
         <PlatformFooter />
       </main>

@@ -91,3 +91,33 @@ func TestServicesMountOnlyTheirOwnInitializationCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeAllocationSecret(t *testing.T) {
+	ctx := t.Context()
+	client := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: constants.Namespace, UID: "qa-instance"}})
+	cfg := databaseConfig()
+	reader := *cfg.GatewayDB
+	reader.User, reader.Password = "reader", "reader-test-only"
+	cfg.NodeAllocationDB = &reader
+	for range 2 {
+		if err := PrepareDatabaseSecrets(ctx, client, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secrets := client.CoreV1().Secrets(constants.Namespace)
+	s, err := secrets.Get(ctx, constants.NodeAllocationDBSecret, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := component.DBConfigYAML(&reader)
+	if err != nil || string(s.Data["db.yaml"]) != string(want) {
+		t.Fatal("missing reader config")
+	}
+	s.OwnerReferences = nil
+	if _, err = secrets.Update(ctx, s, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = PrepareDatabaseSecrets(ctx, client, cfg); err == nil {
+		t.Fatal("adopted an unowned reader Secret")
+	}
+}

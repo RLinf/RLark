@@ -1,5 +1,19 @@
 # Configuration Reference
 
+## Gateway direct access endpoints
+
+`--cluster-access-endpoints` defaults to `*`. It allows HTTPS on any valid port at a global unicast IP, including private networks. Loopback, link-local, unspecified and multicast addresses are excluded. Gateway pins one eligible address per client. This policy does not switch clusters from Relay to Direct.
+
+Explicit flags replace the default. Repeat `--cluster-access-endpoints=api.example.com:6443=192.0.2.10` for additional host, port and IP combinations. The IP must match a current DNS answer. Including `*` still permits other endpoints. `--cluster-access-endpoints=` disables direct destinations. In `rlarkadm`, `gateway-cluster-access-endpoints` emits one flag per entry: omission or `[]` uses the Gateway default; `[""]` disables direct destinations.
+
+## Gateway tenant MVP mode
+
+The Gateway boolean flag `--tenant-mvp` defaults to `false`. When enabled, member tokens are scoped to the tenant selected at sign-in. Members with an existing session sign in again. Tenant members and tenant administrators must use `username@tenantname` even with a single membership. Only the built-in member (`u-user`) may enter `user` as shorthand for `user@default`; this requires an active membership in `default`. Operators continue to use the admin console.
+
+Members and administrators may use the same login name in different tenants. Newly provisioned accounts have independent credentials and user IDs. The name `admin` is reserved in every tenant. The name `user` is reserved in the global directory and in `default`. In another tenant, a member named `user` signs in with the full name, for example `user@Robotics`. See [account and membership names](../api/reference.md) for rename and password-reset behavior.
+
+Creating a tenant administrator or member requires an initial password for a new account. The first sign-in opens the tenant workspace with the permissions of that account. New members start with the ordinary member role. An administrator can promote a member or demote a delegated administrator. The MVP API supports account and member reads, member provisioning and administrator role changes. Tenant suspension and resumption, tenant edits, member removal, owner transfer, default-tenant selection, tenant usage and event queries are unavailable. Existing memberships, tenant status and audit records are retained.
+
 ## Database Configuration
 
 Core PostgreSQL connection configuration is loaded via `--db-config` by Server and Controller Manager.
@@ -37,11 +51,21 @@ connMaxIdleTime: 5m
 debug: false
 ```
 
+## Tenant default networks
+
+| Component | Option | Meaning |
+| --- | --- | --- |
+| Gateway | `--tenant-domain-pool-cidr` / `RLARK_TENANT_DOMAIN_POOL_CIDR` | Optional reserved IPv4 prefix (/16 to /24) for initializing /24 subnets in the tenant database. |
+| Gateway | `--tenant-domain-writer` / `RLARK_TENANT_DOMAIN_WRITER` | Existing database role to grant default-network privileges to during schema initialization. |
+| Controller Manager | `--tenant-domain-db-config` / `RLARK_TENANT_DOMAIN_DB_CONFIG` | Dedicated connection to the tenant database. A nonempty path enables reconciliation. |
+| Controller Manager | `--global-domain-cidr` / `RLARK_GLOBAL_DOMAIN_CIDR` | Reserved platform prefix, default `10.240.0.0/24`. |
+
+See [Network administration](../admin-guide/network-security.md#default-networks-for-business-tenants).
+
 ## Gateway application database
 
 Gateway's `--application-db-config` selects PostgreSQL for system settings and default login accounts.
-Standalone compatibility mode permits an empty path and Secret-backed application data. Formal deployments require
-this configuration, independent of the core database, and enable core archive/security services.
+Gateway requires the tenant store and validates route tenancy declarations before listening. Formal deployments use an independent application database and enable core archive and security services.
 
 The application file accepts the database fields above and `sslMode` (`disable`, `require`, `verify-ca`, or
 `verify-full`, default `disable`). It rejects unknown fields, invalid port/pool values, and empty host, database,
@@ -60,6 +84,35 @@ sslMode: require
 Migration accounts own schema/table creation; serving accounts need application read/write privileges, not DDL.
 See [storage deployment and migration](../admin-guide/upgrade.md#control-plane-storage-deployment-and-recovery).
 
+This database also holds the tenant system: tenants, memberships, per-user tenant preferences, quotas, tenant
+events, and the binding of infrastructure resources to tenants. Gateway creates those tables and the reserved
+`default` tenant during application-data initialization, using `--application-db-migration-config` for DDL when it
+is set. When configured, Gateway requires a working connection to initialize tenant storage before it opens its HTTP listener. See [Tenant lifecycle operations](../admin-guide/tenant-operations.md) for recovery procedures.
+
+The example Compose deployment in `apps/rlark/docs/examples/docker-compose.yml` mounts `app-db-config.yaml`
+at `/etc/rlark/app-db-config.yaml`, passes `--application-db-config=/etc/rlark/app-db-config.yaml` together with
+`--use-database-user-system`, and reads the host path from `APP_DB_CONFIG`. Its default file uses the camelCase
+keys above with `sslMode: disable` against the Compose PostgreSQL service. `KCP_IMAGE` and `POSTGRES_IMAGE`
+override the `kcp` and `postgresql` service images.
+
+Matching images with tenant node scheduling support read these Compose settings. Images supporting only database authentication ignore these environment variables and cannot schedule from node allocations.
+
+| Compose variable | Default | Container usage |
+| --- | --- | --- |
+| `DB_CONFIG` | `./compose-db-config.yaml` | Containers reach the core database at `postgresql`. Host processes use `db-config.yaml` |
+| `TENANT_DOMAIN_DB_CONFIG` | `./tenant-domain-db.yaml` | Dedicated controller login to the Gateway database. Gateway grants the privileges to `TENANT_DOMAIN_WRITER` (default `rlark_domain_writer`) |
+| `TENANT_DOMAIN_POOL_CIDR` | `10.241.0.0/16` | Reserved IPv4 network split into /24 tenant networks. Choose a canonical /16 to /24 prefix outside other infrastructure networks |
+| `GLOBAL_DOMAIN_CIDR` | `10.240.0.0/24` | Separate reserved platform network |
+| `NODE_ALLOCATION_DB_CONFIG` | `./node-allocation-db.yaml` | Mounted read-only at `/etc/rlark/node-allocation-db.yaml` in Controller Manager. `RLARK_NODE_ALLOCATION_DB_CONFIG` points to this file |
+| `NODE_ALLOCATION_READER` | `rlark_node_reader` | Gateway receives the role name through `RLARK_NODE_ALLOCATION_READER` to grant SELECT on the scheduling view. Set explicitly to an empty string for administrator-managed grants |
+
+## Container image build arguments
+
+The builder stage of the `rlark`, `rlark-gateway`, and `rlarkadm` Dockerfiles accepts `GOPROXY` (default
+`https://proxy.golang.org,direct`) and `GOSUMDB` (default `sum.golang.org`). Each application Makefile exposes the
+same variables for its image build targets; the quickstart scripts pass `https://goproxy.cn,direct` and `sum.golang.org` by
+default.
+
 ## Managed control-plane storage
 
 `rlarkadm` control-plane install/upgrade and the control-plane Helm chart require PostgreSQL. Automated control-plane
@@ -73,6 +126,7 @@ development compatibility modes; these do not constitute an automated formal dep
 | `gateway-db` | `gatewayDB` | Gateway runtime connection; a different database and user from core |
 | `db-migration` | `dbMigration` | Core schema owner connection to exactly the same host/port/database/TLS mode as `db` |
 | `gateway-db-migration` | `gatewayDBMigration` | Gateway schema owner connection to the Gateway database |
+| `node-allocation-db` | `nodeAllocationDB` | Optional scheduling reader on the Gateway host, port, database and TLS mode. Its user must be distinct from all four application accounts and the bootstrap account |
 | `postgresql.enabled` | `postgresql.enabled` | Explicitly deploy an installer-owned PostgreSQL instance; false/absent means external PostgreSQL |
 | `postgresql.user`, `postgresql.password` | Same | Bootstrap credentials, distinct from all application accounts; required only for installer-owned PostgreSQL |
 
@@ -89,7 +143,8 @@ rotate existing database passwords, rename databases, transfer ownership, or mig
 
 Kubernetes credentials use separate `rlark-core-db`, `rlark-gateway-db`, `rlark-core-db-migration`, and
 `rlark-gateway-db-migration` Secrets. Server and Gateway mount only their own runtime and initialization credentials;
-Controller Manager mounts only core runtime credentials. Owner connections are closed after startup initialization.
+Controller Manager mounts core runtime credentials. Only Controller Manager mounts the additional
+`rlark-node-allocation-db` Secret when a scheduling connection is configured. Owner connections are closed after startup initialization.
 Bootstrap credentials are available to PostgreSQL, not application containers. Kubernetes
 RBAC/encryption-at-rest and restricted operator access remain necessary; a Secret is not an authorization redesign.
 
@@ -98,21 +153,54 @@ Server and Gateway initialize their own storage before serving; Controller Manag
 requires `--core-security` and `--core-archive`. `/readyz` checks the configured database with a two-second timeout;
 database failure makes readiness unavailable without changing liveness or selecting a Secret fallback.
 
-Server uses `--db-migration-config=<owner-file>` at startup to initialize core tables. Existing public-key tables are
-used unchanged; only missing tables are created and populated from legacy SSH data. Gateway uses `--application-db-migration-config=<owner-file>` to initialize application tables and
+Server uses `--db-migration-config=<owner-file>` at startup to initialize core tables. SSH key initialization preserves stable IDs and assigns tenant ownership as described in the [core security rollout](../admin-guide/upgrade.md#core-security-storage-rollout). Gateway uses `--application-db-migration-config=<owner-file>` to initialize application tables and
 import legacy settings and fixed-account password hashes only when its settings table is missing. Existing tables skip legacy reads, including empty tables; absent legacy data produces fresh
 initial state. Gateway creates random initial credentials in `rlark-ui-auth` when it is absent. Read errors and conflicts
 fail startup and can be retried, rather than being treated as empty data. Existing core databases remain in use; there
 is no database-copy step or application initialization marker. Without
 owner connection flags, standalone startup uses its configured database account for initialization.
 
-Gateway uses only `rlark_gateway_settings`: `key` (text primary key), `value` (JSONB) and `revision` (bigint,
+Gateway uses `rlark_gateway_settings`: `key` (text primary key), `value` (JSONB) and `revision` (bigint,
 default 1). Each concrete setting has a dotted key, for example `ssh.jumpHost`; arrays, null and empty objects
 remain JSON values. Nonempty objects are split recursively. Literal dots and empty field names are rejected.
-Only the fixed `admin`/`user` identities are supported; their password hashes are settings named
+The bootstrap password hashes for the reserved `admin` and `user` accounts are settings named
 `auth.admin.passwordHash` and `auth.user.passwordHash`. The `auth` namespace is not exposed or writable through
 ordinary system configuration APIs. Missing or invalid password hashes fail startup/login; existing tables are
-not repaired by reading legacy Secrets. There is no user table or user-management capability.
+not repaired by reading legacy Secrets.
+
+Gateway also owns the `users` and `user_credentials` tables that form its user directory. `users` holds `id`,
+`username` (globally unique), `login_tenant_id`, `username_changed_at`, `display_name`, `platform_role`, `status`, and timestamps; `user_credentials` holds
+`subject_id`, `password_hash`, `must_change_password`, and `updated_at`. Both are created during Gateway startup
+initialization with `IF NOT EXISTS`. A deployment that already has `rlark_gateway_settings` but not these tables
+gains them on the next start, seeded from the stored password hashes; repeated starts do not rewrite existing rows.
+An account without a `user_credentials` row can be listed but cannot authenticate with a local password.
+
+With an application database, Gateway uses the tenant store for local accounts by default.
+`--use-database-user-system` selects the database plugin for sign-in, account checks and password changes.
+The tenant store still owns memberships and roles. See [Integrating a user system](../developer-guide/user-system.md).
+
+RLark ships the official database user-system plugin that implements the account
+lifecycle on top of these tables: creating and deleting accounts, password policy
+and temporary-password reset, account ID formats, the platform login flow, and
+the console pages for account management and access control. The user-provider
+interface remains a library-level extension point for a deployment that replaces
+it; the flags do not expose plugin configuration.
+
+The database provider returns an empty `tenantIDs` array for the platform operator, including when a legacy membership row exists. The built-in `admin` signs in to the administration console with its unqualified username. A tenant administrator signs in to the user console with a separate account.
+
+A qualified database login matches one visible tenant by name or ID, selects an active user membership within it, and checks the password for that account. The login name belongs to the membership and is unique within the selected tenant. It can differ from the global directory username. Older membership tables without a username column use the directory name. A bare username returns `401` if the account has a home tenant or the name matches multiple active accounts. A standalone deployment without tenancy tables accepts `default` or `Default` as the qualifier. Standalone account creation requires an unused username. Deleting an account requires its global directory username. A name that identifies multiple active accounts across the directory and their active memberships returns `409`. A membership alias alone cannot select an account for deletion.
+
+Tenant MVP provisions a user and membership together through the tenant member form.
+It does not expose the standalone directory creation and deletion routes or member removal and ownership transfer.
+
+Outside Tenant MVP, creating a directory account grants no memberships. With tenancy configured, creation, listing and lookup
+return an empty `tenantIDs` array until the account joins a tenant. Only a standalone directory without both tenancy tables uses the default workspace.
+A partial tenancy schema fails closed. Deleting an account with active memberships returns `409`.
+Transfer ownership as needed and remove memberships through tenant management before retrying.
+See the [account API](../api/swagger.yaml) for request and error details.
+
+On password authentication the database provider returns the stored password-change requirement to the session issuer.
+A database account session identifies its user by the immutable account ID. A new account can use its assigned permissions at first sign-in. A session marked for password change can read its own profile and change its password. The replacement session retains the same account ID and tenant binding. Sign in again if a session issued with a username as its subject cannot load the profile.
 
 ## rlark-server
 
@@ -163,9 +251,14 @@ API gateway. Handles all REST API requests including cluster management, job man
 | `--addr` | string | `:8080` | API gateway bind address; `rlarkadm` overrides it to `:8090` |
 | `--db-config` | string | `""` | Legacy archive marker; nonempty selects core services, file is not read |
 | `--application-db-config` | string | `""` | Gateway-only PostgreSQL connection; standalone compatibility startup imports legacy Secrets |
+| `--registry-self-service` | bool | `true` | Allow tenant members with write access to manage their tenant’s registry credentials. Set to false to disable tenant editing. Operators retain read-only access. |
+| `--storage-url-ttl-seconds` | int | `300` | Maximum lifetime of a single-object GET URL, from 1 to 300 seconds |
 | `--storage-managed` | bool | `false` | Require application PostgreSQL and core services |
 | `--application-db-migration-config` | string | empty | Gateway owner connection used and closed during startup initialization |
-| `--core-security` | bool | `false` | Forward SSH key APIs to Server; requires core database and completed legacy key import |
+| `--node-allocation-reader` | string | `RLARK_NODE_ALLOCATION_READER` or empty | Requires `--application-db-config`. Grants SELECT on the scheduling view to an existing role at startup. Use a lowercase PostgreSQL identifier other than `public` |
+| `--tenant-mvp` | bool | `false` | Bind member sessions to one workspace and limit tenant management to the MVP operations listed above |
+| `--use-database-user-system` | bool | `false` | Select the database user plugin when the application database is configured |
+| `--core-security` | bool | `false` | Manage SSH keys through Server over admin mTLS. Required for PostgreSQL. When disabled, Gateway uses the tenant registration Secret directly. |
 | `--core-archive` | bool | `false` | Use core snapshot query and synchronous Job restore; requires Server PostgreSQL |
 | `--server-address` | string | `https://rlark-server.rlark-system.svc:8443` | RLark server address for certificate signing |
 | `--kubeconfig` | string | `$KUBECONFIG` | kubeconfig file path |
@@ -187,6 +280,8 @@ rlark-gateway \
 
 ## rlark-controller-manager
 
+The optional controller-manager flag `--node-allocation-db-config=<file>` reads the versioned `rlark_node_scheduling_v1` view from the Gateway application database. Provide a PostgreSQL configuration file for a role with CONNECT, schema USAGE and SELECT on this view. Start the Gateway once to initialize the view before enabling allocation-backed dispatch. With the view enabled, new dispatch requires a current scheduling grant even for historical default-tenant Nodes. An empty grant set allows no dispatch. An unavailable view blocks new dispatch and retries on reconciliation. With neither a flag nor an environment value the controller only schedules on nodes owned by the Job tenant. An exclusive reservation removes the node from other tenants’ candidates; a shared binding grants scheduling only while its schedule permission is active. Bindings that match duplicate node names across clusters are ineligible.
+
 Controller manager. Reconciles Jobs and Domain resources.
 
 | Flag | Type | Default | Description |
@@ -196,6 +291,7 @@ Controller manager. Reconciles Jobs and Domain resources.
 | `--storage-managed` | bool | `false` | Require migrated PostgreSQL and reject Secret persistence; no startup DDL |
 | `--leader-election` | bool | `true` | Enable leader election for HA |
 | `--leader-election-key` | string | `rlark-controller-manager` | Leader election lock key (`name` or `namespace/name`) |
+| `--node-allocation-db-config` | string | `RLARK_NODE_ALLOCATION_DB_CONFIG` or empty | File for the read-only scheduling connection. Explicit flags take precedence over environment variables |
 | `--leader-election-id` | string | `""` | Reserved participant identity; controller-runtime currently generates its own identity |
 | `--metrics-bind-address` | string | `:8080` | Metrics endpoint bind address |
 | `--health-probe-bind-address` | string | `:8081` | Health probe endpoint bind address |
@@ -251,9 +347,10 @@ Data plane agent. Deployed on each cluster or node. Manages node registration, T
 | `--client-key` | string | `""` | Client TLS private key path |
 | `--ca-cert` | string | `""` | CA certificate path |
 | `--insecure-skip-tls-verify` | bool | `false` | Skip TLS certificate verification |
-| `--agent-type` | string | `kubernetes` | Startup runtime: kubernetes/docker/raw; case-insensitive legacy input accepted; Docker/Raw have a development-stage node-only service path, not workload execution |
+| `--agent-type` | string | `kubernetes` | Startup runtime: kubernetes/docker/raw; case-insensitive legacy input accepted; Docker/Raw node-only management and opt-in Docker execution have separate [contracts](../api/reference.md#universalpod-control-plane-preview) |
 | `--node-state-dir` | string | `/var/lib/rlark/agent` | Docker/Raw private persistent labels directory (0700); Linux service processes only |
 | `--docker-endpoint` | string | `""` | Optional Docker-only local `unix:///path` endpoint for bounded read-only version probes; no execution capability implied |
+| `--docker-execution-enabled` | bool | `false` | Opt-in preview UniversalPod execution; requires Docker node mode and a local unix Docker endpoint. See [execution contract](../api/reference.md#universalpod-control-plane-preview) |
 | `--mode` | string | `cluster` | Agent role: cluster or node |
 | `--node-startup` | string | `external` | Cluster-only node responsibility: external or embedded; managed unsupported |
 | `--embedded-node-metrics-bind-address` | string | `:8082` | Cluster+embedded only; node health/metrics/pprof, separate port from cluster metrics; `0` disables |
@@ -353,7 +450,7 @@ options:
   task-runtime-resync-period: 0s
 ```
 
-Run `rlark-agent check-config --config agent.yaml` to validate locally, or `rlark-agent print-config --config agent.yaml` to validate and print redacted effective options and sources. Both subcommands accept the same configuration flags as normal startup, before or after the subcommand; neither connects or starts workers. The old diagnostic flags are not accepted. File paths resolve relative to the config directory; CLI/environment paths resolve against startup working directory. No shell/environment interpolation or file reload is performed: changing configuration requires restart. `managed` deployment, file watching and shared rollout desired state are not supported by this loader.
+Run `rlark-agent check-config --config agent.yaml` to validate locally, or `rlark-agent print-config --config agent.yaml` to validate and print redacted effective options and sources. Both subcommands accept the same configuration flags as normal startup, before or after the subcommand; neither connects or starts workers. The old diagnostic flags are not accepted. `rlark-agent healthcheck --url http://127.0.0.1:8081/readyz` checks a local Agent `/livez` or `/readyz` endpoint with a bounded timeout (default 2s) for container health checks; it does not load credentials or contact the control plane and exits non-zero on connection or non-200 responses. File paths resolve relative to the config directory; CLI/environment paths resolve against startup working directory. No shell/environment interpolation or file reload is performed: changing configuration requires restart. `managed` deployment, file watching and shared rollout desired state are not supported by this loader.
 
 Priority is explicit CLI > file > the following compatibility environment defaults > built-in defaults. Diagnostics identify these layers but redact arbitrary strings (including paths, identity and SSH key material); only validated role/runtime enums and typed numeric/boolean/duration values are displayed. The output is not a reusable configuration file.
 
@@ -464,7 +561,7 @@ These names are the exact YAML keys accepted by `rlarkadm`.
 | `plane` | string | — | Required: `control` or `data` |
 | `control-plane-address` | string | `""` | Server HTTPS/WSS address; required for the data plane |
 | `server-address` | string | `https://rlark-server.<namespace>.svc:8443` | Address Gateway and Controller Manager use to reach the Server; defaults to the Server Service in the deployment namespace |
-| `db` | DBConfig | unset | Database configuration; enables PostgreSQL components in `rlarkadm` deployments |
+| `db` | DBConfig | unset | Core runtime connection. See [managed control-plane storage](#managed-control-plane-storage) for the complete connection fields |
 | `kubernetes` | KubernetesEnv | unset | Kubernetes deployment environment |
 | `docker` | DockerEnv | unset | Docker deployment environment |
 | `raw` | RawEnv | unset | Raw deployment environment |
@@ -617,3 +714,5 @@ kubernetes:
   agent-image: ghcr.io/rlinf/rlark:v0.1.1
   image: ghcr.io/rlinf/rlark:v0.1.1
 ```
+
+New local accounts receive a stable `u-` identifier and can sign in with their initial password. After a password change, use the token returned by that operation.

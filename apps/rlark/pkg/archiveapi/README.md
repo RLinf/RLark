@@ -24,8 +24,8 @@ Kubernetes creation timestamps. Unsupported parameters, fields, operators and re
 are rejected. Exact namespaced reads cannot fall back to another Namespace.
 
 Snapshot `object` is a diagnostic payload. The bounded `resource` observation is not active state,
-and snapshot content hashes do not provide an immutable revision archive. Only Job restore and
-Job tag aggregation are supported. See the [archive implementation](../archive/README.md).
+and snapshot content hashes do not provide an immutable revision archive. Jobs support restore,
+latest snapshot deletion and tag aggregation. See the [archive implementation](../archive/README.md).
 
 ## Key mechanisms
 

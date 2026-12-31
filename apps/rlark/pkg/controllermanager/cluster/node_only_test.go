@@ -6,6 +6,7 @@ import (
 	"time"
 
 	v1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodehealth"
 	"github.com/stretchr/testify/require"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -99,7 +100,7 @@ func TestNodeOnlyServiceHealthRejectsForeignSessionsAndOwnership(t *testing.T) {
 	} {
 		n, l := node.DeepCopy(), lease.DeepCopy()
 		mutate(n, l)
-		_, healthy := nodeOnlyServiceHealth(cluster, n, l, now)
+		_, healthy := nodehealth.NodeServiceHealth(cluster, n, l, now)
 		require.False(t, healthy)
 	}
 }

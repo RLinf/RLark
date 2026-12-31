@@ -15,6 +15,12 @@ import {
   MoreVertical,
   Unlink2,
 } from "lucide-react";
+import {
+  NodeAllocationActions,
+  NodeAllocationStatus,
+  useNodeAllocations,
+} from "../admin/NodeAllocation";
+import { matchesAllocationFilter } from "../utils/tenant";
 import type { Phase } from "../data";
 import type { Copy } from "../i18n";
 import type { CRDNode, NodeCategory } from "../types";
@@ -166,17 +172,9 @@ function AdminNodeRowMenu({
 
   const cordoned = node.spec.unschedulable;
   const draining = schedulingKind === "draining";
-  // An unreachable Node has no heartbeat, so the controller reports it Offline
-  // (never Cordoned) and already marks it unschedulable — the scheduler fails
-  // closed on placement while AgentConnected is not True. Gating unmanage on the
-  // Cordoned phase would leave such a Node permanently un-unmanageable, so treat
-  // "not connected" as unable to take new Tasks and skip both prerequisites.
-  const agentUnreachable = nodeConnectionState(node).kind !== "connected";
-  // Gate on the durable cordon intent (spec.unschedulable) rather than the
-  // controller-reported Cordoned phase: the phase is written on a later pass, so
-  // using it would disable drain/unmanage for the whole window after an operator
-  // pauses scheduling. The Gateway validates unmanage against the same spec field.
-  const canUnmanage = agentUnreachable || (cordoned && runningJobs === 0);
+  // The enrollment API rechecks durable scheduling intent even when the
+  // node Agent is disconnected. Offline status alone is not a cordon.
+  const canUnmanage = cordoned && runningJobs === 0;
 
   return (
     <div
@@ -313,8 +311,8 @@ export function NodeResourceBrowser({
   onUndrainNode,
   initialCategory = "all",
   initialQuery = "",
-  selectedNodeKeys,
-  onSelectionChange,
+  selectedNodeKeys: controlledSelection,
+  onSelectionChange: setControlledSelection,
   onSelectFiltered,
   onClearSelection,
   compact,
@@ -322,7 +320,7 @@ export function NodeResourceBrowser({
   nodes: CRDNode[];
   nodeWorkloads?: Record<string, { jobs: string[]; workers: number }>;
   copy: Copy;
-  onSelectNode: (name: string) => void;
+  onSelectNode: (name: string, namespace?: string) => void;
   onRefresh?: () => void | Promise<void>;
   refreshing?: boolean;
   onToggleScheduling?: (node: CRDNode) => void;
@@ -339,10 +337,22 @@ export function NodeResourceBrowser({
   compact?: boolean;
 }) {
   const zh = c.nav.overview === "总览";
+  const operator = Boolean(onToggleScheduling && onUnmanageNode);
+  const showJobCount = !compact || operator;
+  const allocation = useNodeAllocations(operator);
+  const [localSelection, setLocalSelection] = useState(new Set<string>());
+  const selectedNodeKeys =
+    controlledSelection || (operator ? localSelection : undefined);
+  const onSelectionChange =
+    setControlledSelection || (operator ? setLocalSelection : undefined);
   const [category, setCategory] = useState<CategoryFilter>(initialCategory);
   const [query, setQuery] = useState(initialQuery);
   const [typeFilter, setTypeFilter] = useState<string[]>([]);
   const [availabilityFilter, setAvailabilityFilter] = useState<string[]>([]);
+  const [allocationFilter, setAllocationFilter] = useState<string[]>([]);
+  const allocationsReady = !allocation.loading && !allocation.error;
+  const { byNodeName } = allocation;
+  const allocationLabel = zh ? "分配状态" : "Allocation";
   const [pressureFilter, setPressureFilter] = useState<string[]>([]);
   const [clusterFilter, setClusterFilter] = useState<string[]>([]);
   const [locationFilter, setLocationFilter] = useState<string[]>([]);
@@ -396,6 +406,11 @@ export function NodeResourceBrowser({
             )) &&
           (availabilityFilter.length === 0 ||
             availabilityFilter.includes(availability.kind)) &&
+          (!operator ||
+            matchesAllocationFilter(
+              allocationFilter,
+              allocationsReady ? byNodeName.has(node.metadata.name) : undefined,
+            )) &&
           (pressureFilter.length === 0 ||
             pressureFilter.includes(pressure.kind)) &&
           (clusterFilter.length === 0 ||
@@ -411,6 +426,10 @@ export function NodeResourceBrowser({
         }),
       );
   }, [
+    allocationFilter,
+    allocationsReady,
+    byNodeName,
+    operator,
     availabilityFilter,
     category,
     clusterFilter,
@@ -433,6 +452,9 @@ export function NodeResourceBrowser({
     (node) => nodeConnectionState(node).kind === "connected",
   ).length;
   const selectable = Boolean(selectedNodeKeys && onSelectionChange);
+  const selectedNodes = operator
+    ? nodes.filter((node) => selectedNodeKeys?.has(nodeKey(node)))
+    : [];
   const pagedKeys = pagedNodes.map(nodeKey);
   const allPagedSelected =
     pagedKeys.length > 0 &&
@@ -441,6 +463,7 @@ export function NodeResourceBrowser({
   useEffect(
     () => setPage(1),
     [
+      allocationFilter,
       availabilityFilter,
       category,
       clusterFilter,
@@ -517,6 +540,14 @@ export function NodeResourceBrowser({
         })}
       </div>
 
+      {operator && allocation.error && (
+        <div role="alert">
+          {allocation.error}{" "}
+          <button className="secondary-button" onClick={allocation.reload}>
+            {c.common.refresh}
+          </button>
+        </div>
+      )}
       <PageToolbar
         placeholder={
           zh
@@ -527,7 +558,13 @@ export function NodeResourceBrowser({
         onChange={setQuery}
         count={filteredNodes.length}
         copy={c}
-        onRefresh={onRefresh}
+        onRefresh={
+          onRefresh &&
+          (() => {
+            if (operator) allocation.reload();
+            return onRefresh();
+          })
+        }
         refreshing={refreshing}
       />
 
@@ -563,7 +600,10 @@ export function NodeResourceBrowser({
               <button
                 type="button"
                 className="plain-button"
-                onClick={() => onSelectFiltered?.(pagedKeys)}
+                onClick={() => {
+                  if (onSelectFiltered) onSelectFiltered(pagedKeys);
+                  else onSelectionChange?.(new Set(pagedKeys));
+                }}
                 disabled={pagedKeys.length === 0}
               >
                 {zh ? "全选" : "Select all"}
@@ -571,7 +611,11 @@ export function NodeResourceBrowser({
               <button
                 type="button"
                 className="plain-button"
-                onClick={onClearSelection}
+                onClick={() =>
+                  onClearSelection
+                    ? onClearSelection()
+                    : onSelectionChange?.(new Set())
+                }
                 disabled={!selectedNodeKeys?.size}
               >
                 {zh ? "取消全选" : "Clear all"}
@@ -581,18 +625,21 @@ export function NodeResourceBrowser({
             <span>{zh ? "点击节点查看详情" : "Select a node for details"}</span>
           )}
         </div>
-        <div className="node-resource-table">
+        <div
+          className={`node-resource-table${operator ? " operator-node-table" : ""}`}
+        >
           <div
             className={`node-resource-table-head${onToggleScheduling ? " has-admin-actions" : ""}${selectable ? " has-selection" : ""}${compact ? " compact" : ""}`}
           >
             {selectable && <span aria-label={zh ? "选择" : "Select"} />}
-            {onToggleScheduling ? (
-              <span className="node-scheduling-column">
-                {zh ? "调度管理" : "Scheduling"}
-              </span>
-            ) : (
-              <span aria-hidden="true" />
-            )}
+            {!operator &&
+              (onToggleScheduling ? (
+                <span className="node-scheduling-column">
+                  {zh ? "调度管理" : "Scheduling"}
+                </span>
+              ) : (
+                <span aria-hidden="true" />
+              ))}
             <span>{zh ? "节点名称" : "Node"}</span>
             <ColumnFilterButton
               label={zh ? "类型" : "Type"}
@@ -611,6 +658,13 @@ export function NodeResourceBrowser({
                 onClick={openFor("pressure")}
               />
             )}
+            {operator && (
+              <ColumnFilterButton
+                label={allocationLabel}
+                selectedCount={allocationFilter.length}
+                onClick={openFor("allocation")}
+              />
+            )}
             <span>{zh ? "说明" : "Notes"}</span>
             {!compact && (
               <ColumnFilterButton
@@ -620,7 +674,12 @@ export function NodeResourceBrowser({
               />
             )}
             <span>{zh ? "资源与空闲" : "Resources"}</span>
-            {!compact && <span>{zh ? "任务数" : "Task Count"}</span>}
+            {showJobCount && <span>{zh ? "任务数" : "Task Count"}</span>}
+            {operator && (
+              <span className="node-table-actions-head">
+                {zh ? "操作" : "Actions"}
+              </span>
+            )}
           </div>
           <div className="node-resource-table-body">
             {pagedNodes.map((node) => {
@@ -638,6 +697,91 @@ export function NodeResourceBrowser({
               const key = nodeKey(node);
               const checked = selectedNodeKeys?.has(key) ?? false;
               const availabilityNote = nodeAvailabilityNote(node, zh);
+              const actions = onToggleScheduling ? (
+                <div className="node-scheduling-actions">
+                  {operator && (
+                    <>
+                      <button
+                        type="button"
+                        className="plain-button"
+                        onClick={() =>
+                          onSelectNode(
+                            node.metadata.name,
+                            node.metadata.namespace,
+                          )
+                        }
+                      >
+                        {zh ? "详情" : "Details"}
+                      </button>
+                      <NodeAllocationActions
+                        zh={zh}
+                        nodes={[node]}
+                        state={allocation}
+                      />
+                    </>
+                  )}
+                  {onUnmanageNode &&
+                  node.spec.runtime?.type !== "Docker" &&
+                  node.spec.runtime?.type !== "Raw" ? (
+                    <AdminNodeRowMenu
+                      node={node}
+                      schedulingKind={scheduling.kind}
+                      updating={
+                        updatingNode ===
+                        `${node.metadata.namespace ?? ""}/${node.metadata.name}`
+                      }
+                      zh={zh}
+                      runningJobs={
+                        node.status?.activeWorkloads?.rlarkManaged ?? 0
+                      }
+                      onToggleScheduling={() => onToggleScheduling(node)}
+                      onDrain={onDrainNode ? () => onDrainNode(node) : () => {}}
+                      onUndrain={
+                        onUndrainNode ? () => onUndrainNode(node) : () => {}
+                      }
+                      onUnmanage={() => onUnmanageNode(node)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className={
+                        node.spec.unschedulable
+                          ? "secondary-button node-scheduling-button"
+                          : "secondary-button danger node-scheduling-button"
+                      }
+                      disabled={
+                        updatingNode ===
+                          `${node.metadata.namespace ?? ""}/${node.metadata.name}` ||
+                        scheduling.kind === "draining"
+                      }
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onToggleScheduling(node);
+                      }}
+                    >
+                      {node.spec.unschedulable ? (
+                        <LockOpen size={14} />
+                      ) : (
+                        <Ban size={14} />
+                      )}
+                      {updatingNode ===
+                      `${node.metadata.namespace ?? ""}/${node.metadata.name}`
+                        ? zh
+                          ? "处理中"
+                          : "Updating"
+                        : node.spec.unschedulable
+                          ? zh
+                            ? "恢复调度"
+                            : "Resume Schedule"
+                          : zh
+                            ? "暂停调度"
+                            : "Pause Schedule"}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <ChevronRight size={15} className="node-row-chevron" />
+              );
               return (
                 <div
                   className={`node-resource-row${onToggleScheduling ? " has-admin-actions" : ""}${selectable ? " has-selection" : ""}${compact ? " compact" : ""}${checked ? " selected" : ""}`}
@@ -660,71 +804,13 @@ export function NodeResourceBrowser({
                       />
                     </span>
                   )}
-                  {onToggleScheduling ? (
-                    <span className="node-scheduling-actions">
-                      {onUnmanageNode &&
-                      node.spec.runtime?.type !== "Docker" &&
-                      node.spec.runtime?.type !== "Raw" ? (
-                        <AdminNodeRowMenu
-                          node={node}
-                          schedulingKind={scheduling.kind}
-                          updating={updatingNode === node.metadata.name}
-                          zh={zh}
-                          runningJobs={
-                            node.status?.activeWorkloads?.rlarkManaged ?? 0
-                          }
-                          onToggleScheduling={() => onToggleScheduling(node)}
-                          onDrain={
-                            onDrainNode ? () => onDrainNode(node) : () => {}
-                          }
-                          onUndrain={
-                            onUndrainNode ? () => onUndrainNode(node) : () => {}
-                          }
-                          onUnmanage={() => onUnmanageNode(node)}
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          className={
-                            node.spec.unschedulable
-                              ? "secondary-button node-scheduling-button"
-                              : "secondary-button danger node-scheduling-button"
-                          }
-                          disabled={
-                            updatingNode === node.metadata.name ||
-                            scheduling.kind === "draining"
-                          }
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onToggleScheduling(node);
-                          }}
-                        >
-                          {node.spec.unschedulable ? (
-                            <LockOpen size={14} />
-                          ) : (
-                            <Ban size={14} />
-                          )}
-                          {updatingNode === node.metadata.name
-                            ? zh
-                              ? "处理中"
-                              : "Updating"
-                            : node.spec.unschedulable
-                              ? zh
-                                ? "恢复调度"
-                                : "Resume Schedule"
-                              : zh
-                                ? "暂停调度"
-                                : "Pause Schedule"}
-                        </button>
-                      )}
-                    </span>
-                  ) : (
-                    <ChevronRight size={15} className="node-row-chevron" />
-                  )}
+                  {!operator && actions}
                   <button
                     type="button"
                     className="node-row-primary node-detail-link"
-                    onClick={() => onSelectNode(node.metadata.name)}
+                    onClick={() =>
+                      onSelectNode(node.metadata.name, node.metadata.namespace)
+                    }
                     aria-label={`${zh ? "查看节点" : "View node"} ${node.metadata.name}`}
                   >
                     <span
@@ -751,6 +837,13 @@ export function NodeResourceBrowser({
                   </span>
                   <AvailabilityBadge availability={availability} zh={zh} />
                   {!compact && <StateBadge kind={pressure.kind} zh={zh} />}
+                  {operator && (
+                    <NodeAllocationStatus
+                      node={node}
+                      state={allocation}
+                      zh={zh}
+                    />
+                  )}
                   <span
                     className="node-row-meta"
                     title={
@@ -793,7 +886,7 @@ export function NodeResourceBrowser({
                       <small>{resource.primary}</small>
                     )}
                   </span>
-                  {!compact && (
+                  {showJobCount && (
                     <span
                       className="node-row-task"
                       title={workload?.jobs.join(zh ? "、" : ", ") ?? ""}
@@ -806,6 +899,7 @@ export function NodeResourceBrowser({
                       )}
                     </span>
                   )}
+                  {operator && actions}
                 </div>
               );
             })}
@@ -824,6 +918,28 @@ export function NodeResourceBrowser({
             )}
           </div>
         </div>
+        {selectedNodes.length > 1 && (
+          <div className="node-allocation-batch-bar">
+            <strong>
+              {zh
+                ? `已选 ${selectedNodes.length} 个节点`
+                : `${selectedNodes.length} nodes selected`}
+            </strong>
+            <NodeAllocationActions
+              zh={zh}
+              nodes={selectedNodes}
+              state={allocation}
+              batch
+              onCompleted={(names) => {
+                const next = new Set(selectedNodeKeys);
+                for (const node of selectedNodes) {
+                  if (names.has(node.metadata.name)) next.delete(nodeKey(node));
+                }
+                onSelectionChange?.(next);
+              }}
+            />
+          </div>
+        )}
         <RefreshOverlay
           visible={!!refreshing}
           label={zh ? "正在刷新全部节点" : "Refreshing all nodes"}
@@ -859,6 +975,23 @@ export function NodeResourceBrowser({
           }))}
           selected={availabilityFilter}
           onChange={setAvailabilityFilter}
+          anchorRect={anchorRect}
+          onClose={close}
+          zh={zh}
+        />
+      )}
+      {operator && openKey === "allocation" && (
+        <ColumnFilterPopover
+          label={allocationLabel}
+          options={[
+            { value: "assigned", label: zh ? "已分配" : "Assigned" },
+            { value: "unassigned", label: zh ? "未分配" : "Unassigned" },
+          ]}
+          selected={allocationFilter}
+          onChange={(values) => {
+            setAllocationFilter(values);
+            onSelectionChange?.(new Set());
+          }}
           anchorRect={anchorRect}
           onClose={close}
           zh={zh}

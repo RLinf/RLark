@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,8 +149,15 @@ func TestPostgresImportRestartAndSettingsConflict(t *testing.T) {
 		t.Fatalf("restart overwrote database changes: %s %d %v", raw, rev, err)
 	}
 	users, err := s.ListCredentials(context.Background())
-	if err != nil || len(users) != 2 || users[0].ID != "admin" || users[1].ID != "user" {
-		t.Fatalf("legacy account lost: %v", err)
+	if err != nil || len(users) != 2 {
+		t.Fatalf("read fixed accounts: count=%d err=%v", len(users), err)
+	}
+	if users[0].ID != "u-admin" || users[0].Username != "admin" ||
+		users[1].ID != "u-user" || users[1].Username != "user" {
+		t.Fatal("import did not preserve usernames and stable directory IDs")
+	}
+	if len(users[0].TenantIDs) != 0 || len(users[1].TenantIDs) != 1 || users[1].TenantIDs[0] != "default" {
+		t.Fatal("unexpected restored tenant assignments")
 	}
 	if _, err := access.NewDatabaseUserProvider(s).Authenticate(context.Background(), "user", "old-password"); err != nil {
 		t.Fatal("legacy password no longer authenticates")
@@ -232,9 +240,27 @@ func TestPostgresSettingsAreLeafKVAndCredentialsStayPrivate(t *testing.T) {
 	if err := s.Initialize(ctx, func(context.Context) (LegacyData, error) { return legacy, nil }); err != nil {
 		t.Fatal(err)
 	}
-	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema=current_schema()`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("expected only settings table: %d %v", count, err)
+	var tables []string
+	rows, err := s.db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() ORDER BY table_name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(errors.Join(err, rows.Close()))
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(errors.Join(err, rows.Close()))
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"rlark_gateway_settings", "user_credentials", "users"}
+	if !slices.Equal(tables, want) {
+		t.Fatalf("unexpected schema: got %v want %v", tables, want)
 	}
 	var value string
 	if err := s.db.QueryRowContext(ctx, `SELECT value #>> '{}' FROM rlark_gateway_settings WHERE key='ssh.jumpHost'`).Scan(&value); err != nil || value != "old.example.com" {
@@ -280,6 +306,53 @@ func TestPostgresExistingEmptyTableDoesNotImportAndMissingPasswordsFailClosed(t 
 	}
 	if _, err := access.NewDatabaseUserProvider(s).Authenticate(ctx, "admin", "anything"); err == nil {
 		t.Fatal("missing passwords authenticated")
+	}
+}
+
+// TestPostgresIdentitySchemaIsAddedToAnExistingSettingsTable covers the
+// upgrade path: a deployment initialized before the database user system has
+// the settings table and stored password rows but no identity tables. The next
+// start must create the identity tables and seed them from the stored hashes
+// without invoking the legacy loader again.
+func TestPostgresIdentitySchemaIsAddedToAnExistingSettingsTable(t *testing.T) {
+	s := postgresStore(t)
+	ctx := context.Background()
+	legacy := legacyFixture(t)
+	if err := s.Initialize(ctx, func(context.Context) (LegacyData, error) { return legacy, nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Model the older schema by dropping the tables the upgrade has to recreate.
+	for _, statement := range []string{`DROP TABLE user_credentials`, `DROP TABLE users`} {
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Initialize(ctx, func(context.Context) (LegacyData, error) {
+		t.Error("existing settings table called loader")
+		return LegacyData{}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var users, credentials int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil || users != 2 {
+		t.Fatalf("seeded users: %d %v", users, err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM user_credentials`).Scan(&credentials); err != nil || credentials != 2 {
+		t.Fatalf("seeded credentials: %d %v", credentials, err)
+	}
+	provider := access.NewDatabaseUserSystemProvider(s.db)
+	if _, err := provider.Authenticate(ctx, "admin", "admin-password"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Authenticate(ctx, "user", "old-password"); err != nil {
+		t.Fatal(err)
+	}
+	// A second start must be idempotent and must not duplicate identities.
+	if err := s.Initialize(ctx, func(context.Context) (LegacyData, error) { return LegacyData{}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil || users != 2 {
+		t.Fatalf("restart changed users: %d %v", users, err)
 	}
 }
 

@@ -275,6 +275,8 @@ status:
 
 ### 与 Task 的关系
 
+对于未暂停的 Job，只要至少一个 Task 正在运行，且其余 Task 均在运行或已成功，Job 就会显示为 `Running`。如果仍有 Task 等待启动，即使某个 Worker 已经运行，Job 也可能处于 `Pending`。失败的 Job 恢复时，控制器根据同一份 Task 状态更新 Job 阶段和 `Progressing` 条件。
+
 Job Controller 调谐完成后：
 - 每个 Task 模板生成一个 Task CR，名称为 `<job-name>-<task-name>`
 - Task 带有 `rlinf.io/job` 标签（记录 Job name 的摘要）、`rlinf.io/job-name` 注解（可读 name）和 `rlinf.io/job-uid` 标签。查询时按摘要或按 Job UID 构造 selector；Job UID 标识的是单个 Job 实例，因此不会命中同名旧 Job 的 Task。这些 key 出现之前写下的 Task，需要 Job 控制器协调一次、收敛其元数据之后才能被命中。规则见 [API 约定](developer-guide/api-conventions.md)
@@ -376,7 +378,7 @@ status:
 | 形态 | 说明 | 适用场景 |
 |------|------|----------|
 | `Kubernetes` | 使用 Deployment 或 StatefulSet 作为 Kubernetes carrier 运行 RLark/Ray Task | GPU 集群大规模训练 |
-| `Docker` | 计划中的 Provider，把统一 Pod template lowering 为 Docker 容器；当前未实现、未广告 | 端侧设备（机械臂、传感器、摄像头） |
+| `Docker` | 在显式启用执行的指定节点上运行 UniversalPod 容器组（预览） | 单机容器组评估，见[能力矩阵](overview/capabilities.md) |
 | `Raw` | 计划中的 Provider，把统一 Pod template lowering 为宿主机进程；当前未实现、未广告 | 裸金属服务器、嵌入式设备 |
 
 `runtime.kind`、`workload.kind` 与 `workload.carrier.type` 是开放标识，而不是 CRD enum。开放性使 Provider 可在不替换 Task Schema 的情况下扩展，但不表示相应能力已受支持。Agent 必须在任何外部副作用前解析已注册 Provider 与 Adapter，并完成能力校验。Workload 语义使用 `kind`、`version` 和 `parameters`；carrier 独立使用 `type`、`version` 和 `parameters`。`environments` 是有序列表，同一种 Environment 可使用不同参数重复装配。
@@ -495,16 +497,9 @@ workload:
 
 ## 14. 用户认证
 
-RLark 使用短期 JWT access token 认证 Web UI 和 API 请求。经验证的 `admin` 与 `user` 角色用于执行粗粒度 API 授权：平台业务操作对两个角色开放，控制面配置和凭据管理仅允许 `admin`。
+用户账号代表执行操作的人。Gateway 通过部署选择的身份提供者认证账号，再签发包含稳定用户 ID 和平台角色的短期会话令牌。平台角色决定能否进入管理后台以及执行平台级操作，例如签发证书。
 
-### 认证流程
-
-1. 部署时，`rlarkadm` 生成随机密码和 JWT 签名密钥，并存储在 KCP Secret（`rlark-ui-auth`）中
-2. Web UI 发送 `POST /api/v1/auth/login` 携带用户名和密码
-3. Gateway 对比 Secret 中的凭据，返回包含主体、角色、签发时间和过期时间的 HS256 JWT
-4. 前端将 token 存储在 `sessionStorage`，后续 API 请求携带 `Authorization: Bearer <token>`；Gateway 在分发受保护路由前验证 token
-
-`user` 可管理 Job、Workflow、Task、Pod、终端会话、SSH 密钥和存储对象，并读取集群、节点、Domain、镜像、StorageClass 和系统配置。节点和 Domain 变更、证书、镜像仓库、系统配置更新、StorageClass 管理以及 Addon 管理要求 `admin`。这是角色级授权，尚未实施逐用户资源所有权隔离，包括 SSH 密钥所有权限制。
+同一账号在不同租户可以承担不同的角色。租户角色决定能做哪些事，具体操作还可能要求用户是资源创建者。SSH 公钥和堡垒机访问有独立的授权范围，见 [SSH 公钥使用指南](user-guide/ssh-keys.md)。
 
 ## 15. Addon（组件管理）
 
@@ -642,25 +637,56 @@ environments:
 
 ## 19. SSH 密钥管理
 
-SSH 密钥管理允许用户通过 API 或 Web UI 上传 SSH 公钥。已登记的密钥用于以对应用户名认证到 RLark SSH 堡垒机。workload SSH 通过 `rlinf.io/ssh/v1` 声明，其 `parameters.authorizedKeys` 数组是公钥认证配置，可保留在 Agent 本地 execution snapshot 中，但不会进入 portable Plan 或远程 workload transport。
+跳板凭据归属于单个租户。多把公钥可以共用登录名，每把公钥有独立的 Pod 登录与端口转发策略。Gateway 将个人设备与账号关联，工作负载仅可新增调用者在当前租户登记的公钥。Job 保存所选公钥的快照，Worker 登录时独立校验该快照。
+
+工作负载通过 `rlinf.io/ssh/v1` 的 `parameters.authorizedKeys` 声明 Task 所需的公钥。Agent 可以将公钥保留在本地执行快照中。可移植计划、远程工作负载传输、Status、日志、错误、修订和操作标识均不包含这些公钥。
+
+操作方式见 [SSH 密钥](user-guide/ssh-keys.md)，目录 API 和存储切换流程见 [API 参考](api/reference.md)和[升级指南](admin-guide/upgrade.md)。
+
+## UniversalPod
+
+UniversalPod 是控制面从 Task 生成的、绑定单节点的期望容器组。即使含有多个容器，一个组仍是一个执行实例。Task UID 标识所属对象实例；节点业务身份和 UID 标识绑定；运行 ID 和版本用于隔离运行及期望定义。Pod 仍是观测实例资源，不承载期望定义。本机 Docker 节点执行是显式启用的 preview，容器字段支持受限。能力边界见 [API 参考](api/reference.md)。
+
+
+## 20. Tenant（租户）、Membership 与能力
 
 ### 概念
 
-注册公钥属于核心安全存储。已配置数据库的 Server 导入旧 Secret，Gateway 启用 `--core-security` 后使用该服务；Secret 模式仍用于兼容。SSH Server 验证当前用户名及公钥，但未实现按个人或 Pod 授权。为 Job 选择公钥是独立行为，只向工作负载配置写入公钥材料。接口及切换流程见 [API 参考](api/reference.md)和[升级指南](admin-guide/upgrade.md)。
+**租户**是业务资源的所有者。**用户**是执行操作的身份。**成员关系**将稳定的用户 ID 关联到租户，并记录此人在该租户的角色。同一用户可以属于多个租户，在各租户拥有不同角色。工作负载的租户标签和创建者注解分别标识资源归属和操作者。
 
-### API
+**使用绑定**记录平台分配给租户的基础设施资源以及允许的操作。例如，分配节点可让成员看到该节点，具有调度授权后才能向其提交工作负载。
 
-- `GET /api/v1/ssh-user-keys` — 列出所有 SSH 密钥（可按用户过滤）
-- `POST /api/v1/ssh-user-keys` — 为用户添加新的 SSH 公钥
-- `DELETE /api/v1/ssh-user-keys/:id` — 使用后端对应的标识删除密钥，见 [API 参考](api/reference.md)
+### 关键属性
 
-### 关键特性
+| 概念 | 标识 | 作用范围 | 说明 |
+| --- | --- | --- | --- |
+| Tenant | `te-` + 16 位小写十六进制字符，或保留值 `default` | 全局 | `displayName` 需匹配 `^[A-Za-z][A-Za-z0-9_]{0,30}$` 且可修改；ID 不可修改 |
+| User | `u-`（人类用户）、`sa-`（服务账号） | 全局 | `u-admin` 与 `u-user` 为内置账号保留 |
+| Membership | `m-` 前缀 | 单个租户 | 承载角色集合；删除它即把用户移出该租户 |
+| UsageBinding | 不透明 ID | 单个租户 + 单个基础设施资源 | `exclusive` 同一时刻只允许一个租户；`shared` 不受此限制 |
 
-- **Web UI 管理**：Web UI 中提供专用的 SSH 密钥管理页面
-- **按任务注入**：workload 通过 `rlinf.io/ssh/v1` 和 `authorizedKeys` 数组请求 SSH Environment。公钥字节只作为 Task-scoped desired-state material，不得进入 portable Plan、远程协议、Status、日志、错误、revision 或 operation key
-- **冲突检测**：重复密钥会被检测并返回 409 响应
-- **写入重试**：API 在写入冲突时自动重试（最多 5 次）
-- **密钥验证**：使用 `golang.org/x/crypto/ssh` 在存储前验证公钥格式
-## UniversalPod
+### 角色与能力
 
-UniversalPod 是控制面从 Task 生成的、绑定单节点的期望容器组。即使含有多个容器，一个组仍是一个执行实例。Task UID 标识所属对象实例；节点业务身份和 UID 标识绑定；运行 ID 和版本用于隔离运行及期望定义。Pod 仍是观测实例资源，不承载期望定义。这是控制面持久化预览，不代表 Docker 执行支持。能力边界见 [API 参考](api/reference.md)。
+租户成员角色决定账号在当前租户中的能力，资源操作还会检查创建者等条件。
+
+| 成员角色 | 可以执行的操作 |
+| --- | --- |
+| `TenantOwner` | 管理租户设置和成员，并可转移所有者身份。 |
+| `TenantAdmin` | 管理租户设置、成员和管理员角色。 |
+| `Member` | 查看成员，创建业务资源，管理本人创建的任务。 |
+| `Viewer` | 查看租户、成员及获准读取的资源。 |
+
+平台运营人员负责开通租户。暂停、转让所有者和修改租户设置需使用完整 API 模式，见 [Gateway 配置](reference/configuration.md)。租户角色的选择不会改变账号的平台身份。
+
+### 生命周期
+
+租户状态为 `Active` 或 `Suspended`。暂停期间仍可读取，工作负载的变更和执行受到限制。成员仍可修改本人用户名，平台运营人员仍可按原有权限管理资源分配。
+
+`LetRunningFinish` 允许运行中的工作继续。`StopRunning` 记录阻止进一步派生的意图。默认控制器未启用这项限制，已有 Job 仍可继续运行。参见[租户生命周期运维](admin-guide/tenant-operations.md)和[控制器行为](developer-guide/tenancy.md)。
+
+### 与用户认证的关系
+
+第 14 节描述的 `admin` 与 `user` 角色属于平台级，决定调用方是否可以触碰控制面配置。
+租户角色是另一个维度，按租户生效：平台 `admin` 可跨租户读取，但不能变更或执行租户工作负载。平台 `user` 按所选租户的成员权限操作。每个租户作用域请求都会同时执行这两重检查。数据模型见
+[用户、租户与业务命名空间](developer-guide/tenancy.md)，请求契约见
+[API 约定](developer-guide/api-conventions.md)。

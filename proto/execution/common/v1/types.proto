@@ -41,6 +41,8 @@ message TaskIdentity {
   LogicalTaskId logical_id = 1;
   string object_uid = 2;
   int64 generation = 3;
+  // Stable business tenant assigned by the Host. Older peers omit this field.
+  string tenant_id = 4;
 }
 
 message ObjectLocator {

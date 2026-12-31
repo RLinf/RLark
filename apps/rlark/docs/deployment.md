@@ -1,5 +1,36 @@
 # Deployment Guide
 
+## Optional direct cluster access (preview)
+
+Platform administrators can configure direct access to Pod logs and WebTerminal per cluster. For example, in an OpenYurt environment, verify that the cluster uses Kubernetes Cluster Agent management and that Gateway can reach its Kubernetes API. Check the [scope of service access](user-guide/clusters-nodes.md#service-access-for-logs-and-webterminal) first.
+
+### Prepare access
+
+Gateway uses Relay by default. For Kubernetes ClusterAgent deployments, configure the Gateway application database. The [endpoint policy](reference/configuration.md) defaults to `*`, including private networks. To restrict destinations, set `gateway-cluster-access-endpoints: ["api.example.com:6443=192.0.2.10"]` at the top level of the `rlarkadm` control-plane configuration with your actual endpoint. Apply the same policy on all replicas. Restrict outbound traffic and use HTTPS for the console.
+
+**The application database stores credentials in plaintext.** Restrict table and backup access. Use a dedicated identity with `get` on `pods` and `pods/log` and `create` on `pods/exec` in the workload namespaces. Require trusted placement metadata and prevent untrusted replacement of Pods between verification and access.
+
+Prepare a self-contained kubeconfig with one context and either a static token or embedded client certificate and key. Use `certificate-authority-data` for TLS verification. For an endpoint without a trusted CA, set `insecure-skip-tls-verify: true` instead of supplying CA data. HTTPS remains required, but Gateway cannot authenticate the server and an impersonator could receive the token. To restore verification, replace the credential with one containing the CA and omit the skip field.
+
+### Configure and verify direct access
+
+1. In the management console, open **Cluster List**, select the cluster and open **Service access → Data plane service access**. Verify the cluster name and the card marked **Current**.
+2. Click **Configure credential**, upload or paste the kubeconfig (up to 1 MiB) and click **Save credential**. The first save keeps standard access active.
+3. Wait for the Agent to report at least one managed Pod, then click **Test connection**. This checks permissions in reported workload namespaces without running a container command or switching modes. The result applies only to the displayed revision.
+4. Once all Gateway replicas support both operations, click **Enable direct access**. Check that **Direct access** is marked **Current**. Pick a running Worker you can access in that cluster. Refresh its live Pod logs and open a new WebTerminal to verify that you can read output and run a command.
+
+### Restore standard access and troubleshoot
+
+Replacing credentials or switching modes can interrupt active sessions. **Use standard access** retains the credential. **Delete profile** removes the saved credential and restores standard access. Delete the profile before deleting the cluster and revoke the credential separately on the target cluster. To rotate credentials, click **Replace credential**, save, retest and check the active mode.
+
+For a `409` during testing or activation, refresh the page and verify the current revision and reported Pod placement before retrying. A failed request on the direct route does not automatically retry through the relay. See the [API reference](api/reference.md).
+
+Manual tests resolve the endpoint afresh. After a DNS change, new log and terminal requests can still use the old IP for up to ten minutes, even under continuous use. Keep both addresses available during the transition. Existing streams do not migrate and failed operations are not replayed. For `400`, check the kubeconfig and endpoint rules: without `*`, at least one matching IP must be eligible before Gateway queries DNS.
+
+Access settings allow up to 10 seconds for local lookups, 20 seconds in total for target resolution and permission checks across namespaces, and 10 seconds for final verification and saving. For `422`, check the target credential and permissions. For `502`, check target connectivity, DNS and API responsiveness. For `503`, check the management API and application database.
+
+Profiles belong to a Cluster UID. A same-name replacement starts with Relay. Gateway removes orphaned profiles and credentials after confirming absence again at least 24 hours later. Offline or delisted clusters retain their profiles. Configuration changes require a successful audit write to `cluster_access_changes`; check database permissions if changes fail. The Gateway `/metrics` endpoint reports `rlark_gateway_cluster_access_operations_total`, `rlark_gateway_cluster_access_duration_seconds` and `rlark_gateway_cluster_access_sessions`. Terminal latency measures preparation, not command completion.
+
 ## 1. Deployment Architecture
 
 RLark supports three deployment modes for different scenarios:
@@ -31,6 +62,7 @@ Helm charts provide an alternative to `rlarkadm` for Kubernetes deployments. Two
 All control-plane commands below require `/secure/control-plane-values.yaml` containing the four PostgreSQL
 connections from the [configuration reference](reference/configuration.md#managed-control-plane-storage).
 Copy and edit [the Helm values example](examples/control-plane-values.yaml); protect it with `chmod 600`.
+Scheduling on allocated nodes also requires the dedicated reader in the example. See [reader setup](admin-guide/upgrade.md#control-plane-storage-deployment-and-recovery).
 Use matching core/Gateway images that implement startup database initialization and `--storage-managed`; old release images
 without this behavior cannot initialize or serve this deployment. Automated Docker/Raw control-plane installers
 are not supported; their manual development examples are not the formal storage deployment path.
@@ -367,6 +399,12 @@ volumes:
   pg-data:
 ```
 
+For a NodeOnly Docker-host data-plane Agent, the console emits a copyable Docker Compose
+sample (`compose.yaml`, `agent.yaml`) that runs `/usr/local/bin/agent` as a container
+without systemd. It supports state persistence, loopback health/metrics, and an optional
+read-only Docker version probe. See the [Docker container deployment sample](admin-guide/node-service-access.md#docker-container-deployment-first-sample),
+including the separate development-only DinD experiment notes.
+
 ## 5. Component Configuration
 
 ### 5.1 Server
@@ -467,12 +505,8 @@ rlark supports declarative Addon management across data plane clusters. Addons a
 ```
 pkg/addons/catalog/
 ├── embodied-runtime-device-plugin/
-│   ├── addon.yaml          # Addon metadata (name, version, description, configurable parameters)
-│   └── manifests/
-│       ├── daemonset.yaml  # K8s DaemonSet with template values
-│       ├── configmap-template.yaml  # ConfigMap template (camera/ROS controller configs)
-│       ├── headless-services.yaml   # Headless Services for camera/ROS controllers
-│       └── rbac.yaml       # ClusterRole + ClusterRoleBinding
+│   ├── addon.yaml          # Metadata, renderer, and parameter-to-values mappings
+│   └── values.yaml         # Native defaults for the shared chart
 ├── csi-driver-rclone/
 │   ├── addon.yaml          # Addon metadata (name, version, category: storage)
 │   └── manifests/
@@ -497,6 +531,7 @@ Key configurable parameters for `embodied-runtime-device-plugin`:
 | `deviceCount` | Number of devices exposed per node | `"1"` |
 | `robots` | Global robot configuration in YAML | `""` |
 | `macvlans` | Global MacVlan configuration in YAML | `""` |
+| `hostMacvlans` | Host macvlan YAML; non-empty config automatically enables webhook and plugin hostPID | `""` |
 | `nodeOverrides` | Per-node YAML overrides keyed by node name | `""` |
 | `image` | Device plugin container image | `rlinf/embodied-runtime:v0.1.0-b4b4d6f8` |
 | `rendererImage` | Node-level config renderer initContainer image (yq) | `yq:4.53.2` |
@@ -538,7 +573,13 @@ Key configurable parameters for `fluent-bit`:
 | `cpuLimit` | Fluent Bit CPU limit | `200m` |
 | `memoryLimit` | Fluent Bit memory limit | `256Mi` |
 
-For SLS, set `endpoint` to `<project>.<endpoint>:<port>` (public port `10012`, private port `10011`), `project` to the SLS project, `logstore` to the Kafka topic, and provide an AccessKey with SLS write permission. The DaemonSet collects Pod stdout/stderr and adds labels including `cluster_id`, `job`, `task`, `pod`, and `namespace`.
+For SLS, set `endpoint` to `<project>.<endpoint>:<port>` (public port `10012`, private port `10011`), `project` to the SLS project, `logstore` to the Kafka topic, and provide an AccessKey with SLS write permission.
+
+The bundled Fluent Bit collector tails Pod stdout and stderr in `rlark-system`, `ns-default` and `ns-te-*`. It sends tenant workload records to SLS only when the Agent supplies a Job name, a Task name and matching Task UIDs, and the namespace matches the tenant ID. It does not echo workload lines to collector stdout.
+
+For [historical Job logs](user-guide/jobs.md), enable SLS indexing and analytics on the JSON subfields `content.tenant`, `content.job`, `content.task`, `content.pod` and `content.container`. Upgrade the cluster Agent and reapply the Fluent Bit add-on on each data plane. Verify that its DaemonSet has rolled out and that a new Job returns indexed records and a Worker list before stopping it. A missing analytics column prevents Worker discovery. A live Pod read does not backfill SLS. Logs that were never collected cannot be recovered after Pod removal.
+
+The built-in Embodied Runtime Addon reuses the single chart in `apps/embodied-runtime/charts/embodied-runtime`. Agent renders it offline through the Helm SDK and owns apply/cleanup, without creating a Helm release. Global or node-specific non-empty `host_macvlans` automatically enables network setup. Update Agent/Gateway/UI for the embedded chart and device editor. No manual initContainer, device Environment, or CRD change is needed.
 
 ### 6.2 Installing an Addon
 
@@ -687,6 +728,10 @@ kubernetes:
 Configure all four connections and provision owner/runtime grants using the
 [storage configuration](reference/configuration.md#managed-control-plane-storage) and
 [migration procedure](admin-guide/upgrade.md#control-plane-storage-deployment-and-recovery).
+
+Configure the Gateway application database with `--application-db-config` separately from core control-plane storage. Gateway initializes its tenant store before serving HTTP. For startup errors and application-database outages, see [Tenant lifecycle operations](admin-guide/tenant-operations.md).
+
+Gateway initializes the tenant schema and reserved tenant before serving requests. Follow the [tenant resource upgrade procedure](admin-guide/upgrade.md#upgrading-tenant-resources) to prepare database roles, check existing volumes and sequence the rollout.
 
 ## 11. Monitoring & Operations
 

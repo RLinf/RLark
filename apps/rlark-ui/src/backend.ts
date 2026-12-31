@@ -1,12 +1,32 @@
-import { request, requestJson, withQuery, type LoginResponse } from "./api.js";
+import {
+  AUTH_TOKEN_KEY,
+  PASSWORD_CHANGE_KEY,
+  TENANT_HEADER,
+  readCurrentTenant,
+  request,
+  requestJson,
+  withQuery,
+  type LoginResponse,
+} from "./api.js";
 import type {
   AgentCertListItem,
   CRDDomain,
   CRDNode,
   CRDPod,
+  ClusterSummary,
   SignAgentCertResponse,
 } from "./types.js";
+import type { Job } from "./data.js";
+import type { StorageClassRecord } from "./utils/storageClass.js";
 import type { CRDJob, CRDTask } from "./crdModels.js";
+import type {
+  CurrentUser,
+  UsageBinding,
+  TenantEvent,
+  TenantMember,
+  TenantOverview,
+  TenantSummary,
+} from "./utils/tenant.js";
 
 type ItemList<T> = { items?: T[] };
 type DataResponse<T> = { data?: T };
@@ -52,14 +72,19 @@ let systemConfigCache: SystemConfigResponse | undefined;
 let systemConfigRequest: Promise<SystemConfigResponse> | undefined;
 
 export interface SSHKeyItem {
-  id?: string;
-  index: number;
+  id: string;
+  name: string;
+  ownerId?: string;
   user: string;
   public_key: string;
   added_at: string;
 }
 
 export interface ImageRegistryItem {
+  tenantID?: string;
+  createdBy?: string;
+  createdByUsername?: string;
+  createdAt?: string;
   id: string;
   name: string;
   registry: string;
@@ -110,9 +135,94 @@ export const apiReferenceApi = {
   },
 };
 
+export type AccessProfile = {
+  clusterID: string;
+  clusterUID: string;
+  profileID?: string;
+  revision: number;
+  mode: "relay" | "direct";
+  configured: boolean;
+};
+export type AccessAction =
+  "test" | "direct" | "relay" | "delete" | "credential";
+export const clusterAccessApi = {
+  async get(id: string, signal?: AbortSignal) {
+    const result = await requestJson<DataResponse<AccessProfile>>(
+      `/api/v1/clusters/${encodeURIComponent(id)}/access`,
+      { signal },
+    );
+    if (!result.data) throw new Error("Missing profile");
+    return result.data;
+  },
+  async apply(p: AccessProfile, action: AccessAction, content?: string) {
+    const base = `/api/v1/clusters/${encodeURIComponent(p.clusterID)}/access`;
+    const expected = {
+      expectedClusterUID: p.clusterUID,
+      expectedProfileID: p.profileID ?? null,
+      expectedRevision: p.revision,
+    };
+    if (action === "delete") {
+      const params = new URLSearchParams({
+        ...expected,
+        expectedProfileID: p.profileID ?? "",
+        expectedRevision: String(p.revision),
+      });
+      return request(`${base}?${params}`, { method: "DELETE" });
+    }
+    if (action === "test")
+      return requestJson(`${base}/test`, { method: "POST", body: expected });
+    if (action === "credential")
+      return requestJson(`${base}/credential`, {
+        method: "PUT",
+        body: {
+          ...expected,
+          provider: "kubernetes",
+          credential: { type: "kubeconfig", content },
+        },
+      });
+    return requestJson(`${base}/mode`, {
+      method: "PUT",
+      body: { ...expected, mode: action },
+    });
+  },
+};
+
 export const clustersApi = {
-  async list<T = unknown>() {
-    const response = await requestJson<DataResponse<T[]>>("/api/v1/clusters");
+  async create(clusterID: string, managementMode: "ClusterAgent" | "NodeOnly") {
+    const response = await requestJson<DataResponse<ClusterSummary>>(
+      "/api/v1/clusters",
+      {
+        method: "POST",
+        body: {
+          cluster_id: clusterID,
+          tenant_id: "default",
+          management_mode: managementMode,
+        },
+      },
+    );
+    if (!response.data?.uid)
+      throw new Error(
+        "Cluster creation result is unconfirmed; refresh the cluster list before retrying.",
+      );
+    return response.data;
+  },
+  async createNodeService(clusterID: string) {
+    // The console's creation scope is explicitly default, not a namespace-derived tenant.
+    const response = await requestJson<DataResponse<ClusterSummary>>(
+      "/api/v1/clusters/node-service",
+      { method: "POST", body: { cluster_id: clusterID, tenant_id: "default" } },
+    );
+    if (!response.data?.uid)
+      throw new Error(
+        "Cluster creation result is unconfirmed; refresh the cluster list before retrying.",
+      );
+    return response.data;
+  },
+  async list<T = unknown>(tenantID?: string, signal?: AbortSignal) {
+    const response = await requestJson<DataResponse<T[]>>("/api/v1/clusters", {
+      headers: tenantID ? { [TENANT_HEADER]: tenantID } : undefined,
+      signal,
+    });
     return response.data ?? [];
   },
   async get<T = unknown>(id: string) {
@@ -140,22 +250,35 @@ export const clustersApi = {
 
 function resourceApi<T>(resource: string) {
   return {
-    async list(query: Record<string, string | undefined> = {}) {
+    async list(
+      query: Record<string, string | undefined> = {},
+      signal?: AbortSignal,
+    ) {
       const response = await requestJson<ItemList<T>>(
         withQuery(resourcePath(resource), query),
+        { signal },
       );
       return response.items ?? [];
     },
     get(name: string, query: Record<string, string | undefined> = {}) {
       return requestJson<T>(withQuery(resourcePath(resource, name), query));
     },
-    create(body: object) {
-      return requestJson<T>(resourcePath(resource), { method: "POST", body });
+    create(body: object, headers?: HeadersInit) {
+      return requestJson<T>(resourcePath(resource), {
+        method: "POST",
+        headers,
+        body,
+      });
     },
-    replace(name: string, body: object, namespace?: string) {
+    replace(
+      name: string,
+      body: object,
+      namespace?: string,
+      headers?: HeadersInit,
+    ) {
       return requestJson<T>(
         withQuery(resourcePath(resource, name), { namespace }),
-        { method: "PUT", body },
+        { method: "PUT", headers, body },
       );
     },
     patch(name: string, body: object, namespace?: string) {
@@ -174,6 +297,18 @@ function resourceApi<T>(resource: string) {
 
 export const nodesApi = {
   ...resourceApi<CRDNode>("nodes"),
+  patchAnnotations(
+    name: string,
+    annotations: Record<string, string | null>,
+    namespace?: string,
+  ) {
+    return requestJson<{ success: boolean; data?: CRDNode }>(
+      withQuery(resourcePath("nodes", name) + "/patch-annotations", {
+        namespace,
+      }),
+      { method: "PATCH", body: { annotations } },
+    );
+  },
   // POST /api/v1/rlinf.io/v1alpha1/nodes/:name/drain?namespace=xxx
   drain(name: string, namespace?: string) {
     return requestJson<{
@@ -223,11 +358,65 @@ export const podsApi = {
 };
 export const domainsApi = resourceApi<CRDDomain>("domains");
 
+export type JobEditTarget = Pick<Job, "name" | "uid" | "resourceVersion">;
+
 export const jobsApi = {
   ...resourceApi<CRDJob>("jobs"),
-  async listTags<T = { key: string; values: string[] }>() {
+  async refreshEditTarget(
+    source: JobEditTarget,
+  ): Promise<JobEditTarget | null> {
+    const { metadata } = await jobsApi.get(source.name);
+    const { name, uid, resourceVersion, deletionTimestamp } = metadata ?? {};
+    if (
+      name !== source.name ||
+      typeof uid !== "string" ||
+      !uid.trim() ||
+      typeof resourceVersion !== "string" ||
+      !resourceVersion.trim()
+    ) {
+      throw new Error("无法确认任务实例 / Could not verify the Job identity");
+    }
+    // Archive reads may still return the exact snapshot the form opened with.
+    if (uid === source.uid && resourceVersion === source.resourceVersion)
+      return null;
+    if (deletionTimestamp) {
+      throw new Error(
+        "该版本已标记删除，无法绑定 / Cannot bind to a Job marked for deletion",
+      );
+    }
+    return { name, uid, resourceVersion };
+  },
+  async replaceEdited(
+    source: JobEditTarget,
+    body: CRDJob,
+    headers?: HeadersInit,
+  ) {
+    const { name, uid, resourceVersion } = source;
+    if (!uid || !resourceVersion) {
+      throw new Error("请刷新任务后重新编辑 / Refresh the Job before editing");
+    }
+    return requestJson<CRDJob>(
+      withQuery(resourcePath("jobs", name), { mergeMetadata: true }),
+      {
+        method: "PUT",
+        headers,
+        body: {
+          ...body,
+          metadata: {
+            name,
+            uid,
+            resourceVersion,
+            labels: body.metadata?.labels,
+            annotations: body.metadata?.annotations,
+          },
+        },
+      },
+    );
+  },
+  async listTags<T = { key: string; values: string[] }>(signal?: AbortSignal) {
     const response = await requestJson<ItemList<T>>(
       `${resourcePath("jobs")}/tags`,
+      { signal },
     );
     return response.items ?? [];
   },
@@ -282,42 +471,373 @@ export const systemConfigApi = {
   },
 };
 
-export const sshKeysApi = {
-  list(signal?: AbortSignal) {
-    return requestJson<SSHKeyItem[]>("/api/v1/ssh-user-keys", { signal });
+export const tenantsApi = {
+  list(q?: string, signal?: AbortSignal) {
+    return requestJson<ItemList<TenantSummary>>(
+      withQuery("/api/v1/tenants", { q }),
+      { signal },
+    );
   },
-  create(user: string, publicKey: string) {
-    return request("/api/v1/ssh-user-keys", {
+  get(id: string, signal?: AbortSignal) {
+    return requestJson<TenantSummary>(
+      `/api/v1/tenants/${encodeURIComponent(id)}`,
+      { signal },
+    );
+  },
+  create(
+    displayName: string,
+    ownerUsername: string,
+    description?: string,
+    initialPassword?: string,
+  ) {
+    return requestJson<TenantSummary>("/api/v1/tenants", {
       method: "POST",
-      body: { user, public_key: publicKey },
+      body: { displayName, ownerUsername, description, initialPassword },
     });
   },
-  remove(user: string, id: string | number) {
-    return request(
-      withQuery(`/api/v1/ssh-user-keys/${encodeURIComponent(id)}`, { user }),
+  // `revision` becomes an If-Match precondition so a concurrent edit is
+  // rejected with 409 instead of silently overwriting the other writer.
+  update(
+    id: string,
+    patch: {
+      displayName?: string;
+      description?: string;
+      settings?: Record<string, unknown>;
+    },
+    revision?: number,
+  ) {
+    return requestJson<TenantSummary>(
+      `/api/v1/tenants/${encodeURIComponent(id)}`,
       {
-        method: "DELETE",
+        method: "PATCH",
+        body: patch,
+        headers: revision ? { "If-Match": String(revision) } : undefined,
       },
+    );
+  },
+  suspend(id: string, reason?: string, suspendPolicy?: string) {
+    return requestJson<TenantSummary>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/suspend`,
+      {
+        method: "POST",
+        body: { reason, suspendPolicy },
+      },
+    );
+  },
+  resume(id: string) {
+    return requestJson<TenantSummary>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/resume`,
+      {
+        method: "POST",
+      },
+    );
+  },
+  overview(id: string, signal?: AbortSignal) {
+    return requestJson<TenantOverview>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/overview`,
+      {
+        signal,
+      },
+    );
+  },
+  events(id: string, limit?: number, signal?: AbortSignal) {
+    return requestJson<ItemList<TenantEvent>>(
+      withQuery(`/api/v1/tenants/${encodeURIComponent(id)}/events`, { limit }),
+      { signal },
+    );
+  },
+  members(id: string, signal?: AbortSignal) {
+    return requestJson<ItemList<TenantMember>>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/members`,
+      { signal },
+    );
+  },
+  addMember(
+    id: string,
+    username: string,
+    roles: string[],
+    initialPassword?: string,
+  ) {
+    return requestJson<TenantMember>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/members`,
+      {
+        method: "POST",
+        body: { username, roles, initialPassword },
+      },
+    );
+  },
+  updateMember(
+    id: string,
+    memberId: string,
+    roles: string[],
+    revision?: number,
+  ) {
+    return requestJson<TenantMember>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/members/${encodeURIComponent(memberId)}`,
+      {
+        method: "PATCH",
+        body: { roles },
+        headers: revision ? { "If-Match": String(revision) } : undefined,
+      },
+    );
+  },
+  removeMember(id: string, memberId: string) {
+    return request(
+      `/api/v1/tenants/${encodeURIComponent(id)}/members/${encodeURIComponent(memberId)}`,
+      { method: "DELETE" },
+    );
+  },
+  bindings(id: string, signal?: AbortSignal) {
+    return requestJson<ItemList<UsageBinding>>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/usage-bindings`,
+      { signal },
+    );
+  },
+  allocateNode(id: string, name: string) {
+    return requestJson<UsageBinding>(
+      `/api/v1/tenants/${encodeURIComponent(id)}/usage-bindings`,
+      {
+        method: "POST",
+        body: {
+          resourceKind: "Node",
+          resourceName: name,
+          bindingType: "exclusive",
+          allowedOperations: ["use", "schedule"],
+        },
+      },
+    );
+  },
+  releaseBinding(id: string, bindingId: string) {
+    return request(
+      `/api/v1/tenants/${encodeURIComponent(id)}/usage-bindings/${encodeURIComponent(bindingId)}`,
+      { method: "DELETE" },
+    );
+  },
+  transferOwner(id: string, username: string) {
+    return request(`/api/v1/tenants/${encodeURIComponent(id)}/owner`, {
+      method: "POST",
+      body: { username },
+    });
+  },
+};
+
+export const currentUserApi = {
+  me(signal?: AbortSignal) {
+    return requestJson<CurrentUser>("/api/v1/users/me", { signal });
+  },
+  setDefaultTenant(tenantId: string) {
+    return request("/api/v1/users/me/default-tenant", {
+      method: "PUT",
+      body: { tenantId },
+    });
+  },
+  rename(username: string) {
+    return request("/api/v1/users/me", { method: "PATCH", body: { username } });
+  },
+  async changePassword(oldPassword: string, newPassword: string) {
+    const { token } = await requestJson<{ token: string }>(
+      "/api/v1/users/me/password",
+      {
+        method: "PATCH",
+        body: { oldPassword, newPassword },
+      },
+    );
+    if (!token)
+      throw new Error(
+        "Password changed but the session could not be refreshed",
+      );
+    sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+    sessionStorage.removeItem(PASSWORD_CHANGE_KEY);
+  },
+};
+
+export interface UserSummary {
+  id?: string;
+  username?: string;
+  displayName?: string;
+  role?: string;
+  createdAt?: string;
+  tenantIds?: string[];
+  active?: boolean;
+}
+
+export const usersApi = {
+  list(signal?: AbortSignal) {
+    return requestJson<ItemList<UserSummary>>("/api/v1/users", { signal });
+  },
+  create(username: string, password: string, displayName?: string) {
+    return requestJson<UserSummary>("/api/v1/users", {
+      method: "POST",
+      body: { username, password, displayName },
+    });
+  },
+  remove(username: string) {
+    return request(`/api/v1/users/${encodeURIComponent(username)}`, {
+      method: "DELETE",
+    });
+  },
+};
+const sshTenantHeader = "X-RLark-Tenant";
+
+export const sshKeysApi = {
+  async directory(signal?: AbortSignal, tenantID?: string) {
+    const response = await request("/api/v1/ssh-user-keys", {
+      signal,
+      headers: tenantID ? { [sshTenantHeader]: tenantID } : undefined,
+    });
+    const resolved = response.headers.get(sshTenantHeader);
+    if (!resolved || (tenantID && resolved !== tenantID)) {
+      throw new Error("SSH key directory tenant could not be verified");
+    }
+    return {
+      tenantID: resolved,
+      keys: (await response.json()) as SSHKeyItem[],
+    };
+  },
+  create(name: string, publicKey: string, tenantID: string) {
+    return request("/api/v1/ssh-user-keys", {
+      method: "POST",
+      headers: { [sshTenantHeader]: tenantID },
+      body: { name, public_key: publicKey },
+    });
+  },
+  rename(id: string, name: string, tenantID: string) {
+    return request(`/api/v1/ssh-user-keys/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { [sshTenantHeader]: tenantID },
+      body: { name },
+    });
+  },
+  remove(id: string, tenantID: string) {
+    return request(`/api/v1/ssh-user-keys/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { [sshTenantHeader]: tenantID },
+    });
+  },
+};
+
+export interface AccessScope {
+  cluster_id: string;
+  cluster_uid: string;
+  tenant_id: string;
+}
+export interface AccessCredential extends AccessScope {
+  legacy?: boolean;
+  material?: boolean;
+  id: string;
+  profile: "agent" | "node-service";
+  node_id?: string;
+  runtime?: "Docker" | "Raw";
+  serial_number: string;
+  issued_at: string;
+  expires_at: string;
+  status: "valid" | "expired" | "pending" | "unknown" | "revoked";
+}
+export const certificatesApi = {
+  async access(scope: AccessScope, signal: AbortSignal, cursor = "") {
+    const params = new URLSearchParams({ ...scope });
+    if (cursor) params.set("continue", cursor);
+    const page = await requestJson<{
+      items: AccessCredential[];
+      continue: string;
+      can_revoke: boolean;
+    }>(`/api/v1/certificates/access?${params}`, { signal });
+    for (const item of page.items) {
+      if (
+        (item.legacy
+          ? item.profile !== "agent" ||
+            scope.tenant_id !== "default" ||
+            !!item.cluster_uid ||
+            !!item.tenant_id
+          : item.cluster_uid !== scope.cluster_uid ||
+            item.tenant_id !== scope.tenant_id) ||
+        item.cluster_id !== scope.cluster_id
+      )
+        throw new Error("Credential scope mismatch");
+    }
+    return {
+      items: page.items,
+      canRevoke: page.can_revoke,
+      cursor: page.continue,
+    };
+  },
+  revokeAccess(scope: AccessScope, id: string) {
+    return requestJson<{ ok: boolean }>(
+      `/api/v1/certificates/access/${encodeURIComponent(id)}/revoke?${new URLSearchParams({ ...scope })}`,
+      { method: "POST" },
+    );
+  },
+  async signNodeService(body: NodeServiceCertificateRequest) {
+    const result = await requestJson<NodeServiceCertificate>(
+      "/api/v1/certificates/node-service",
+      {
+        method: "POST",
+        body,
+      },
+    );
+    if (
+      !result.ca_cert ||
+      !result.node_cert ||
+      !result.node_key ||
+      !result.server_addr ||
+      !result.serial_number ||
+      result.cluster_id !== body.cluster_id ||
+      result.cluster_uid !== body.cluster_uid ||
+      result.tenant_id !== body.tenant_id ||
+      result.node_id !== body.node_id ||
+      result.runtime !== body.runtime
+    ) {
+      throw new Error(
+        "Credential delivery is unconfirmed; verify the scope before explicitly issuing again.",
+      );
+    }
+    return result;
+  },
+  list(signal?: AbortSignal) {
+    return requestJson<AgentCertListItem[]>("/api/v1/certificates/agent", {
+      signal,
+    });
+  },
+  sign(clusterId: string, scope?: { uid?: string; tenantId?: string }) {
+    return requestJson<SignAgentCertResponse>("/api/v1/certificates/agent", {
+      method: "POST",
+      body: {
+        cluster_id: clusterId,
+        cluster_uid: scope?.uid,
+        tenant_id: scope?.tenantId,
+      },
+    });
+  },
+  get(clusterId: string, item?: AccessCredential) {
+    const params = item
+      ? new URLSearchParams({
+          credential_id: item.id,
+          ...(!item.legacy
+            ? { cluster_uid: item.cluster_uid, tenant_id: item.tenant_id }
+            : {}),
+        })
+      : null;
+    return requestJson<SignAgentCertResponse>(
+      `/api/v1/certificates/agent/${encodeURIComponent(clusterId)}${params ? `?${params}` : ""}`,
     );
   },
 };
 
-export const certificatesApi = {
-  list() {
-    return requestJson<AgentCertListItem[]>("/api/v1/certificates/agent");
-  },
-  sign(clusterId: string) {
-    return requestJson<SignAgentCertResponse>("/api/v1/certificates/agent", {
-      method: "POST",
-      body: { cluster_id: clusterId },
-    });
-  },
-  get(clusterId: string) {
-    return requestJson<SignAgentCertResponse>(
-      `/api/v1/certificates/agent/${encodeURIComponent(clusterId)}`,
-    );
-  },
-};
+export interface NodeServiceCertificateRequest {
+  cluster_id: string;
+  cluster_uid: string;
+  tenant_id: string;
+  node_id: string;
+  runtime: "Docker" | "Raw";
+}
+
+export interface NodeServiceCertificate extends NodeServiceCertificateRequest {
+  ca_cert: string;
+  node_cert: string;
+  node_key: string;
+  server_addr: string;
+  serial_number: string;
+}
 
 export const imagesApi = {
   async list<T = unknown>() {
@@ -347,7 +867,7 @@ export const imageRegistriesApi = {
 };
 
 export const storageClassesApi = {
-  async list<T = unknown>(cluster?: string) {
+  async list<T = StorageClassRecord>(cluster?: string) {
     const response = await requestJson<DataResponse<Record<string, T>>>(
       withQuery("/api/v1/storage/storageclass", { clusters: cluster }),
     );
@@ -525,10 +1045,18 @@ export const upgradeJobsApi = {
 
 export const terminalApi = {
   createSocket(podName: string) {
+    const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
+    if (!token || !/^[A-Za-z0-9._-]+$/.test(token)) return null;
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    return new WebSocket(
-      `${protocol}//${location.host}${resourcePath("pods", podName)}/terminal`,
-    );
+    // Require tab authentication even if a proxy strips the protocol header.
+    const path = withQuery(`${resourcePath("pods", podName)}/terminal`, {
+      tenant: readCurrentTenant(),
+      auth: "tab",
+    });
+    return new WebSocket(`${protocol}//${location.host}${path}`, [
+      "rlark.terminal.v1",
+      `rlark.bearer.${token}`,
+    ]);
   },
 };
 

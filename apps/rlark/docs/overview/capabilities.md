@@ -4,20 +4,21 @@ RLark provides a unified control plane for heterogeneous embodied-intelligence i
 
 ## Capability and maturity matrix
 
-Workload execution always runs through a workload runtime, so every orchestration capability below inherits the maturity of the runtime that executes it. Only the Kubernetes workload runtime is implemented today, at preview maturity.
+Workload execution runs through a workload runtime, so orchestration inherits that runtime's maturity and supported subset. Kubernetes execution and restricted local Docker UniversalPod execution are preview capabilities.
 
 | Capability | Maturity | Scope |
 |------------|----------|-------|
 | Kubernetes workload runtime | Preview | Implemented and suitable for evaluation; production stability is not yet guaranteed |
-| Docker / Raw workload runtimes | Planned | Workloads cannot run on these runtimes |
-| Task → UniversalPod control-plane compilation | Preview | Desired container-group persistence and explicit node binding only; no node execution. See the [API boundary](../api/reference.md#universalpod-control-plane-preview) |
-| Docker / Raw independent node management | Development | Linux authenticated node services and durable labels, not execution or managed rollout; see [node service access](../admin-guide/node-service-access.md) |
+| Raw workload runtime | Planned | Workloads cannot run on Raw |
+| Task → UniversalPod / local Docker node execution | Preview | Explicit node binding and opt-in local execution; limited fields, full user-management acceptance pending. See the [API boundary](../api/reference.md#universalpod-control-plane-preview) |
+| Docker / Raw independent node management | Development | Linux authenticated node services and durable labels; execution is the separate opt-in Docker preview above, not Raw support or managed rollout; see [node service access](../admin-guide/node-service-access.md) |
 | Cross-cluster resource model (Domain, Node) | Available | Multi-site GPU clusters and edge devices are managed through Domain and Node resources |
 | Declarative Job/Task orchestration | Preview | Distributed training and Ray cluster definitions; executed by the preview Kubernetes runtime |
 | Cross-cluster Pod networking | Preview | TUN device, gVisor netstack, and SSH relay through the control-plane Server, on the Kubernetes runtime |
 | X.509 and SSH certificate authentication | Available | Agent access, Domain-scoped cross-cluster forwarding, and user SSH authentication |
 | Interactive development (SSH, WebTerminal) | Available | Worker inspection and shell access from the console |
-| Embodied Runtime device integration | Preview | Camera, ROS, and ROS 2 device plugins and runtime controllers |
+| Embodied Runtime device integration | Preview | Camera, ROS and ROS 2 device plugins and runtime controllers with [per-role device requests](../user-guide/jobs.md#request-devices-for-workers) |
+| Per-cluster Gateway access | Preview | [Direct Pod logs and WebTerminal](../deployment.md#optional-direct-cluster-access-preview) for centrally managed Kubernetes clusters |
 | Observability (Prometheus metrics, Pod logs, web UI) | Available | Metrics endpoints, real-time Pod log streaming, and the management console |
 | Account, role, and permission management | Partial | Basic authentication and tenancy exist; finer-grained role and permission management is planned |
 
@@ -35,7 +36,7 @@ Workload execution always runs through a workload runtime, so every orchestratio
 
 ## Planned
 
-- Docker runtime support for lightweight data planes
+- Broader workload support for the Docker preview
 - Raw runtime support for hosts and edge devices without a container orchestrator
 - More complete account, role, and permission management
 - Continued web UI usability and workflow improvements

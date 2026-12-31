@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodehealth"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
 )
 
@@ -109,12 +110,12 @@ func TestSummarizeNodesUsesConditionsAndUnschedulableIntent(t *testing.T) {
 	unschedulable := testNode("cordoned", rlarkv1alpha1.NodeOnline)
 	unschedulable.Spec.Unschedulable = true
 
-	summary := summarizeNodes([]rlarkv1alpha1.Node{ready, degraded, disconnected, unschedulable})
-	if summary.readyNodes != 1 || summary.degradedNodes != 1 || summary.disconnectedNodes != 1 || summary.unschedulableNodes != 1 {
+	summary := nodehealth.SummarizeWorkers([]rlarkv1alpha1.Node{ready, degraded, disconnected, unschedulable})
+	if summary.ReadyNodes != 1 || summary.DegradedNodes != 1 || summary.DisconnectedNodes != 1 || summary.UnschedulableNodes != 1 {
 		t.Fatalf("unexpected node summary: %#v", summary)
 	}
-	if summary.dominantFailureReason != rlarkv1alpha1.ConditionReasonLeaseExpired {
-		t.Fatalf("dominant reason = %q, want %q", summary.dominantFailureReason, rlarkv1alpha1.ConditionReasonLeaseExpired)
+	if summary.DominantFailureReason != rlarkv1alpha1.ConditionReasonLeaseExpired {
+		t.Fatalf("dominant reason = %q, want %q", summary.DominantFailureReason, rlarkv1alpha1.ConditionReasonLeaseExpired)
 	}
 }
 
@@ -126,8 +127,8 @@ func TestSummarizeNodesCountsReadyDegradedNode(t *testing.T) {
 		Reason: rlarkv1alpha1.ConditionReasonResourcePressureDetected,
 	})
 
-	summary := summarizeNodes([]rlarkv1alpha1.Node{node})
-	if summary.readyNodes != 1 || summary.degradedNodes != 1 || summary.disconnectedNodes != 0 {
+	summary := nodehealth.SummarizeWorkers([]rlarkv1alpha1.Node{node})
+	if summary.ReadyNodes != 1 || summary.DegradedNodes != 1 || summary.DisconnectedNodes != 0 {
 		t.Fatalf("unexpected node summary: %#v", summary)
 	}
 }

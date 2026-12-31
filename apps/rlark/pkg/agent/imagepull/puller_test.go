@@ -376,7 +376,9 @@ func TestRunClearsStaleProgressOnStartup(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
-	<-done
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("Run returned %v, want context.Canceled", err)
+	}
 
 	// The previous process may have left entries on the Node status; an empty
 	// report at startup removes them.

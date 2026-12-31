@@ -34,7 +34,7 @@ func refreshNodeScopeTestCache(t *testing.T, s *Server) {
 func TestNodeScopeUsesIndexAndAuthoritativeGet(t *testing.T) {
 	ctx := context.Background()
 	cluster := &v1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "business-name", UID: "cluster-uid"}, Spec: v1alpha1.ClusterSpec{AgentNamespace: "rlark-lab", ManagementMode: v1alpha1.ClusterManagementModeNodeOnly}}
-	tenant.SetIdentity(cluster, tenant.DefaultID, "")
+	tenant.SetIdentity(cluster, tenant.DefaultID, "", "")
 	client := clientset.NewSimpleClientset(cluster)
 	s := &Server{rlarkClient: client}
 	identity := apis.NodeServiceIdentity{ClusterID: "lab", NodeID: "machine", Runtime: v1alpha1.AgentTypeRaw, TenantID: tenant.DefaultID}
@@ -62,7 +62,7 @@ func TestNodeScopeUsesIndexAndAuthoritativeGet(t *testing.T) {
 	for _, change := range []func(*v1alpha1.Cluster){
 		func(c *v1alpha1.Cluster) { stamp := metav1.Now(); c.DeletionTimestamp = &stamp },
 		func(c *v1alpha1.Cluster) { c.Spec.Delisted = true },
-		func(c *v1alpha1.Cluster) { tenant.SetIdentity(c, "other", "") },
+		func(c *v1alpha1.Cluster) { tenant.SetIdentity(c, "other", "", "") },
 		func(c *v1alpha1.Cluster) { c.Spec.ManagementMode = v1alpha1.ClusterManagementModeClusterAgent },
 		func(c *v1alpha1.Cluster) { c.UID = "replacement" },
 		func(c *v1alpha1.Cluster) { c.Spec.AgentNamespace = "other" },

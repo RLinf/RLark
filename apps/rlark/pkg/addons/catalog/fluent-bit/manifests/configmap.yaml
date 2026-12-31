@@ -22,7 +22,7 @@ data:
     [INPUT]
         Name              tail
         Tag               kube.*
-        Path              /var/log/containers/*_rlark-system_*.log
+        Path              /var/log/containers/*_rlark-system_*.log,/var/log/containers/*_ns-default_*.log,/var/log/containers/*_ns-te-*_*.log
         Exclude_Path      /var/log/containers/fluent-bit-*.log
         multiline.parser  docker, cri
         DB                /fluent-bit/db/flb_kube.db
@@ -45,16 +45,12 @@ data:
         Labels              On
         Buffer_Size         0
 
-    # Use Lua to accurately extract fields (including task annotation) and clean up raw structures
+    # Only forward tenant workloads with matching Agent identity.
     [FILTER]
         Name    lua
         Match   kube.*
-        Code    function process_k8s(tag, timestamp, record) if record["kubernetes"] then local k8s = record["kubernetes"]; record["pod"] = k8s["pod_name"] or ""; record["namespace"] = k8s["namespace_name"] or ""; record["container"] = k8s["container_name"] or ""; record["node"] = k8s["host"] or ""; if k8s["annotations"] then record["task"] = k8s["annotations"]["rlark.io/management-task-name"] or "" end; record["kubernetes"] = nil; end; if record["log"] then record["content"] = record["log"]; record["log"] = nil; end; record["cluster_id"] = "{{ .Values.clusterId }}"; record["_p"] = nil; record["log_processed"] = nil; return 2, timestamp, record; end
+        Script  /fluent-bit/etc/metadata.lua
         Call    process_k8s
-
-    [OUTPUT]
-        Name    stdout
-        Match   kube.*
 
     {{ if eq .Values.backend "sls" }}
     # Upload logs to Aliyun SLS via its Kafka-compatible endpoint.
@@ -74,6 +70,35 @@ data:
         rdkafka.sasl.username      {{ .Values.project }}
         rdkafka.sasl.password      {{ .Values.accessKeyId }}#{{ .Values.accessKeySecret }}
     {{ end }}
+
+  metadata.lua: |
+    function process_k8s(tag, timestamp, record)
+      local k8s = record.kubernetes
+      if not k8s then return -1, timestamp, record end
+      local labels = k8s.labels or {}
+      local annotations = k8s.annotations or {}
+      local tenant = labels["rlark.io/tenant-id"] or ""
+      local job = annotations["rlark.io/management-job-name"] or ""
+      local task = annotations["rlark.io/management-task-name"] or ""
+      local uid = annotations["rlark.io/management-task-uid"] or ""
+      local ns = k8s.namespace_name or ""
+      record.tenant, record.job = nil, nil
+      if ns ~= "rlark-system" then
+        local valid = tenant == "default" or (#tenant == 19 and tenant:match("^te%-[0-9a-f]+$"))
+        if not valid or ns ~= "ns-" .. tenant or job == "" or task == "" or
+           uid == "" or uid ~= labels["rlark.io/management-task-uid"] then
+          return -1, timestamp, record
+        end
+        record.tenant, record.job = tenant, job
+      end
+      record.task, record.namespace = task, ns
+      record.pod, record.container = k8s.pod_name or "", k8s.container_name or ""
+      record.node = k8s.host or ""
+      record.cluster_id = {{ printf "%q" .Values.clusterId }}
+      record.content = record.log or ""
+      record.log, record.kubernetes, record._p, record.log_processed = nil, nil, nil, nil
+      return 2, timestamp, record
+    end
 
   parsers.conf: |
     [PARSER]

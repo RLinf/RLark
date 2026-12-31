@@ -27,7 +27,13 @@ The Job editor can create two storage choices: a host directory or a PVC-backed 
 
 ## Managing Storage Classes
 
-Open **Storage** to review object-storage configurations, target clusters, providers, and buckets. Creating or updating a storage class stores its declaration in the control plane; the generated rclone CSI StorageClass and Secret are then distributed asynchronously to target clusters. Create the required storage class and wait for delivery before configuring a PVC mount for a Worker.
+Select the tenant before opening Storage. The list, declaration details, and file browser all use that tenant’s declarations. Members with write access can upload and delete files.
+
+If several storage classes share a name, check the `sc-…` ID below the name or search for that ID. Open **File Management** from the matching row. The console uses the selected ID for details, file operations, edits, and deletion. If an old link uses an ambiguous name, reopen the class from the list and bookmark the new link.
+
+Open **Storage** to review object-storage configurations, target clusters, providers, and buckets. Creating or updating a storage class stores its declaration in the control plane; the generated rclone CSI StorageClass and Secret are then distributed asynchronously to target clusters. Create the required storage class and wait for delivery before configuring a PVC mount for a Worker. The class is cluster-scoped. Its CSI credential and the Worker’s PVC are namespaced. On each selected cluster, both use the owning workload tenant’s namespace, `ns-<tenant ID>` or `ns-default`. A workload can select a managed class only when its tenant and CSI credential reference match its placement. Only CSI may use the storage credential. A retained PV that references the credential blocks its automatic removal.
+
+Select the owning tenant to manage a declaration or browse its files. A Viewer can browse and obtain download URLs. Uploads and changes to the declaration require write access in an active tenant.
 
 Before using a storage class, confirm the target cluster has the rclone CSI driver installed and can reach the object storage service. If a PVC remains `Pending`, check the distribution status, driver, credentials, and network connectivity.
 

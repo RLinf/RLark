@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ToolbarSearch } from "./ToolbarSearch";
 import {
   Bell,
   ChevronLeft,
@@ -8,7 +9,6 @@ import {
   Moon,
   Plus,
   RefreshCw,
-  Search,
   Activity,
   ArrowDown,
   ArrowUp,
@@ -217,6 +217,9 @@ export function Header({
   onThemeChange,
   onCreate,
   onLogout,
+  onOpenAccount,
+  onOpenAccess,
+  userRoleLabel,
   createLabel,
   showMockEnvironment = false,
   notificationSummary,
@@ -230,6 +233,9 @@ export function Header({
   onThemeChange: (theme: Theme) => void;
   onCreate: () => void;
   onLogout?: () => void;
+  onOpenAccount?: () => void;
+  onOpenAccess?: () => void;
+  userRoleLabel?: string;
   createLabel?: string;
   showMockEnvironment?: boolean;
   notificationSummary?: { runningJobs: number; attentionNodes: number };
@@ -384,7 +390,31 @@ export function Header({
           {accountOpen && (
             <div className="topbar-popover account-popover">
               <strong>{displayUserName}</strong>
-              <span>{zh ? "平台用户" : "Platform user"}</span>
+              <span>
+                {userRoleLabel || (zh ? "平台用户" : "Platform user")}
+              </span>
+              {onOpenAccount && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountOpen(false);
+                    onOpenAccount();
+                  }}
+                >
+                  {c.nav.account}
+                </button>
+              )}
+              {onOpenAccess && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountOpen(false);
+                    onOpenAccess();
+                  }}
+                >
+                  {c.nav["access-control"]}
+                </button>
+              )}
               {onLogout && (
                 <button
                   type="button"
@@ -573,14 +603,11 @@ export function PageToolbar({
 
   return (
     <div className="page-toolbar">
-      <div className="search-field">
-        <Search size={16} />
-        <input
-          placeholder={placeholder}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-        />
-      </div>
+      <ToolbarSearch
+        placeholder={placeholder}
+        value={value}
+        onChange={onChange}
+      />
       {filterOptions && filterOptions.length > 0 && (
         <label className="toolbar-filter">
           <ListFilter size={16} />

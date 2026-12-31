@@ -30,12 +30,17 @@ IMAGE_TAG ?= $(VERSION)
 BUILDX_PLATFORMS ?= linux/amd64
 GO_BASE_IMAGE ?= golang:1.26-alpine
 RUNTIME_BASE_IMAGE ?= ubuntu:22.04
+# Optional Go module overrides; empty leaves the Dockerfile defaults in effect.
+GOPROXY ?=
+GOSUMDB ?=
 .PHONY: docker-build docker-push docker-upgrade-build docker-upgrade-push
 docker-build docker-push docker-upgrade-build docker-upgrade-push:
 	docker buildx build --platform $(BUILDX_PLATFORMS) \
 		$(if $(filter docker-push docker-upgrade-push,$@),--push,--load) \
 		--build-arg GO_BASE_IMAGE=$(GO_BASE_IMAGE) \
 		--build-arg RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE) \
+		$(if $(GOPROXY),--build-arg GOPROXY=$(GOPROXY)) \
+		$(if $(GOSUMDB),--build-arg GOSUMDB=$(GOSUMDB)) \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg COMMIT=$(COMMIT) \
 		--build-arg BUILD_TIME=$(BUILD_TIME) \

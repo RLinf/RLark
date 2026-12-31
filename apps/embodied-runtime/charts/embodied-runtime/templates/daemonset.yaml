@@ -20,10 +20,12 @@ spec:
       labels:
         app: {{ $name }}
         {{- include "embodied-runtime.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ $sa }}
 
-      {{- if gt (len .Values.config.hostMacvlans) 0 }}
+      {{- if include "embodied-runtime.hasHostMacvlans" . }}
       # hostPID is required by the on-demand macvlan setup (device gRPC service
       # on devinit.sock): the device plugin reads the caller's PID from the
       # Unix socket peer credentials (SO_PEERCRED) and stats
@@ -49,6 +51,22 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
 
+      {{- if .Values.nodeOverrides }}
+      initContainers:
+        - name: config-renderer
+          image: {{ required "rendererImage is required with nodeOverrides" .Values.rendererImage }}
+          command: ["/bin/sh", "/etc/rlinf/template/render.sh"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: device-plugin-config
+              mountPath: /etc/rlinf/template
+            - name: rendered-config
+              mountPath: /etc/rlinf/rendered
+      {{- end }}
       containers:
         - name: device-plugin
           image: {{ .Values.devicePlugin.image }}
@@ -95,7 +113,11 @@ spec:
                   fieldPath: metadata.namespace
 
           volumeMounts:
+            {{- if .Values.nodeOverrides }}
+            - name: rendered-config
+            {{- else }}
             - name: device-plugin-config
+            {{- end }}
               mountPath: /etc/rlinf/device-plugin.yaml
               subPath: device-plugin.yaml
             - name: kubelet-device-plugins
@@ -109,6 +131,10 @@ spec:
             privileged: true
 
       volumes:
+        {{- if .Values.nodeOverrides }}
+        - name: rendered-config
+          emptyDir: {}
+        {{- end }}
         - name: device-plugin-config
           configMap:
             name: {{ $cm }}

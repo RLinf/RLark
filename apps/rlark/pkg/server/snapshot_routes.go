@@ -23,6 +23,7 @@ func (s *Server) registerSnapshotRoutes(core *gin.RouterGroup) {
 		s.registerNamedSnapshots(group, kind)
 	}
 	core.GET("/snapshots/jobs/tag-values", s.snapshotTags)
+	core.DELETE("/snapshots/jobs/resources/:name/latest", s.snapshotDeleteJob)
 	core.POST("/snapshots/jobs/resources/:name/restore", s.snapshotRestore)
 }
 func (s *Server) registerNamedSnapshots(group *gin.RouterGroup, kind string) {
@@ -120,6 +121,22 @@ func (s *Server) snapshotTags(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
+func (s *Server) snapshotDeleteJob(c *gin.Context) {
+	if !s.authorizeArchive(c) {
+		return
+	}
+	var req archiveapi.DeleteJobRequest
+	if archiveapi.DecodeRequest(c.Writer, c.Request, &req) != nil {
+		archiveError(c, archive.ErrInvalid)
+		return
+	}
+	if err := s.archiveStore.DeleteJobSnapshot(c.Request.Context(), req, c.Param("name")); err != nil {
+		archiveError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 func (s *Server) snapshotRestore(c *gin.Context) {
 	if !s.authorizeArchive(c) {
 		return
@@ -129,7 +146,7 @@ func (s *Server) snapshotRestore(c *gin.Context) {
 		archiveError(c, archive.ErrInvalid)
 		return
 	}
-	job, err := s.archiveStore.RestoreJob(c.Request.Context(), req.Scope, c.Param("name"), archive.NewJobClient(s.rlarkClient))
+	job, err := s.archiveStore.RestoreJob(c.Request.Context(), req, c.Param("name"), archive.NewJobClient(s.rlarkClient))
 	if err != nil {
 		archiveError(c, err)
 		return

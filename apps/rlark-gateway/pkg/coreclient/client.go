@@ -57,6 +57,9 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &Error{Status: resp.StatusCode}
 	}
+	if output == nil && resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024+1))
 	if err != nil {
 		return err
@@ -112,9 +115,15 @@ func (c *Client) Tags(ctx context.Context, q archiveapi.Query) ([]archiveapi.Tag
 	err = c.call(ctx, http.MethodGet, archiveapi.BasePath+"/jobs/tag-values", v, nil, &result)
 	return result.Items, err
 }
-func (c *Client) RestoreJob(ctx context.Context, scope archiveapi.Scope, name string) (*api.Job, error) {
+
+// DeleteJobSnapshot soft-deletes the approved latest snapshot without restoring a Job.
+func (c *Client) DeleteJobSnapshot(ctx context.Context, req archiveapi.DeleteJobRequest, name string) error {
+	return c.call(ctx, http.MethodDelete, archiveapi.BasePath+"/jobs/resources/"+url.PathEscape(name)+"/latest", nil, req, nil)
+}
+
+func (c *Client) RestoreJob(ctx context.Context, req archiveapi.RestoreRequest, name string) (*api.Job, error) {
 	var result api.Job
-	err := c.call(ctx, http.MethodPost, archiveapi.BasePath+"/jobs/resources/"+url.PathEscape(name)+"/restore", nil, archiveapi.RestoreRequest{Scope: scope}, &result)
+	err := c.call(ctx, http.MethodPost, archiveapi.BasePath+"/jobs/resources/"+url.PathEscape(name)+"/restore", nil, req, &result)
 	return &result, err
 }
 

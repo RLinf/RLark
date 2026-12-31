@@ -23,7 +23,7 @@ func TestSwaggerDocumentsNodeServiceAndManagementFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	for schema, fields := range map[string][]string{
-		"ClusterInfo":           {"managementMode", "accessStatus", "accessReason", "healthyServiceNodes", "nodeRuntimeCounts", "nodeServiceOnly", "readyNodes", "connectedNodes"},
+		"ClusterInfo":           {"managementMode", "accessStatus", "accessReason", "clientId", "healthyServiceNodes", "nodeRuntimeCounts", "nodeServiceOnly", "readyNodes", "connectedNodes"},
 		"NodeSpec":              {"runtime", "nodeLabels", "nodeAnnotations"},
 		"NodeStatus":            {"conditions", "observedNodeLabels", "nodeLabelsStatus", "observedNodeAnnotations", "nodeAnnotationsStatus", "agentService", "backendObservation", "nodeServiceSessionID"},
 		"NodeAnnotationsStatus": {"state", "observedAt", "observedGeneration", "desiredRevision", "appliedRevision", "reason", "message"},

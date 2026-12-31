@@ -7,18 +7,76 @@ description: |
   支持按节点配置不同的设备参数（robot IP、网卡、相机等）。
 icon: cpu
 
+renderer:
+  type: helm
+  chart: embodied-runtime
+  releaseName: embodied-runtime
+  namespacePath: namespace
+  valuesParameter: chartValues
+
 parameters:
   - name: deviceCount
+    valueType: int
+    valuesPaths: [config.device_count]
     displayName: 设备数量
     description: 每节点设备数量
     type: string
-    default: "1"
-    required: true
+    required: false
+
+  - name: rosEnabled
+    valueType: bool
+    valuesPaths: [config.ros.enabled]
+    displayName: 启用 ROS
+    description: |
+      启用 ROS 1 控制器，机器人、ROS MacVlan 和 ROS 镜像配置仅在启用后生效。
+      默认 false；true 启用，false 关闭。此开关优先于高级配置中的对应 enabled 字段。
+    type: enum
+    options: ["true", "false"]
+    default: "false"
+    required: false
+
+  - name: cameraEnabled
+    valueType: bool
+    valuesPaths: [config.camera.enabled]
+    displayName: 启用相机控制器
+    description: |
+      相机配置和相机镜像仅在启用后生效。
+      默认 false；true 启用，false 关闭。此开关优先于高级配置中的对应 enabled 字段。
+    type: enum
+    options: ["true", "false"]
+    default: "false"
+    required: false
+
+  - name: ros2Enabled
+    valueType: bool
+    valuesPaths: [config.ros2.enabled]
+    displayName: 启用 ROS2
+    description: |
+      ROS2 完整配置可在高级配置（YAML）中设置 config.ros2。
+      默认 false；true 启用，false 关闭。此开关优先于高级配置中的对应 enabled 字段。
+    type: enum
+    options: ["true", "false"]
+    default: "false"
+    required: false
+
+  - name: webhookEnabled
+    valueType: bool
+    valuesPaths: [webhook.enabled]
+    displayName: 启用设备初始化 Webhook
+    description: |
+      需要同时配置宿主 macvlan，才会自动向业务 Pod 注入 devinit init 容器。
+      默认 false；true 启用，false 关闭。此开关优先于高级配置中的对应 enabled 字段。
+    type: enum
+    options: ["true", "false"]
+    default: "false"
+    required: false
 
   - name: robots
+    valueType: yaml
+    valuesPaths: [config.ros.robots]
     displayName: 机器人配置
     description: |
-      全局机器人配置（YAML），所有节点共用。格式示例：
+      ROS 启用后生效的全局机器人配置（YAML），所有节点共用。格式示例：
       - ip: 192.168.1.100
         name: franka-robot
     type: text
@@ -26,20 +84,37 @@ parameters:
     required: false
 
   - name: macvlans
+    valueType: yaml
+    valuesPaths: [config.ros.macvlans]
     displayName: MacVlan 配置
     description: |
-      全局 MacVlan 配置（YAML），所有节点共用。格式示例：
+      ROS 启用后生效的全局 MacVlan 配置（YAML），所有节点共用。格式示例：
       - interface: eth1
         name: mac0
     type: text
     default: ""
     required: false
 
+  - name: hostMacvlans
+    valueType: yaml
+    valuesPaths: [config.hostMacvlans]
+    displayName: 宿主 macvlan 配置
+    description: |
+      宿主网卡对应的 host_macvlans（YAML），用于业务 Pod 访问设备网络，与 ROS controller 的 macvlans 分开配置。
+      示例：[{host_nic: eno1, name: device0, ip: 172.16.0.0/24}]
+      自动选址可同时填写 ip_start 和 ip_end（含两端）。共享网络的节点需手动划分不重叠范围。
+      全局或节点覆盖中存在宿主 macvlan 时，自动启用插件 hostPID。默认不启用 webhook；自动注入 devinit 需同时开启“启用设备初始化 Webhook”。
+    type: text
+    default: ""
+    required: false
+
   - name: nodeOverrides
+    valueType: yaml
+    valuesPaths: [nodeOverrides]
     displayName: 节点级覆盖配置
     description: |
-      按节点名覆盖全局配置（YAML），key 为节点名，value 为需覆盖的字段。示例：
-        hz-wwxq-nuc:
+      按节点名覆盖全局配置（YAML），key 为节点名，value 为插件原生字段（如 ros.manager_mode、host_macvlans），不用于设置功能开关。示例：
+        node-name:
           robots:
             - ip: 192.168.1.200
               name: franka-robot-2
@@ -47,42 +122,63 @@ parameters:
     default: ""
     required: false
 
+  - name: chartValues
+    valueType: yaml
+    displayName: 高级配置（YAML）
+    description: |
+      可选的组件配置 YAML（单文档 map），可配置 model、hostDevices、ROS types、ROS2 等。
+      优先级：组件默认配置 < 本 YAML < 独立参数；功能开关以页面选择为准，默认关闭。map 递归合并，列表整体替换。命名空间由 Addon 管理。
+      示例：
+        config:
+          model: franka
+          ros:
+            types: []
+    type: text
+    required: false
+
   - name: image
+    valueType: string
+    valuesPaths: [devicePlugin.image, webhook.devinitImage]
     displayName: 设备插件镜像
     description: device-plugin 容器镜像地址
     type: string
-    default: rlinf/embodied-runtime:v0.1.0-b4b4d6f8
-    required: true
+    required: false
 
   - name: cameraImage
+    valueType: string
+    valuesPaths: [config.camera.pod.image]
     displayName: 相机镜像
-    description: camera controller pod 镜像地址
+    description: 相机控制器启用后生效的 pod 镜像地址；留空沿用默认配置
     type: string
-    default: rlinf/camera-base:v0.1.0-946787a0
-    required: true
+    required: false
 
   - name: rosImage
+    valueType: string
+    valuesPaths: [config.ros.pod.image]
     displayName: ROS 镜像
-    description: ROS controller pod 镜像地址
+    description: ROS 启用后生效的 controller pod 镜像地址；留空沿用默认配置
     type: string
-    default: rlinf/serl_franka_controllers:v0.1.0-libfranka-0.19.0-frankaros-0.10.2
-    required: true
+    required: false
 
   - name: rendererImage
+    valueType: string
+    valuesPaths: [rendererImage]
     displayName: 配置渲染镜像
     description: 节点级配置渲染 initContainer 使用的 yq 镜像地址（仅 nodeOverrides 非空时启用）
     type: string
-    default: yq:4.53.2
     required: false
 
   - name: robotTolerationKey
+    valueType: string
+    valuesPaths: [devicePlugin.tolerations.0.key]
     displayName: 机器人节点 Toleration Key
     description: DaemonSet 调度到机器人节点的 toleration key
     type: string
-    default: "rlinf.io/robot"
-    required: true
+    required: false
 
   - name: nodeSelector
+    valueType: selector
+    valuesPaths: [devicePlugin.nodeSelector]
     displayName: 节点选择器
     description: |
       节点选择器（label=value 格式），留空则调度到所有带 toleration 的节点。

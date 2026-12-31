@@ -58,7 +58,7 @@ SSH keys allow you to connect to your Workers for debugging and inspection.
 
 1. Navigate to **SSH Keys** in the user menu
 2. Click **Add SSH Key**
-3. Provide a memorable name (e.g., `my-workstation`)
+3. Enter an SSH registration name for this tenant (e.g., `my-workstation`)
 4. Paste your public key (e.g., `~/.ssh/id_ed25519.pub`)
 
 ```bash
@@ -153,7 +153,7 @@ Before creating the job, gather the following from your existing RLinf setup:
    | Setting | Description |
    |----------|-------------|
    | **Header Role** | Must be the role with exactly 1 Worker |
-   | **Network Domain** | Automatically uses the first configured domain by name; omitted when none is configured |
+   | **Network Domain** | Check the [Job network settings](jobs.md) before starting Workers in multiple clusters |
    | **SSH Key** | Select a key to inject into Workers |
    | **Run Script** | The main command executed after Ray is ready |
    | **TensorBoard Dir** | Path inside the container for TensorBoard logs |

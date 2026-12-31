@@ -1,4 +1,7 @@
-import { useEffect, useState } from "react";
+import { AdminTenantFilter } from "../components/AdminTenantFilter";
+import { sshKeysApi, systemConfigApi, type SSHKeyItem } from "../backend";
+import { ApiError, errorReason, requestJson } from "../api";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Plus,
   Trash2,
@@ -6,12 +9,17 @@ import {
   KeyRound,
   Copy as CopyIcon,
   Check,
-  Info,
+  Pencil,
 } from "lucide-react";
 import type { Copy } from "../i18n";
 import { formatChinaDateTime } from "../utils/time";
 import { copyText } from "../utils/clipboard";
-import { findSSHKeyDuplicate } from "../utils/sshKeys";
+import {
+  findSSHKeyDuplicate,
+  sshKeyConflictMessage,
+  sshKeyCreateConflict,
+  workerSSHCommand,
+} from "../utils/sshKeys";
 import {
   ColumnFilterButton,
   compareSortValues,
@@ -25,19 +33,93 @@ import { ColumnFilterPopover } from "../components/ColumnFilterPopover";
 
 export function SSHKeysPage({
   copy: c,
-  userName,
+  admin = false,
 }: {
   copy: Copy;
-  userName?: string;
+  admin?: boolean;
 }) {
   const zh = c.nav.overview === "总览";
+  const [tenantID, setTenantID] = useState("");
+  const [tenants, setTenants] = useState<
+    { id: string; displayName?: string; name?: string }[]
+  >([]);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!admin) return;
+    const controller = new AbortController();
+    setError("");
+    requestJson<{ items: typeof tenants }>("/api/v1/tenants", {
+      signal: controller.signal,
+    })
+      .then(({ items }) => {
+        if (!controller.signal.aborted) setTenants(items);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setError(String(err));
+      });
+    return () => controller.abort();
+  }, [admin, retry]);
+
+  return (
+    <>
+      {admin && (
+        <div className="admin-resource-scope">
+          <AdminTenantFilter
+            tenants={tenants}
+            value={tenantID}
+            onChange={setTenantID}
+            zh={zh}
+          />
+          {error ? (
+            <span role="alert">
+              {error}{" "}
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setRetry(retry + 1)}
+              >
+                {zh ? "重试" : "Retry"}
+              </button>
+            </span>
+          ) : (
+            !tenantID && (
+              <p role="status" className="admin-resource-scope-hint">
+                {zh
+                  ? "请选择要查看 SSH 公钥的租户。"
+                  : "Select a tenant to view its SSH keys."}
+              </p>
+            )
+          )}
+        </div>
+      )}
+      <div className="page-content resource-page">
+        {(!admin || tenantID) && (
+          <SSHKeyDirectory key={tenantID} copy={c} requestedTenant={tenantID} />
+        )}
+      </div>
+    </>
+  );
+}
+
+function SSHKeyDirectory({
+  copy: c,
+  requestedTenant,
+}: {
+  copy: Copy;
+  requestedTenant: string;
+}) {
+  const zh = c.nav.overview === "总览";
+  const [resolvedTenant, setResolvedTenant] = useState("");
+  const readOnly = Boolean(requestedTenant);
   const [keys, setKeys] = useState<SSHKeyItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [showAdd, setShowAdd] = useState(false);
-  const [newUser, setNewUser] = useState(() => userName || "user");
+  const [keyName, setKeyName] = useState("");
   const [query, setQuery] = useState("");
   const [newKey, setNewKey] = useState("");
+  const [editingKey, setEditingKey] = useState<SSHKeyItem | null>(null);
   const [adding, setAdding] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
@@ -54,14 +136,14 @@ export function SSHKeysPage({
       direction:
         current.key === key && current.direction === "asc" ? "desc" : "asc",
     }));
-  const userOptions = Array.from(new Set(keys.map((k) => k.user)))
+  const userOptions = Array.from(new Set(keys.map((k) => k.name)))
     .sort()
     .map((v) => ({ value: v, label: v }));
   const filteredKeys = keys.filter((k) => {
-    const queryHit = `${k.user} ${k.public_key}`
+    const queryHit = `${k.name} ${k.ownerId} ${k.public_key}`
       .toLowerCase()
       .includes(query.trim().toLowerCase());
-    return queryHit && (userFilter.length === 0 || userFilter.includes(k.user));
+    return queryHit && (userFilter.length === 0 || userFilter.includes(k.name));
   });
   const sortedKeys = [...filteredKeys].sort((a, b) =>
     compareSortValues(
@@ -72,81 +154,97 @@ export function SSHKeysPage({
     ),
   );
 
-  const fetchKeys = async () => {
+  const pendingList = useRef<AbortController | null>(null);
+  const pendingConflict = useRef<AbortController | null>(null);
+  const clearFormError = () => {
+    pendingConflict.current?.abort();
+    setError("");
+  };
+  const fetchKeys = useCallback(async () => {
+    pendingList.current?.abort();
+    const controller = new AbortController();
+    pendingList.current = controller;
     setLoading(true);
     setError("");
     try {
-      setKeys(await sshKeysApi.list());
+      const directory = await sshKeysApi.directory(
+        controller.signal,
+        requestedTenant,
+      );
+      if (controller.signal.aborted) return;
+      setResolvedTenant(directory.tenantID);
+      setKeys(directory.keys);
     } catch (e) {
-      setError(String(e));
+      if (!controller.signal.aborted) {
+        setResolvedTenant("");
+        setKeys([]);
+        setError(String(e));
+      }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
+  }, [requestedTenant]);
 
   useEffect(() => {
     fetchKeys();
-  }, []);
+    return () => {
+      pendingList.current?.abort();
+      pendingConflict.current?.abort();
+    };
+  }, [fetchKeys]);
 
   const handleAdd = async () => {
-    if (!newUser.trim() || !newKey.trim()) return;
+    if (!resolvedTenant || !keyName.trim() || (!editingKey && !newKey.trim()))
+      return;
 
-    const duplicate = findSSHKeyDuplicate(newUser, newKey, keys);
+    const duplicate = findSSHKeyDuplicate(
+      keyName,
+      newKey,
+      keys.filter((k) => k.id !== editingKey?.id),
+    );
     if (duplicate) {
-      setError(
-        duplicate === "name"
-          ? zh
-            ? "公钥名称已存在，请使用其他名称。"
-            : "The public key name already exists. Use another name."
-          : zh
-            ? "该公钥已上传，请勿重复添加。"
-            : "This public key has already been uploaded.",
-      );
+      setError(sshKeyConflictMessage(duplicate, zh));
       return;
     }
 
+    const controller = new AbortController();
+    pendingConflict.current = controller;
     setAdding(true);
     setError("");
     try {
-      try {
-        await sshKeysApi.create(newUser.trim(), newKey.trim());
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 409) {
-          setError(
-            errorMessage(error.body) === "public key name already exists"
-              ? zh
-                ? "公钥名称已存在，请使用其他名称。"
-                : "The public key name already exists. Use another name."
-              : zh
-                ? "该公钥已上传，请勿重复添加。"
-                : "This public key has already been uploaded.",
-          );
-          return;
-        }
-        throw error;
-      }
+      if (editingKey)
+        await sshKeysApi.rename(editingKey.id, keyName.trim(), resolvedTenant);
+      else
+        await sshKeysApi.create(keyName.trim(), newKey.trim(), resolvedTenant);
       setNewKey("");
+      setEditingKey(null);
+      setKeyName("");
       setShowAdd(false);
-      fetchKeys();
+      if (!pendingList.current?.signal.aborted) fetchKeys();
     } catch (e) {
-      setError(String(e));
+      if (controller.signal.aborted) return;
+      if (!(e instanceof ApiError && e.status === 409)) {
+        setError(String(e));
+        return;
+      }
+      const conflict = editingKey
+        ? "rename"
+        : sshKeyCreateConflict(errorReason(e.body));
+      if (!controller.signal.aborted)
+        setError(sshKeyConflictMessage(conflict, zh));
     } finally {
       setAdding(false);
     }
   };
 
-  const handleDelete = async (user: string, index: string | number) => {
+  const handleDelete = async (key: SSHKeyItem) => {
     if (
-      !confirm(
-        zh
-          ? `确认删除 ${user} 的公钥 ${typeof index === "number" ? index + 1 : index}？`
-          : `Delete key ${typeof index === "number" ? index + 1 : index} for ${user}?`,
-      )
+      !confirm(zh ? `确认删除公钥“${key.name}”？` : `Delete key “${key.name}”?`)
     )
       return;
     try {
-      await sshKeysApi.remove(user, index);
-      fetchKeys();
+      await sshKeysApi.remove(key.id, resolvedTenant);
+      if (!pendingList.current?.signal.aborted) fetchKeys();
     } catch (e) {
       setError(String(e));
     }
@@ -167,9 +265,17 @@ export function SSHKeysPage({
       })
       .catch(() => {});
   }, []);
-  const sshCommand = sshConfig?.sshJumpHost
-    ? `ssh -J ${sshConfig.sshJumpHost}${sshConfig.sshJumpPort ? ":" + sshConfig.sshJumpPort : ""} root@<pod-name>`
-    : `ssh -J <server>:<port> root@<pod-name>`;
+  const ownerId = !readOnly && keys[0]?.ownerId;
+  const sshCommand =
+    ownerId && resolvedTenant
+      ? workerSSHCommand(
+          sshConfig?.sshJumpHost,
+          sshConfig?.sshJumpPort,
+          resolvedTenant,
+          undefined,
+          ownerId,
+        )
+      : "";
 
   const handleCopy = async () => {
     if (!(await copyText(sshCommand))) return;
@@ -184,29 +290,51 @@ export function SSHKeysPage({
   };
 
   return (
-    <div className="page-content resource-page">
+    <>
       <div className="section-heading">
         <div>
           <span className="eyebrow">
             <Terminal size={13} />
             {zh ? "SSH 公钥" : "SSH Keys"}
           </span>
-          <h2>{zh ? "SSH 公钥管理" : "SSH Key Management"}</h2>
+          <h2>
+            {readOnly
+              ? zh
+                ? "成员 SSH 公钥"
+                : "Member SSH Keys"
+              : zh
+                ? "我的 SSH 公钥"
+                : "My SSH Keys"}
+          </h2>
           <p>
-            {zh
-              ? "上传 SSH 公钥后，即可通过 SSH 代理登录连接到任务 Pod。"
-              : "Upload your SSH public key, then connect to task pods via SSH proxy."}
+            {readOnly
+              ? zh
+                ? "查看所选租户成员的公钥。"
+                : "View the public keys of the selected tenant’s members."
+              : zh
+                ? "为当前账号添加设备公钥，连接已授权的 Worker。"
+                : "Add device keys to your account to connect to authorized Workers."}
           </p>
+          {resolvedTenant && <code>{resolvedTenant}</code>}
         </div>
-        <div className="section-actions">
-          <button
-            className="primary-button"
-            onClick={() => setShowAdd(!showAdd)}
-          >
-            <Plus size={16} />
-            {zh ? "添加公钥" : "Add Key"}
-          </button>
-        </div>
+        {!readOnly && (
+          <div className="section-actions">
+            <button
+              className="primary-button"
+              disabled={!resolvedTenant || loading}
+              onClick={() => {
+                setKeyName("");
+                setNewKey("");
+                setEditingKey(null);
+                setShowAdd(true);
+                setError("");
+              }}
+            >
+              <Plus size={16} />
+              {zh ? "添加公钥" : "Add Key"}
+            </button>
+          </div>
+        )}
       </div>
 
       <section
@@ -223,67 +351,71 @@ export function SSHKeysPage({
             <em>{zh ? "个公钥可用" : "public keys available"}</em>
           </div>
         </div>
-        <div className="storage-overview-card green">
-          <span>
-            <Terminal size={18} />
-          </span>
-          <div>
-            <small>{zh ? "连接用户" : "SSH User"}</small>
-            <strong>{newUser}</strong>
-            <em>{zh ? "用于 SSH 代理登录" : "for SSH proxy login"}</em>
-          </div>
-        </div>
-        <div className="storage-overview-card orange">
-          <span>
-            <Terminal size={18} />
-          </span>
-          <div>
-            <small>{zh ? "连接命令" : "Connect Command"}</small>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                marginTop: 4,
-              }}
-            >
-              <code
-                style={{
-                  fontSize: 11,
-                  fontFamily: "var(--font-mono, monospace)",
-                  color: "var(--ink)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  maxWidth: 280,
-                }}
-              >
-                {sshCommand}
-              </code>
-              <button
-                className={
-                  copied ? "icon-button copy-confirmed" : "icon-button"
-                }
-                title={
-                  copied ? (zh ? "已复制" : "Copied") : zh ? "复制" : "Copy"
-                }
-                aria-label={
-                  copied
-                    ? zh
-                      ? "连接命令已复制"
-                      : "Connect command copied"
-                    : zh
-                      ? "复制连接命令"
-                      : "Copy connect command"
-                }
-                onClick={handleCopy}
-                style={{ flexShrink: 0 }}
-              >
-                {copied ? <Check size={14} /> : <CopyIcon size={14} />}
-              </button>
+        {!readOnly && (
+          <div className="storage-overview-card green">
+            <span>
+              <Terminal size={18} />
+            </span>
+            <div>
+              <small>{zh ? "连接账号 ID" : "Account ID"}</small>
+              <strong>{ownerId || "—"}</strong>
             </div>
           </div>
-        </div>
+        )}
+        {!readOnly && (
+          <div className="storage-overview-card orange">
+            <span>
+              <Terminal size={18} />
+            </span>
+            <div>
+              <small>{zh ? "连接命令" : "Connect Command"}</small>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  marginTop: 4,
+                }}
+              >
+                <code
+                  style={{
+                    fontSize: 11,
+                    fontFamily: "var(--font-mono, monospace)",
+                    color: "var(--ink)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: 280,
+                  }}
+                >
+                  {sshCommand || (zh ? "暂无可用命令" : "No command available")}
+                </code>
+                <button
+                  className={
+                    copied ? "icon-button copy-confirmed" : "icon-button"
+                  }
+                  title={
+                    copied ? (zh ? "已复制" : "Copied") : zh ? "复制" : "Copy"
+                  }
+                  aria-label={
+                    copied
+                      ? zh
+                        ? "连接命令已复制"
+                        : "Connect command copied"
+                      : zh
+                        ? "复制连接命令"
+                        : "Copy connect command"
+                  }
+                  disabled={!sshCommand}
+                  onClick={handleCopy}
+                  style={{ flexShrink: 0 }}
+                >
+                  {copied ? <Check size={14} /> : <CopyIcon size={14} />}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       <PageToolbar
@@ -308,12 +440,22 @@ export function SSHKeysPage({
           >
             <div className="modal-head storage-create-head">
               <div>
-                <strong>{zh ? "添加 SSH 公钥" : "Add SSH Public Key"}</strong>
-                <small>
-                  {zh
-                    ? "粘贴你的公钥内容，支持 ssh-ed25519、ssh-rsa 等格式"
-                    : "Paste your public key. Supports ssh-ed25519, ssh-rsa, etc."}
-                </small>
+                <strong>
+                  {editingKey
+                    ? zh
+                      ? "重命名公钥"
+                      : "Rename SSH Key"
+                    : zh
+                      ? "添加 SSH 公钥"
+                      : "Add SSH Public Key"}
+                </strong>
+                {!editingKey && (
+                  <small>
+                    {zh
+                      ? "粘贴你的公钥内容，支持 ssh-ed25519、ssh-rsa 等格式"
+                      : "Paste your public key. Supports ssh-ed25519, ssh-rsa, etc."}
+                  </small>
+                )}
               </div>
             </div>
             <div
@@ -327,34 +469,37 @@ export function SSHKeysPage({
                   style={{ gridTemplateColumns: "1fr" }}
                 >
                   <label>
-                    {zh ? "公钥名称" : "Public Key Name"}
+                    {zh ? "公钥名称" : "key name"}
                     <input
-                      value={newUser}
+                      value={keyName}
                       onChange={(e) => {
-                        setNewUser(e.target.value);
-                        setError("");
+                        setKeyName(e.target.value);
+                        clearFormError();
                       }}
-                      placeholder="user"
+                      maxLength={128}
+                      placeholder={zh ? "例如：工作电脑" : "e.g. Work laptop"}
                     />
                   </label>
                 </div>
-                <div
-                  className="form-grid"
-                  style={{ marginTop: 16, gridTemplateColumns: "1fr" }}
-                >
-                  <label>
-                    {zh ? "公钥内容" : "Public Key"}
-                    <textarea
-                      value={newKey}
-                      onChange={(e) => {
-                        setNewKey(e.target.value);
-                        setError("");
-                      }}
-                      placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... or ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB..."
-                      rows={4}
-                    />
-                  </label>
-                </div>
+                {!editingKey && (
+                  <div
+                    className="form-grid"
+                    style={{ marginTop: 16, gridTemplateColumns: "1fr" }}
+                  >
+                    <label>
+                      {zh ? "公钥内容" : "Public Key"}
+                      <textarea
+                        value={newKey}
+                        onChange={(e) => {
+                          setNewKey(e.target.value);
+                          clearFormError();
+                        }}
+                        placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... or ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB..."
+                        rows={4}
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
               {error && (
                 <div className="form-error-banner" role="alert">
@@ -378,7 +523,7 @@ export function SSHKeysPage({
                   onClick={() => {
                     setShowAdd(false);
                     setNewKey("");
-                    setError("");
+                    clearFormError();
                   }}
                 >
                   {zh ? "取消" : "Cancel"}
@@ -387,46 +532,30 @@ export function SSHKeysPage({
                   type="button"
                   className="primary-button"
                   onClick={handleAdd}
-                  disabled={adding || !newKey.trim()}
+                  disabled={
+                    adding ||
+                    !resolvedTenant ||
+                    !keyName.trim() ||
+                    (!editingKey && !newKey.trim())
+                  }
                 >
-                  <Plus size={16} />
                   {adding
                     ? zh
-                      ? "添加中…"
-                      : "Adding…"
-                    : zh
-                      ? "确认添加"
-                      : "Add"}
+                      ? "保存中…"
+                      : "Saving…"
+                    : editingKey
+                      ? zh
+                        ? "保存"
+                        : "Save"
+                      : zh
+                        ? "确认添加"
+                        : "Add"}
                 </button>
               </div>
             </div>
           </section>
         </div>
       )}
-
-      <div
-        className="ssh-tip-banner"
-        style={{
-          display: "flex",
-          alignItems: "flex-start",
-          gap: 10,
-          marginBottom: 16,
-          padding: "12px 14px",
-          border: "1px solid rgba(124, 58, 237, 0.15)",
-          borderRadius: 12,
-          background: "rgba(124, 58, 237, 0.04)",
-        }}
-      >
-        <Info
-          size={16}
-          style={{ flexShrink: 0, marginTop: 1, color: "var(--blue)" }}
-        />
-        <div style={{ fontSize: 12, lineHeight: 1.6, color: "var(--muted)" }}>
-          {zh
-            ? "创建任务时可在「公共配置」中选择已上传的公钥。连接时使用 root 用户登录 Pod。"
-            : "When creating a job, select your uploaded key in 'Common Config'. Use root user to connect to the Pod."}
-        </div>
-      </div>
 
       {error && !showAdd && (
         <div className="cert-error" style={{ marginBottom: 12 }}>
@@ -469,11 +598,12 @@ export function SSHKeysPage({
               <tr>
                 <th>
                   <ColumnFilterButton
-                    label={zh ? "公钥名称" : "Public Key Name"}
+                    label={zh ? "公钥名称" : "key name"}
                     selectedCount={userFilter.length}
                     onClick={columnFilter.openFor("user")}
                   />
                 </th>
+                {readOnly && <th>{zh ? "成员 ID" : "Member ID"}</th>}
                 <th>{zh ? "公钥" : "Public Key"}</th>
                 <th>
                   <SortButton
@@ -483,16 +613,21 @@ export function SSHKeysPage({
                     onClick={() => toggleSort("added_at")}
                   />
                 </th>
-                <th className="table-actions-col">{zh ? "操作" : "Actions"}</th>
+                {!readOnly && (
+                  <th className="table-actions-col">
+                    {zh ? "操作" : "Actions"}
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
               {sortedKeys.map((k) => {
-                const keyId = k.id ?? `${k.user}-${k.index}`;
+                const keyId = k.id;
                 const isCopied = copiedKey === keyId;
                 return (
                   <tr key={keyId}>
-                    <td style={{ fontWeight: 500 }}>{k.user}</td>
+                    <td style={{ fontWeight: 500 }}>{k.name}</td>
+                    {readOnly && <td>{k.ownerId || "—"}</td>}
                     <td>
                       <div
                         style={{
@@ -551,19 +686,36 @@ export function SSHKeysPage({
                       </div>
                     </td>
                     <td className="muted">{formatChinaDateTime(k.added_at)}</td>
-                    <td className="table-actions-col">
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="icon-button danger"
-                          title={zh ? "删除" : "Delete"}
-                          aria-label={zh ? "删除" : "Delete"}
-                          onClick={() => handleDelete(k.user, k.id ?? k.index)}
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </div>
-                    </td>
+                    {!readOnly && (
+                      <td className="table-actions-col">
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="icon-button"
+                            title={zh ? "重命名" : "Rename"}
+                            aria-label={zh ? "重命名" : "Rename"}
+                            onClick={() => {
+                              setEditingKey(k);
+                              setKeyName(k.name);
+                              setNewKey("");
+                              setShowAdd(true);
+                              setError("");
+                            }}
+                          >
+                            <Pencil size={15} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-button danger"
+                            title={zh ? "删除" : "Delete"}
+                            aria-label={zh ? "删除" : "Delete"}
+                            onClick={() => handleDelete(k)}
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 );
               })}
@@ -577,7 +729,7 @@ export function SSHKeysPage({
       </section>
       {columnFilter.openKey === "user" && (
         <ColumnFilterPopover
-          label={zh ? "公钥名称" : "Public Key Name"}
+          label={zh ? "公钥名称" : "key name"}
           options={userOptions}
           selected={userFilter}
           onChange={setUserFilter}
@@ -586,8 +738,6 @@ export function SSHKeysPage({
           zh={zh}
         />
       )}
-    </div>
+    </>
   );
 }
-import { ApiError, errorMessage } from "../api";
-import { sshKeysApi, systemConfigApi, type SSHKeyItem } from "../backend";

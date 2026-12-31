@@ -31,9 +31,11 @@ Client、Scheme 与 RESTMapper 是借用的；REST 配置是复制的。装配�
 
 ### Observation 作用域
 
-工厂使用受信的 `KubernetesObservationScope` 构建 observer：一个 Runtime ID、一个本地 workload 命名空间和一个管理面 Task 命名空间。该作用域不是租户身份，也不能由远端 Adapter metadata 提供。生产环境使用默认 `kubernetes` Runtime 与 `rlark-system` workload 命名空间；完整多 Runtime 执行与按租户放置是独立的装配议题。
+生产 Kubernetes 装配从管理面 Task 的租户 ID 解析数据面命名空间。认领时固定租户身份，暂停和删除时继续使用该身份。Runtime 和 Ray Adapter 按相同规则放置负载、Service、SSH Secret 与进程监督 ConfigMap。创建前先验证命名空间，清理时核对现有命名空间归属记录。旧共享命名空间中仍有对应或归属不明的 Task 对象时，执行和认领释放会等待运维完成[维护窗口迁移](../../../../docs/zh/admin-guide/upgrade.md)。
 
-不同的 observation 工厂使用相互独立的命名空间作用域缓存与 Runtime 检查。LIST/WATCH 请求限定命名空间，root、Pod、owner 与管理面 Task 的读取都不能越过配置的边界。集群范围的 Node 与 Pod 上报缓存是独立的，仍保持集群作用域。
+Agent 核对 Task 的 Job UID 标签、父对象 UID 和名称与 Job 控制器引用一致后，才把引用中的名称写入 Pod 模板的 `rlark.io/management-job-name`。模板自带的值会被清除。归属信息缺失或冲突时，Pod 不带用于[采集历史日志](../../../../docs/zh/deployment.md)的 Job 归属标记。
+
+生产 observer 跨命名空间监听带租户标签的根对象和 Pod，每个 Runtime 和管理命名空间拥有独立缓存。采信事件前会核对管理面 Task UID、租户目标命名空间和该命名空间的归属记录。使用固定命名空间的装配只监听指定命名空间。Pod 与 Node 上报有独立缓存。
 
 构建任何 observer 之前，工厂先解析所有 root 与依赖映射及 profile，然后在共享的 30 秒截止时间内执行 `SelfSubjectAccessReview`：root 的 `get/list/watch`、按需的 Pod `get/list/watch`，以及中间对象的 `get`。中间对象直接读取，不加入缓存。observer 不授予或生成 RBAC，也不请求 root `/status` 写权限；运维方必须提供相应 Role 或 ClusterRole 以及创建 self-access review 的权限（Kubernetes 默认 basic-user 授权通常已包含后者）。source 在任何 runnable 加入 manager 之前构建完成。
 
@@ -75,7 +77,11 @@ Deployment、StatefulSet 与 BatchJob 是唯一 Ray Adapter 注册内部的 carr
 
 ### BatchJob 完成与 TTL
 
-Kubernetes 负责原生 Job 和从属 Pod 的 TTL 回收；Task 拥有的辅助资源保留到 Task cleanup。参数默认值、保留时间与日志访问说明见[任务指南](../../../../docs/zh/user-guide/jobs.md)。
+Kubernetes 负责原生 Job 和从属 Pod 的 TTL 回收；Task 拥有的辅助资源保留到 Task cleanup。carrier 为 `rlinf.io/kubernetes-batchjob/v1`。Ray Kubernetes Adapter 解析 `parameters.ttlSecondsAfterFinished`：未传时在原生 Job 上设置 3600 秒，显式非负值覆盖该默认值，`0` 允许立即回收，负值在任何对象被应用前以 `InvalidArgument` 编译失败。
+
+TTL 只在原生 Job 上报 `Complete=True` 或 `Failed=True` 终态条件后开始计时，而不是某个 Pod 退出时。因此一个 Pod 已退出而 sidecar 仍在运行的 Task，会同时推迟完成与回收。
+
+用户侧的保留时间与日志导出说明见[任务指南](../../../../docs/zh/user-guide/jobs.md)。
 
 `kubernetesLifecycle.BeforeReconcile` 对处于 `Succeeded` / `Failed` 且 `status.observedGeneration == metadata.generation` 的 BatchJob Task 返回 `LifecycleWait`，不进入 Runtime 准备与执行。`fastCandidate` 使用同一判断并将终态 Task 交回 Host，保留原生 TTL 回收或 Agent 重启前已上报的结果。Host 删除、suspend 与 Node Drain 清理保持原有优先级。显式 Job 重启创建新 Task UID；Runtime 中立的 Host 不包含 BatchJob 终态特例。
 

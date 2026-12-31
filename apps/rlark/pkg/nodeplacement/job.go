@@ -2,9 +2,11 @@ package nodeplacement
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/rlinf/rlark/api/kubeclients/clientset/versioned"
 	api "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
@@ -26,6 +28,7 @@ import (
 //     Nodes) were rejected by native Pod constraints.
 type JobPlacementError struct {
 	Reason, Node, Cluster, Task string
+	Message                     capabilityMessage
 
 	Candidates int
 	Matched    int
@@ -35,6 +38,8 @@ type JobPlacementError struct {
 
 func (e *JobPlacementError) Error() string {
 	switch e.Reason {
+	case "ambiguousDockerNode":
+		return fmt.Sprintf("Docker task template %q matches %d eligible nodes in the target namespace; narrow the selector to one node", e.Task, e.Matched)
 	case "nomatch":
 		return fmt.Sprintf("no Node matches the nodeSelector %s of task template %q: 0 of %d candidate Nodes in this tenant matched; verify nodeSelector against the node labels", formatSelector(e.Selector), e.Task, e.Candidates)
 	case "unreported":
@@ -46,18 +51,32 @@ func (e *JobPlacementError) Error() string {
 	case "unschedulable":
 		return fmt.Sprintf("node %s used by the job is currently unschedulable", e.Node)
 	case "unsupported":
-		return fmt.Sprintf("task template %q is not supported by node %s", e.Task, e.Node)
+		msg := fmt.Sprintf("task template %q cannot run on node %s", e.Task, e.Node)
+		if e.Message.EN != "" {
+			msg += ": " + e.Message.EN
+		}
+		return msg
 	default:
 		return fmt.Sprintf("the cluster %s of node %s used by the job is unavailable or delisted", e.Cluster, e.Node)
 	}
 }
 
+// ErrReadPlacementState means the preflight could not read the management API,
+// not that the submitted placement was rejected.
+var ErrReadPlacementState = errors.New("cannot read placement state")
+
 // ValidateJob checks selector-based placement against current management state.
 // It is a preflight check, not a reservation or a guarantee of later scheduling.
 func ValidateJob(ctx context.Context, client versioned.Interface, job *api.Job) error {
+	return ValidateJobWithGrants(ctx, client, job, nil)
+}
+
+// ValidateJobWithGrants uses only unambiguous grants when supplied. A nil
+// map selects legacy ownership checks. An empty map grants no Nodes.
+func ValidateJobWithGrants(ctx context.Context, client versioned.Interface, job *api.Job, grants map[string]bool) error {
 	clusters, err := client.RlinfV1alpha1().Clusters().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return fmt.Errorf("list Clusters for Job %q: %w", job.Name, err)
+		return fmt.Errorf("%w: list Clusters for Job %q: %w", ErrReadPlacementState, job.Name, err)
 	}
 	byNamespace := map[string]*api.Cluster{}
 	for i := range clusters.Items {
@@ -73,15 +92,18 @@ func ValidateJob(ctx context.Context, client versioned.Interface, job *api.Job) 
 		if err := nodemetadata.ValidateSelector(task.Placement.NodeSelector); err != nil {
 			return err
 		}
-		if len(task.Placement.NodeSelector) == 0 {
+		docker := IsUniversalPod(task)
+		if !docker && len(task.Placement.NodeSelector) == 0 {
 			continue
 		}
 		nodes, err := client.RlinfV1alpha1().Nodes(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("list Nodes for Job %q: %w", job.Name, err)
+			return fmt.Errorf("%w: list Nodes for Job %q: %w", ErrReadPlacementState, job.Name, err)
 		}
 		var blocked *JobPlacementError
 		available := false
+		var dockerNodes []api.Node
+		now := time.Now()
 		// A zero-match outcome is ambiguous: MatchesSelector folds "field never
 		// reported" and "value does not match" into the same false, and a Node can
 		// also match the selector yet be rejected by native Pod constraints.
@@ -94,9 +116,21 @@ func ValidateJob(ctx context.Context, client versioned.Interface, job *api.Job) 
 		// annotations alone, so a Node without observedNodeLabels is only
 		// unjudgeable when the selector also asks for a native label.
 		needsObservedLabels := selectorNeedsObservedLabels(task.Placement.NodeSelector)
+		counts := make(map[string]int, len(nodes.Items))
+		for j := range nodes.Items {
+			counts[nodes.Items[j].Name]++
+		}
 		for j := range nodes.Items {
 			node := &nodes.Items[j]
-			if tenant.IDOf(node) != tenant.IDOf(job) {
+			// A placement grant cannot change the tenant of a Docker node session.
+			if docker && tenant.IDOf(node) != tenant.IDOf(job) {
+				continue
+			}
+			if grants != nil {
+				if !grants[node.Name] || counts[node.Name] != 1 {
+					continue
+				}
+			} else if tenant.IDOf(node) != tenant.IDOf(job) {
 				continue
 			}
 			candidates++
@@ -128,12 +162,18 @@ func ValidateJob(ctx context.Context, client versioned.Interface, job *api.Job) 
 			switch {
 			case cluster == nil:
 				rejection.Reason = "nocluster"
+			case docker && UniversalPodEligible(node, cluster, now) != nil:
+				rejection.Reason = "unavailable"
+				rejection.Cluster = cluster.Name
+			case docker:
+				dockerNodes = append(dockerNodes, *node)
+				continue
 			case !ClusterAcceptsWorkloads(cluster) || nodemetadata.ValidateKubernetesScope(node, cluster) != nil:
 				rejection.Reason = "unavailable"
 				rejection.Cluster = cluster.Name
 			case !Ready(node.Status.Conditions):
 				rejection.Reason = "unschedulable"
-			case !SupportsTask(node, task):
+			case !supportsTask(node, task, rejection):
 				rejection.Reason = "unsupported"
 			default:
 				available = true
@@ -144,6 +184,12 @@ func ValidateJob(ctx context.Context, client versioned.Interface, job *api.Job) 
 			if blocked == nil {
 				blocked = rejection
 			}
+		}
+		if len(dockerNodes) > 0 {
+			if _, err := SelectDockerNode(task.Name, "", dockerNodes); err != nil {
+				return err
+			}
+			continue
 		}
 		if available {
 			continue

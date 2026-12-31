@@ -39,6 +39,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	rlarkmetrics "github.com/rlinf/rlark/apps/rlark/pkg/metrics"
 	archivestore "github.com/rlinf/rlark/apps/rlark/pkg/persistence"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 // Reconciler reconciles resources.
@@ -89,8 +90,11 @@ func (c *ControllerManager) Start(ctx context.Context) error {
 
 // New creates a new instance.
 func New(config Config) (result *ControllerManager, initErr error) {
-	var database *db.DB
+	var database, allocationDB *db.DB
 	defer func() {
+		if initErr != nil && allocationDB != nil {
+			initErr = errors.Join(initErr, allocationDB.Close())
+		}
 		if initErr != nil && database != nil {
 			initErr = errors.Join(initErr, database.Close())
 		}
@@ -136,9 +140,27 @@ func New(config Config) (result *ControllerManager, initErr error) {
 	}
 	replicationReconciler.Shell = shellFor("resource-replication-controller")
 
+	var nodeAllocations job.NodeAllocationReader
+	if config.NodeAllocationDBConfigPath != "" {
+		allocationDB, err = db.OpenFromFileConfig(config.NodeAllocationDBConfigPath)
+		if err != nil {
+			return nil, fmt.Errorf("open node allocation database: %w", err)
+		}
+		nodeAllocations = job.PostgresNodeAllocations{DB: allocationDB.DB.DB}
+	}
+	if config.DomainDBConfigPath != "" {
+		defaults, err := domain.NewDefaults(mgr.GetAPIReader(), mgr.GetClient(), config.DomainDBConfigPath, config.GlobalDomainCIDR)
+		if err != nil {
+			return nil, err
+		}
+		if err := mgr.Add(defaults); err != nil {
+			return nil, err
+		}
+	}
 	reconcilers := []Reconciler{
 		replicationReconciler,
 		&job.Reconciler{
+			NodeAllocations:         nodeAllocations,
 			Client:                  mgr.GetClient(),
 			Scheme:                  scheme,
 			MaxConcurrentReconciles: config.ControllerConcurrency.Job,
@@ -150,12 +172,6 @@ func New(config Config) (result *ControllerManager, initErr error) {
 			MaxConcurrentReconciles: config.ControllerConcurrency.Task,
 			Shell:                   shellFor("task-controller"),
 			Resync:                  config.TaskFreshness,
-		},
-		&workflow.Reconciler{
-			Client:                  mgr.GetClient(),
-			Scheme:                  scheme,
-			MaxConcurrentReconciles: config.ControllerConcurrency.Workflow,
-			Shell:                   shellFor("workflow-controller"),
 		},
 		&node.Reconciler{
 			Client:                  mgr.GetClient(),
@@ -272,6 +288,26 @@ func New(config Config) (result *ControllerManager, initErr error) {
 		logger.Info("no persistence backend configured; snapshot sync and archive controllers are disabled")
 	}
 
+	// Tenant administration state is owned outside the core, by the
+	// user-platform extension, and lives in that extension's own store. This
+	// process is not configured with that store, so the gate is left unset here
+	// and the owner of tenant administration injects it. A nil gate keeps Job
+	// derivation ungated instead of silently removing the controller.
+	var workloadGate tenant.WorkloadGate
+
+	// The Workflow controller is registered here rather than in the literal
+	// above because it sits behind the tenant WorkloadGate, which is wired only
+	// after configuration is resolved. It is always registered without a gate
+	// when tenant administration is not configured, so derivation stays
+	// ungated rather than the controller disappearing.
+	reconcilers = append(reconcilers, &workflow.Reconciler{
+		Client:                  mgr.GetClient(),
+		Scheme:                  scheme,
+		MaxConcurrentReconciles: config.ControllerConcurrency.Workflow,
+		Shell:                   shellFor("workflow-controller"),
+		WorkloadGate:            workloadGate,
+	})
+
 	// Start the sync and archive controllers only when a backend exists.
 	if backend != nil {
 		reconcilers = append(reconcilers,
@@ -371,10 +407,13 @@ func New(config Config) (result *ControllerManager, initErr error) {
 		return nil, fmt.Errorf("register archive backlog observer: %w", err)
 	}
 
-	if database != nil {
-		return &ControllerManager{mgr: &storageManager{Manager: mgr, database: database}, monitor: monitor}, nil
+	managed := mgr
+	for _, database := range []*db.DB{database, allocationDB} {
+		if database != nil {
+			managed = &storageManager{Manager: managed, database: database}
+		}
 	}
-	return &ControllerManager{mgr: mgr, monitor: monitor}, nil
+	return &ControllerManager{mgr: managed, monitor: monitor}, nil
 }
 
 // Close storage after the manager has stopped its controllers, including startup failures.

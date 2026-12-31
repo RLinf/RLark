@@ -42,6 +42,8 @@ type AddonParameter struct {
 	Description string        `yaml:"description,omitempty" json:"description,omitempty"`
 	Type        ParameterType `yaml:"type" json:"type"`
 	Default     string        `yaml:"default,omitempty" json:"default,omitempty"`
+	ValueType   string        `yaml:"valueType,omitempty" json:"-"`
+	ValuesPaths []string      `yaml:"valuesPaths,omitempty" json:"-"`
 	Options     []string      `yaml:"options,omitempty" json:"options,omitempty"`
 	Required    bool          `yaml:"required,omitempty" json:"required,omitempty"`
 }
@@ -54,6 +56,7 @@ type AddonMeta struct {
 	Version     string           `yaml:"version" json:"version"`
 	Description string           `yaml:"description" json:"description"`
 	Icon        string           `yaml:"icon,omitempty" json:"icon,omitempty"`
+	Renderer    *rendererConfig  `yaml:"renderer,omitempty" json:"-"`
 	Parameters  []AddonParameter `yaml:"parameters,omitempty" json:"parameters,omitempty"`
 }
 
@@ -101,6 +104,34 @@ func (r *registry) load() error {
 		var meta AddonMeta
 		if err := yaml.Unmarshal(data, &meta); err != nil {
 			return fmt.Errorf("unmarshal %s: %w", yamlPath, err)
+		}
+
+		if meta.Renderer != nil {
+			if meta.Renderer.Type != "helm" {
+				return fmt.Errorf("unsupported renderer %q", meta.Renderer.Type)
+			}
+			assets, ok := chartAssets[meta.Renderer.Chart]
+			if !ok {
+				return fmt.Errorf("chart %q is not registered", meta.Renderer.Chart)
+			}
+			valuesParameterFound := meta.Renderer.ValuesParameter == ""
+			for _, parameter := range meta.Parameters {
+				if parameter.Name == meta.Renderer.ValuesParameter {
+					if parameter.ValueType != "yaml" {
+						return fmt.Errorf("values parameter %s must have yaml valueType", parameter.Name)
+					}
+					valuesParameterFound = true
+					continue
+				}
+				if len(parameter.ValuesPaths) == 0 {
+					return fmt.Errorf("parameter %s has no chart values paths", parameter.Name)
+				}
+			}
+			if !valuesParameterFound {
+				return fmt.Errorf("values parameter %s is not declared", meta.Renderer.ValuesParameter)
+			}
+			r.addons[meta.Name] = &helmAddon{meta: meta, assets: assets}
+			continue
 		}
 
 		manifestsDir := path.Join("catalog", entry.Name(), "manifests")

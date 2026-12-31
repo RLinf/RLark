@@ -62,6 +62,10 @@ spec:
                       properties:
                         domain:
                           type: string
+                        domainId:
+                          description: DomainID is the stable network identifier.
+                            Domain retains the legacy lookup name.
+                          type: string
                         sshPublicKey:
                           type: string
                         suspended:

@@ -4,11 +4,13 @@ import (
 	"context"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/rlinf/rlark/apps/rlark-gateway/pkg/httpapi"
+	"github.com/spf13/pflag"
 )
 
 func TestApplicationRoutesMatchHTTPAdapter(t *testing.T) {
@@ -30,6 +32,14 @@ func TestApplicationRoutesMatchHTTPAdapter(t *testing.T) {
 	}
 }
 
+type serverTestStores struct{ httpapi.TenancyStores }
+
+func newServerTestGateway(cfg Config) *Gateway {
+	g := NewGateway(cfg)
+	g.SetTenancy(serverTestStores{})
+	return g
+}
+
 func TestHTTPServerCancellationIsClean(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := DefaultConfig()
@@ -37,7 +47,7 @@ func TestHTTPServerCancellationIsClean(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan error, 1)
-	go func() { done <- NewGateway(cfg).runHTTPServer(ctx) }()
+	go func() { done <- newServerTestGateway(cfg).runHTTPServer(ctx) }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -60,7 +70,23 @@ func TestHTTPServerListenerFailureReturns(t *testing.T) {
 	})
 	cfg := DefaultConfig()
 	cfg.Address = l.Addr().String()
-	if err := NewGateway(cfg).runHTTPServer(context.Background()); err == nil {
+	if err := newServerTestGateway(cfg).runHTTPServer(context.Background()); err == nil {
 		t.Fatal("occupied listener did not fail")
+	}
+}
+
+func TestNodeReaderRequiresApplicationDatabase(t *testing.T) {
+	t.Setenv("RLARK_NODE_ALLOCATION_READER", "reader")
+	cfg := DefaultConfig()
+	if cfg.NodeAllocationReader != "reader" {
+		t.Fatal("missing allocation reader")
+	}
+	if err := NewGateway(cfg).Run(t.Context()); err == nil || !strings.Contains(err.Error(), "requires --application-db-config") {
+		t.Fatalf("expected application database prerequisite, got %v", err)
+	}
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	cfg.SetupFlags(fs)
+	if err := fs.Parse([]string{"--node-allocation-reader=custom_reader"}); err != nil || cfg.NodeAllocationReader != "custom_reader" {
+		t.Fatalf("explicit reader did not override environment: %v", err)
 	}
 }

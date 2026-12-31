@@ -42,6 +42,8 @@ db: null
 gatewayDB: null
 dbMigration: null
 gatewayDBMigration: null
+# Optional dedicated reader for the Gateway node scheduling view.
+nodeAllocationDB: null
 
 kcp:
   # Enabled by default; auto-disabled when managementApi=kubernetes
@@ -73,6 +75,8 @@ postgresql:
 
 server: {}
 gateway: {}
+# Optional tenant default networks (see the control-plane values example).
+tenantNetwork: null
 controllerManager: {}
 ui: {}
 

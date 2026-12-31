@@ -18,6 +18,8 @@ spec:
       maxUnavailable: 1
   template:
     metadata:
+      annotations:
+        rlark.io/log-schema: "tenant-job-v1"
       labels:
         app.kubernetes.io/name: fluent-bit
         {{- range $k, $v := .AddonLabels }}

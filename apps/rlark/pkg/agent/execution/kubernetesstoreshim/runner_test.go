@@ -51,7 +51,8 @@ func TestRunnerScansRetriesAndRecoversWithoutNotifications(t *testing.T) {
 			return
 		}
 		select {
-		case <-done:
+		case err := <-done:
+			require.ErrorIs(t, err, ctx.Err())
 		case <-time.After(2 * time.Second):
 			t.Error("runner did not stop")
 		}

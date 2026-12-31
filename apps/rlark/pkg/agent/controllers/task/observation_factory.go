@@ -8,12 +8,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"golang.org/x/sync/errgroup"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/util/validation"
 	authorizationclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -26,9 +29,10 @@ import (
 )
 
 // KubernetesObservationScope is trusted placement configuration, not Adapter
-// metadata or a tenant ID. Each factory owns one Runtime ID and namespace.
+// metadata or a tenant ID. The factory observes a fixed namespace or tenant-scoped roots.
 type KubernetesObservationScope struct {
 	RuntimeID           agentruntime.ID
+	TenantNamespaces    bool
 	Namespace           string
 	ManagementNamespace string
 }
@@ -43,7 +47,15 @@ func (s KubernetesObservationScope) validate() error {
 	if strings.TrimSpace(string(s.RuntimeID)) == "" || strings.TrimSpace(string(s.RuntimeID)) != string(s.RuntimeID) {
 		return fmt.Errorf("observation Runtime ID is required")
 	}
-	for _, ns := range []string{s.Namespace, s.ManagementNamespace} {
+	names := []string{s.ManagementNamespace}
+	if s.TenantNamespaces {
+		if s.Namespace != "" {
+			return fmt.Errorf("tenant observation cannot also specify a fixed namespace")
+		}
+	} else {
+		names = append(names, s.Namespace)
+	}
+	for _, ns := range names {
 		if len(validation.IsDNS1123Label(ns)) != 0 {
 			return fmt.Errorf("observation namespace %q is invalid or empty", ns)
 		}
@@ -135,11 +147,19 @@ func validateObservationAccess(ctx context.Context, mapper meta.RESTMapper, revi
 }
 
 func observationCacheOptions(c *Controller, mapper meta.RESTMapper, scope KubernetesObservationScope) cache.Options {
-	return cache.Options{
+	options := cache.Options{
 		Scheme: c.LocalKubeClient.Scheme(), Mapper: mapper,
-		DefaultNamespaces:           map[string]cache.Config{scope.Namespace: {}},
 		ReaderFailOnMissingInformer: true,
 	}
+	if scope.TenantNamespaces {
+		// Watch only objects carrying Task tenant attribution; the management
+		// Task, namespace ownership record and root UID are checked on consumption.
+		owned, _ := labels.NewRequirement(tenant.IDLabel, selection.Exists, nil)
+		options.DefaultLabelSelector = labels.NewSelector().Add(*owned)
+	} else {
+		options.DefaultNamespaces = map[string]cache.Config{scope.Namespace: {}}
+	}
+	return options
 }
 
 // buildKubernetesObservationRunner performs preflight and constructs sources

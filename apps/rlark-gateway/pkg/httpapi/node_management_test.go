@@ -405,3 +405,51 @@ func TestUnmanageAllowsUnconnectedNode(t *testing.T) {
 		t.Fatalf("label must be removed: labels=%v", node.Labels)
 	}
 }
+
+func TestNodeInventoryAndEnrollmentRedactProxyErrors(t *testing.T) {
+	const detail = "internal proxy detail"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/nodes/worker") {
+			_, _ = io.WriteString(w, `{"metadata":{"name":"worker","uid":"native-1","resourceVersion":"3"}}`)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/healthy/") {
+			_, _ = io.WriteString(w, `{"items":[]}`)
+			return
+		}
+		http.Error(w, detail, http.StatusForbidden)
+	}))
+	defer upstream.Close()
+	g := &Gateway{
+		config:          Config{ServerAddress: upstream.URL},
+		serverTransport: &http.Transport{},
+		kubeClient: clientset.NewSimpleClientset(
+			&v1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "healthy"}, Spec: v1alpha1.ClusterSpec{AgentNamespace: "rlark-healthy"}},
+			&v1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "denied"}, Spec: v1alpha1.ClusterSpec{AgentNamespace: "rlark-denied"}},
+		),
+	}
+	const route = "/api/v1/data-plane-nodes"
+	c, w := newAdminGinContext(http.MethodGet, route)
+	g.listDataPlaneNodes(c)
+	var result struct{ Clusters []clusterDataPlaneNodes }
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != 200 || len(result.Clusters) != 2 || strings.Contains(w.Body.String(), detail) {
+		t.Fatalf("unexpected inventory: %d %s", w.Code, w.Body.String())
+	}
+	for _, cluster := range result.Clusters {
+		if (cluster.Cluster == "denied") != (cluster.Error != "") || len(cluster.Nodes) != 0 {
+			t.Fatalf("unexpected result: %+v", cluster)
+		}
+	}
+	c, w = newAdminGinContext(http.MethodGet, route+"/denied")
+	c.Params = gin.Params{{Key: "agent_id", Value: "denied"}}
+	g.listDataPlaneNodesForCluster(c)
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), detail) {
+		t.Fatalf("unexpected individual inventory: %d %s", w.Code, w.Body.String())
+	}
+	c, w = newAdminGinContext(http.MethodPost, route+"/denied/nodes/worker/unmanage")
+	c.Params = gin.Params{{Key: "agent_id", Value: "denied"}, {Key: "node_name", Value: "worker"}}
+	g.unmanageDataPlaneNode(c)
+	if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), detail) || !strings.Contains(w.Body.String(), CodeForbidden) {
+		t.Fatalf("unexpected enrollment: %d %s", w.Code, w.Body.String())
+	}
+}

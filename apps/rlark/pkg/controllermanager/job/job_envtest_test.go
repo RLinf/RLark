@@ -57,7 +57,7 @@ func TestDispatchTaskAgainstAPIServer(t *testing.T) {
 				t.Fatalf("create Job: %v", err)
 			}
 
-			if _, err := r.reconcileTaskInNamespace(ctx, job, template, namespace, logr.Discard()); err != nil {
+			if _, err := r.reconcileTaskInNamespace(ctx, job, template, namespace, logr.Discard(), nil); err != nil {
 				t.Fatalf("dispatch Task for a %s Job name: %v", tc.kind, err)
 			}
 
@@ -96,7 +96,7 @@ func TestDispatchTaskAgainstAPIServer(t *testing.T) {
 
 			// A converged Task must survive the next pass untouched: an update on
 			// every reconcile would make the agent re-apply the workload forever.
-			if _, err := r.reconcileTaskInNamespace(ctx, job, template, namespace, logr.Discard()); err != nil {
+			if _, err := r.reconcileTaskInNamespace(ctx, job, template, namespace, logr.Discard(), nil); err != nil {
 				t.Fatalf("second pass over a converged Task: %v", err)
 			}
 			var settled rlarkv1alpha1.Task

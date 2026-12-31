@@ -18,7 +18,7 @@ const copyEntrySources = Object.fromEntries(
       "pages/Jobs.tsx",
       "pages/SSHKeys.tsx",
       "pages/SystemConfig.tsx",
-      "admin/CreateCluster.tsx",
+      "components/SensitiveText.tsx",
     ].map(async (relative) => [
       relative,
       await readFile(new URL(`../src/${relative}`, import.meta.url), "utf8"),
@@ -188,8 +188,8 @@ test("所有复制入口都改用 copyText 且不再直接调用 navigator.clipb
 });
 
 test("复制成功态只在 copyText 返回 true 时置位", () => {
-  // Api / SystemConfig / Clusters / CreateCluster / Jobs 都必须先
-  // 判定复制结果，避免在回退也失败时仍显示"已复制"。
+  // Api / SystemConfig / Clusters / Jobs 以及经 SensitiveText 复制的
+  // CreateCluster 都必须先判定复制结果，避免在回退也失败时仍显示"已复制"。
   assert.match(copyEntrySources["pages/Api.tsx"], /if \(!ok\) return;/);
   assert.match(
     copyEntrySources["pages/SystemConfig.tsx"],
@@ -202,13 +202,10 @@ test("复制成功态只在 copyText 返回 true 时置位", () => {
     2,
   );
   assert.match(
-    copyEntrySources["admin/CreateCluster.tsx"],
-    /if \(!\(await copyText\(deployYaml\)\)\) return;/,
+    copyEntrySources["components/SensitiveText.tsx"],
+    /const ok = await copyText\(text\)/,
   );
-  assert.match(
-    copyEntrySources["admin/CreateCluster.tsx"],
-    /if \(!\(await copyText\(yaml\)\)\) return;/,
-  );
+  assert.match(copyEntrySources["components/SensitiveText.tsx"], /setFeedback\(\s*ok\s*\?/);
   assert.match(
     copyEntrySources["pages/Jobs.tsx"],
     /if \(!\(await copyText\(lines\.join\("\\n"\)\)\)\) return;/,

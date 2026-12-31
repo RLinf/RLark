@@ -111,6 +111,15 @@ func (s *Server) handleIssueCertificate(ctx *gin.Context) {
 		}
 		ca = selected
 	}
+	var record *security.AccessCredential
+	if input.Scope != nil {
+		input.Node = identity.Node // Register the same defaulted identity that is signed.
+		record, err = s.prepareAccess(ctx.Request.Context(), input)
+		if err != nil {
+			ctx.JSON(http.StatusConflict, gin.H{"error": "access scope changed or unavailable"})
+			return
+		}
+	}
 	cert, err := cert.SignIdentity(ca, identity)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "sign certificate failed"})
@@ -129,6 +138,11 @@ func (s *Server) handleIssueCertificate(ctx *gin.Context) {
 		resp.SerialNumber = fmt.Sprint(cert.SSHCert.Serial)
 		resp.SubjectKeyID = cert.SSHCert.KeyId
 	}
+	if record != nil && s.recordAccess(ctx.Request.Context(), record, cert.Cert) != nil {
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "credential registration unavailable"})
+		return
+	}
+	ctx.Header("Cache-Control", "no-store")
 	ctx.JSON(http.StatusOK, resp)
 }
 
@@ -213,6 +227,10 @@ func (s *Server) handleCertificateRevocation(ctx *gin.Context) {
 		return
 	}
 	input.Certificate.SerialNumber = serial.String()
+	s.revokeCertificate(ctx, input)
+}
+
+func (s *Server) revokeCertificate(ctx *gin.Context, input security.CertificateRevocation) {
 	if s.rcStore == nil {
 		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "core revocation storage unavailable"})
 		return

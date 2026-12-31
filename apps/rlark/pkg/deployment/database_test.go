@@ -62,3 +62,36 @@ func TestControlPlaneDatabaseValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeAllocationConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*DeployConfig)
+	}{
+		{"user", func(c *DeployConfig) { c.NodeAllocationDB.User = c.GatewayDB.User }},
+		{"migration", func(c *DeployConfig) { c.NodeAllocationDB.User = c.DBMigration.User }},
+		{"public", func(c *DeployConfig) { c.NodeAllocationDB.User = "public" }},
+		{"bootstrap", func(c *DeployConfig) {
+			c.Postgresql = &PostgresqlConfig{Enabled: true, User: c.NodeAllocationDB.User, Password: "test"}
+		}},
+		{"target", func(c *DeployConfig) { c.NodeAllocationDB.Database = c.DB.Database }},
+		{"tls", func(c *DeployConfig) { c.NodeAllocationDB.SSLMode = "require" }},
+		{"password", func(c *DeployConfig) { c.NodeAllocationDB.Password = "" }},
+		{"data", func(c *DeployConfig) { c.Plane = PlaneData }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DeployConfig{Plane: PlaneControl}
+			setTestDatabases(&cfg)
+			reader := *cfg.GatewayDB
+			reader.User = "reader"
+			cfg.NodeAllocationDB = &reader
+			if err := cfg.ValidateDatabases(); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(&cfg)
+			if err := cfg.ValidateDatabases(); err == nil || !strings.Contains(err.Error(), "node-allocation-db") {
+				t.Fatalf("invalid reader accepted: %v", err)
+			}
+		})
+	}
+}

@@ -74,7 +74,8 @@ test("crdToJob carries the Job UID so child lookups have a selector value", () =
 test("child lookups select by UID label instead of rebuilding a name", () => {
   assert.match(jobsSource, /`rlinf\.io\/job-uid=\$\{job\.uid\}`/);
   assert.match(jobsSource, /`rlark\.io\/task-uid in \(\$\{workerTaskUIDsKey\}\)`/);
-  assert.match(createJobSource, /`rlinf\.io\/job-uid=\$\{editJob\.uid\}`/);
+  assert.match(createJobSource, /const editUid = editTarget\?\.uid/);
+  assert.match(createJobSource, /`rlinf\.io\/job-uid=\$\{editUid\}`/);
 
   // A name label now holds a digest, so selecting on it can only miss.
   assert.doesNotMatch(jobsSource, /rlinf\.io\/job=\$\{/);

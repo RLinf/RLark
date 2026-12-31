@@ -23,7 +23,7 @@ test("overlays are portalled into the themed app shell, not the body", () => {
   // renders with the light palette while the rest of the page is dark.
   assert.match(
     overlayContainerSource,
-    /document\.querySelector<HTMLElement>\("\.app-shell"\) \?\? document\.body/,
+    /document\.querySelector<HTMLElement>\(\s*"\.app-shell, \.account-first-password",?\s*\)\s*\?\?\s*document\.body/,
   );
 });
 

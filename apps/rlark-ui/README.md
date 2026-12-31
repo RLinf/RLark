@@ -61,7 +61,7 @@ The primary Cluster, Node, Job, Storage, and SSH Key lists support ascending and
 
 The `/admin` entry opens an administration dashboard with platform metrics, items requiring attention, common management actions, and recent resource activity.
 
-Admin task management reuses the business-platform list and detail views, but intentionally removes task creation and cloning. Administrators can stop active jobs, restart terminal or stopped jobs, and delete jobs. The Admin navigation also provides SSH public-key management for adding and revoking platform access keys.
+Admin task management reuses the business-platform list and detail views, but intentionally removes task creation and cloning. Administrators can stop active jobs, restart terminal or stopped jobs, and delete jobs. The admin SSH Keys page requires selecting a tenant before listing, adding or deleting its bastion registrations. See the [SSH Keys guide](../rlark/docs/user-guide/ssh-keys.md) for Worker connection commands and workload key rotation.
 
 Admin node management exposes Kubernetes scheduling state directly in the node list and detail view. Cordon prevents new workloads from being scheduled without interrupting running workloads; uncordon restores scheduling.
 

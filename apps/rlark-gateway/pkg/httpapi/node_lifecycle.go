@@ -315,7 +315,7 @@ func (g *Gateway) rlinfv1alpha1DeleteNode(c *gin.Context) {
 	}
 
 	// 删除资源时，先从持久化 Backend 删除（PG 或 Secret）。
-	if err := a.delete(ctx, namespace, name); err != nil {
+	if err := a.delete(ctx, namespace, name, metav1.DeleteOptions{}); err != nil {
 		respondKubeError(c, err.Error(), err)
 		return
 	}

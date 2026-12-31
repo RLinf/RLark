@@ -98,3 +98,13 @@ func TestExecutablePlanRoundTripPreservesBindingRevisionAndRuntimeUnits(t *testi
 		t.Fatalf("executable round trip=%#v", got)
 	}
 }
+
+func TestTaskIdentityTransportsTenantPlacement(t *testing.T) {
+	for _, tenantID := range []string{"", "default", "te-1234567890abcdef"} {
+		task := agentruntime.TaskIdentity{Logical: agentruntime.LogicalTaskID{Namespace: "cluster", Name: "task"}, TenantID: tenantID, ObjectUID: "uid", Generation: 2}
+		got, err := fromWireTaskIdentity(toWireTaskIdentity(task))
+		if err != nil || got != task {
+			t.Fatalf("round-trip tenant %q: got %+v, error %v", tenantID, got, err)
+		}
+	}
+}

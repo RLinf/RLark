@@ -52,6 +52,13 @@ spec:
             - --core-security
             - --core-archive
             - --storage-managed
+            {{- if and .Values.postgresql.enabled .Values.nodeAllocationDB }}
+            - --node-allocation-reader={{ .Values.nodeAllocationDB.user }}
+            {{- end }}
+            {{- with .Values.tenantNetwork }}
+            - --tenant-domain-writer={{ .database.user }}
+            - --tenant-domain-pool-cidr={{ .poolCIDR }}
+            {{- end }}
             {{- include "rlark-control-plane.managementArgs" . | nindent 12 }}
           env:
             {{- include "rlark-control-plane.commonEnvs" . | nindent 12 }}

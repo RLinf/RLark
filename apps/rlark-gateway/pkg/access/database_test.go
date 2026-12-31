@@ -26,8 +26,11 @@ func TestImportSecretCredentialsAndDatabaseProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(users) != 2 || users[0].ID != "admin" || users[1].ID != "user" {
+	if len(users) != 2 || users[0].ID != "u-admin" || users[1].ID != "u-user" {
 		t.Fatal("legacy identities changed")
+	}
+	if len(users[0].TenantIDs) != 0 || len(users[1].TenantIDs) != 1 || users[1].TenantIDs[0] != "default" {
+		t.Fatal("unexpected imported tenant assignments")
 	}
 	provider := NewDatabaseUserProvider(credentialFixture{users: users})
 	for username, password := range map[string]string{"admin": "admin-secret", "user": "user-secret"} {

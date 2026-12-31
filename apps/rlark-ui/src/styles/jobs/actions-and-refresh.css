@@ -18,7 +18,7 @@
 }
 
 .admin-job-actions .icon-button.danger:hover,
-.job-detail-actions .secondary-button.danger:hover {
+.job-detail-actions .danger:hover:not(:disabled) {
   border-color: rgba(220, 38, 38, 0.44);
   background: #fee2e2;
 }
@@ -47,6 +47,11 @@
 
 .job-detail-actions .secondary-button:disabled {
   opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.job-detail-actions[data-lifecycle-allowed="true"] .secondary-button:disabled,
+.job-detail-actions .job-detail-clone-button:disabled {
   cursor: wait;
 }
 

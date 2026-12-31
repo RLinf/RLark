@@ -1,3 +1,5 @@
+import { hasAuthSession } from "../api";
+import { workerSSHCommand, workerSSHAccess } from "../utils/sshKeys";
 import {
   Fragment,
   useCallback,
@@ -50,6 +52,7 @@ import {
   parseResourceQuantity,
 } from "../utils/nodes";
 import {
+  canOpenWorkerTerminal,
   buildNodeWorkloads,
   isActiveWorkerPhase,
 } from "../utils/nodeWorkloads";
@@ -78,8 +81,11 @@ import {
 import { pullProgressLabel } from "../utils/pullProgress";
 
 type NodeWorker = {
+  creatorID?: string;
   id: string;
   crName: string;
+  tenantID: string;
+  task?: CRDTask;
   name: string;
   job: string;
   role: string;
@@ -107,6 +113,7 @@ function formatRelativeTime(value: string | undefined, zh: boolean): string {
 }
 
 export function ClustersPage({
+  subjectID,
   copy: c,
   initialView,
   selectedNodeName,
@@ -114,6 +121,7 @@ export function ClustersPage({
   onTaskNavigate,
 }: {
   copy: Copy;
+  subjectID?: string;
   initialView?: "clusters" | "nodes";
   selectedNodeName?: string;
   onNavigate?: (name?: string) => void;
@@ -257,8 +265,60 @@ export function ClustersPage({
     );
   }
 
+  const selectedMatches = selectedNodeName
+    ? realNodes.filter((n) =>
+        selectedNodeName.includes("/")
+          ? `${n.metadata.namespace ?? ""}/${n.metadata.name}` ===
+            selectedNodeName
+          : n.metadata.name === selectedNodeName,
+      )
+    : [];
   const selectedNodeObj =
-    realNodes.find((n) => n.metadata.name === selectedNodeName) ?? null;
+    selectedMatches.length === 1 ? selectedMatches[0] : null;
+
+  if (selectedNodeName && !selectedNodeObj) {
+    return (
+      <div className="page-content resource-page node-detail-page">
+        <div className="section-heading">
+          <div>
+            <button
+              className="plain-button back-button"
+              onClick={() => onNavigate?.()}
+            >
+              ← {zh ? "返回节点列表" : "Back"}
+            </button>
+            <span className="eyebrow">
+              <Settings size={13} />
+              {zh ? "节点详情" : "Node Detail"}
+            </span>
+          </div>
+        </div>
+        <section className="panel node-properties-panel">
+          <h2>
+            {selectedMatches.length > 1
+              ? zh
+                ? "节点名称不唯一"
+                : "Ambiguous node name"
+              : zh
+                ? "节点不可用"
+                : "Node unavailable"}
+          </h2>
+          <p>
+            {zh
+              ? "请从节点列表选择带有明确集群范围的节点。"
+              : "Select a node with an explicit cluster scope from the list."}
+          </p>
+          <button
+            className="secondary-button"
+            disabled={refreshing}
+            onClick={() => void handleRefresh()}
+          >
+            {zh ? "刷新" : "Refresh"}
+          </button>
+        </section>
+      </div>
+    );
+  }
 
   if (selectedNodeName && selectedNodeObj) {
     return (
@@ -278,6 +338,7 @@ export function ClustersPage({
           </div>
         </div>
         <NodeDetailReal
+          subjectID={subjectID}
           node={selectedNodeObj}
           copy={c}
           onTaskNavigate={onTaskNavigate}
@@ -404,7 +465,9 @@ export function ClustersPage({
             initialQuery={initialQuery}
             onRefresh={handleRefresh}
             refreshing={refreshing}
-            onSelectNode={(name) => onNavigate?.(name)}
+            onSelectNode={(name, namespace) =>
+              onNavigate?.(`${namespace ?? ""}/${name}`)
+            }
           />
         </section>
       )}
@@ -587,6 +650,8 @@ export function ClusterDetailReal({
 }
 
 export function NodeDetailReal({
+  subjectID,
+  adminMode = false,
   node,
   copy: c,
   onTaskNavigate,
@@ -595,6 +660,8 @@ export function NodeDetailReal({
   node: CRDNode;
   copy: Copy;
   onTaskNavigate?: (name: string) => void;
+  subjectID?: string;
+  adminMode?: boolean;
   showConditions?: boolean;
 }) {
   const zh = c.nav.overview === "总览";
@@ -612,7 +679,10 @@ export function NodeDetailReal({
         podsApi.list(),
       ]);
       const tasks = new Map<string, CRDTask>(
-        taskItems.map((task) => [task.metadata?.name ?? "", task]),
+        taskItems.map((task) => [
+          `${task.metadata?.namespace}/${task.metadata?.name}`,
+          task,
+        ]),
       );
       const workers: NodeWorker[] = (podItems as Record<string, unknown>[])
         .filter(
@@ -626,18 +696,29 @@ export function NodeDetailReal({
         )
         .map(
           (pod: {
-            metadata?: { name?: string; namespace?: string };
+            metadata?: {
+              name?: string;
+              namespace?: string;
+              labels?: Record<string, string>;
+              annotations?: Record<string, string>;
+            };
             spec?: { taskName?: string; podName?: string; domain?: string };
             status?: { phase?: string; ip?: string };
           }) => {
-            const task = tasks.get(pod.spec?.taskName ?? "");
+            const task = tasks.get(
+              `${pod.metadata?.namespace}/${pod.spec?.taskName}`,
+            );
             // The Job name lives in an annotation because the label holds a
             // digest. A Pod whose Job name cannot be read is still a real
             // Worker on the Node, so keep the row and leave the column blank.
             const job = parentNameFromLabel(task?.metadata, "rlinf.io/job");
             return {
               id: `${pod.metadata?.namespace ?? ""}/${pod.metadata?.name ?? ""}`,
+              creatorID: pod.metadata?.annotations?.["rlark.io/created-by"],
               crName: pod.metadata?.name ?? "",
+              task,
+              tenantID:
+                pod.metadata?.labels?.["rlark.io/tenant-id"] || "default",
               name: pod.spec?.podName || pod.metadata?.name || "—",
               job: job || "—",
               role:
@@ -1222,6 +1303,8 @@ export function NodeDetailReal({
             </span>
           </div>
           <NodeWorkerTable
+            subjectID={subjectID}
+            adminMode={adminMode}
             workers={nodeWorkers}
             copy={c}
             onTaskNavigate={onTaskNavigate}
@@ -1303,10 +1386,14 @@ export function NodeDetailReal({
 }
 
 function NodeWorkerTable({
+  subjectID,
+  adminMode,
   workers,
   copy: c,
   onTaskNavigate,
 }: {
+  subjectID?: string;
+  adminMode: boolean;
   workers: NodeWorker[];
   copy: Copy;
   onTaskNavigate?: (name: string) => void;
@@ -1321,6 +1408,19 @@ function NodeWorkerTable({
   const tableRef = useRef<HTMLDivElement>(null);
   const dragState = useRef({ active: false, x: 0, scrollLeft: 0 });
   const [dragging, setDragging] = useState(false);
+  const [personal, setPersonal] =
+    useState<Awaited<ReturnType<typeof sshKeysApi.directory>>>();
+  useEffect(() => {
+    if (hasAuthSession("admin")) return;
+    const controller = new AbortController();
+    sshKeysApi
+      .directory(controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setPersonal(result);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
   const [sshConfig, setSSHConfig] = useState<{
     sshJumpHost?: string;
     sshJumpPort?: string;
@@ -1434,13 +1534,26 @@ function NodeWorkerTable({
         </thead>
         <tbody>
           {sortedWorkers.map((worker) => {
+            const terminalAllowed = canOpenWorkerTerminal(
+              worker,
+              subjectID,
+              adminMode,
+            );
             const requestText = requestTextFor(worker);
-            const sshJump = sshConfig.sshJumpHost
-              ? `${sshConfig.sshJumpHost}${sshConfig.sshJumpPort ? `:${sshConfig.sshJumpPort}` : ""}`
-              : "";
-            const sshCommand = sshJump
-              ? `ssh -J ${sshJump} root@${worker.name} -p 2222`
-              : "";
+            const access = workerSSHAccess(
+              worker.task,
+              personal?.tenantID === worker.tenantID ? personal.keys : [],
+            );
+            const sshCommand =
+              access?.ownerId &&
+              workerSSHCommand(
+                sshConfig.sshJumpHost,
+                sshConfig.sshJumpPort,
+                worker.tenantID,
+                worker.name,
+                access.ownerId,
+                access.port,
+              );
             const isExpanded = expanded === worker.id;
             return (
               <Fragment key={worker.id}>
@@ -1488,10 +1601,22 @@ function NodeWorkerTable({
                       </button>
                       <button
                         className="icon-button worker-terminal-icon"
-                        disabled={!worker.crName}
-                        title={zh ? "打开 WebTerminal" : "Open WebTerminal"}
+                        disabled={!terminalAllowed}
+                        title={
+                          terminalAllowed
+                            ? zh
+                              ? "打开 WebTerminal"
+                              : "Open WebTerminal"
+                            : !worker.crName
+                              ? zh
+                                ? "WebTerminal 不可用"
+                                : "WebTerminal unavailable"
+                              : zh
+                                ? "仅 Worker 创建者可打开 WebTerminal"
+                                : "Only the Worker creator can open WebTerminal"
+                        }
                         onClick={() => {
-                          if (!worker.crName) return;
+                          if (!terminalAllowed) return;
                           const params = new URLSearchParams({
                             job: worker.job,
                             worker: worker.crName,
@@ -1636,4 +1761,10 @@ function NodeWorkerTable({
     </div>
   );
 }
-import { nodesApi, podsApi, systemConfigApi, tasksApi } from "../backend";
+import {
+  nodesApi,
+  podsApi,
+  systemConfigApi,
+  tasksApi,
+  sshKeysApi,
+} from "../backend";

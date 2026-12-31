@@ -1,6 +1,16 @@
-import type { JobTag, JobType, PlacementMode, PodInfo } from "../data";
+import type { Job, JobTag, JobType, PlacementMode, PodInfo } from "../data";
 import type { RoleResource } from "../types";
 import type { CRDJob, CRDJobTask, CRDTask } from "../crdModels";
+import { PLACEMENT_DEVICE_ANNOTATION } from "./taskDevices.js";
+
+// A clone is a new grant. Never infer ownership from a mutable display name.
+export function jobForClone(source: Job, subjectID?: string): Job {
+  return {
+    ...source,
+    sshPublicKey:
+      subjectID && subjectID === source.creatorID ? source.sshPublicKey : "",
+  };
+}
 
 // 任务名称限制：1-64 个字符，支持中英文、数字、中划线（-）、下划线（_）和英文句号（.）
 export const JOB_DISPLAY_NAME_MAX_LENGTH = 64;
@@ -527,13 +537,6 @@ export function toVolumeName(mountPath: string): string {
   return name;
 }
 
-export function automaticNetworkDomain(domains: Array<{ name: string }>) {
-  return (
-    [...domains].sort((left, right) => left.name.localeCompare(right.name))[0]
-      ?.name ?? ""
-  );
-}
-
 // 调度方式只存在于向导表单里：无论选择「自动选择」还是「指定节点」，写出的
 // task.placement.nodeSelector 都是同一份 hostname 列表，CR 本身无法区分两者。
 // Job 的 task 模板没有自己的 annotations 字段，所以这里把角色到调度方式的映射
@@ -713,6 +716,15 @@ export function generateJobCRD(opts: {
                 : { replicas: res ? Number(res.replicas) : 1 },
           },
           template: {
+            ...(res?.placementDevice !== undefined
+              ? {
+                  metadata: {
+                    annotations: {
+                      [PLACEMENT_DEVICE_ANNOTATION]: res.placementDevice,
+                    },
+                  },
+                }
+              : {}),
             spec: {
               containers: [
                 {

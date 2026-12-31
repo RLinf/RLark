@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	api "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/resourcequery"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -24,8 +25,9 @@ var (
 // Scope is delegated only by verified privileged callers, never HTTP headers
 // supplied by an end user. Empty scopes deny access.
 type Scope struct {
-	All     bool     `json:"all,omitempty"`
-	Tenants []string `json:"tenants,omitempty"`
+	SharedNodes []string `json:"sharedNodes,omitempty"`
+	All         bool     `json:"all,omitempty"`
+	Tenants     []string `json:"tenants,omitempty"`
 }
 
 func (s Scope) Allows(id string) bool {
@@ -187,7 +189,20 @@ func ValidateQuery(q Query) error {
 	return nil
 }
 
-// RestoreRequest supplies the trusted caller's scope for synchronous Job restore.
+// DeleteJobRequest binds an explicit deletion to the latest snapshot approved by Gateway.
+type DeleteJobRequest struct {
+	Scope          Scope  `json:"scope"`
+	SourceUID      string `json:"sourceUID"`
+	SourceRevision string `json:"sourceRevision"`
+}
+
+// RestoreRequest binds a privileged caller's admission decision to the exact
+// version it read from the latest Job snapshot.
 type RestoreRequest struct {
-	Scope Scope `json:"scope"`
+	Scope          Scope  `json:"scope"`
+	SourceUID      string `json:"sourceUID"`
+	SourceRevision string `json:"sourceRevision"`
+	// ReplacementSpec is the complete spec admitted for an archived Job PUT.
+	// Other restore callers use the saved spec. Both paths create suspended.
+	ReplacementSpec *api.JobSpec `json:"replacementSpec,omitempty"`
 }

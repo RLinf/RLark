@@ -126,10 +126,12 @@ export interface Job {
    * digest and cannot be rebuilt in the browser.
    */
   uid: string;
+  resourceVersion?: string;
   displayName: string;
   type: JobType;
   phase: Phase;
   owner: string;
+  creatorID?: string;
   cluster: string;
   target: string;
   workers: number;
@@ -154,6 +156,7 @@ export interface Job {
   headerRole: string;
   headerWorker: string;
   sshAddress: string;
+  tenantID?: string;
   stopped?: boolean;
   domain?: string;
   tensorBoardDir?: string;
@@ -172,6 +175,7 @@ export interface Job {
     memory: string;
     gpu: string;
     devices: Array<{ name: string; quantity: string }>;
+    placementDevice?: string;
     image: string;
     prepareScript: string;
     env: Array<{ key: string; value: string }>;

@@ -42,6 +42,27 @@ const appSource = await readFile(
 );
 const { crdToJob } = await import("../dist/test/utils/crd.js");
 
+test("restoring a Job keeps its submission time separate from the current instance", () => {
+  const original = "2026-12-01T08:00:00Z";
+  const restored = "2026-12-24T08:00:00Z";
+  const crd = {
+    metadata: { name: "saved", creationTimestamp: original },
+    spec: { tasks: [] },
+  };
+  assert.equal(crdToJob(crd).submittedAt, original);
+
+  const job = crdToJob({
+    ...crd,
+    metadata: {
+      ...crd.metadata,
+      creationTimestamp: restored,
+      annotations: { "rlark.io/original-created-at": original },
+    },
+  });
+  assert.equal(job.submittedAt, original);
+  assert.equal(job.startedAt, restored);
+});
+
 test("cloning uses the user-facing task role instead of the resource name", () => {
   const job = crdToJob({
     apiVersion: "rlinf.io/v1alpha1",
@@ -114,6 +135,25 @@ test("job icon actions provide visible hover hints", () => {
     /data-tooltip=\{zh \? "更多操作" : "More actions"\}/,
   );
   assert.match(jobsSource, /onRestart=\{\(\) => setRestartTarget\(job\)\}/);
+});
+
+test("job detail distinguishes denied actions from temporarily busy buttons", () => {
+  assert.match(
+    jobsSource,
+    /className="job-detail-actions"\s+data-lifecycle-allowed=\{lifecycleActions\.allowed\}/,
+  );
+  assert.match(
+    jobsStyles,
+    /\.job-detail-actions \.secondary-button:disabled\s*\{[^}]*cursor: not-allowed;/,
+  );
+  assert.match(
+    jobsStyles,
+    /\.job-detail-actions\[data-lifecycle-allowed="true"\] \.secondary-button:disabled,\s*\.job-detail-actions \.job-detail-clone-button:disabled\s*\{[^}]*cursor: wait;/,
+  );
+  assert.match(
+    jobsStyles,
+    /\.job-detail-actions \.danger:hover:not\(:disabled\)/,
+  );
 });
 
 test("job lifecycle actions use the shared in-app confirmation dialog", () => {
@@ -394,8 +434,11 @@ test("job submission reports success and opens the saved job detail", () => {
     createJobSource,
     /onSuccess: \(message: string, jobName: string\) => void/,
   );
-  assert.match(createJobSource, /const savedJob = isEdit/);
-  assert.match(createJobSource, /jobsApi\.replace/);
+  assert.match(createJobSource, /const savedJob = editTarget/);
+  assert.match(
+    createJobSource,
+    /jobsApi\.replaceEdited\(editTarget, requestBody, keyHeaders\)/,
+  );
   assert.match(createJobSource, /jobsApi\.create/);
   assert.match(createJobSource, /savedJob\.metadata\?\.name/);
   assert.match(createJobSource, /\? "任务提交成功"/);
@@ -406,6 +449,19 @@ test("job submission reports success and opens the saved job detail", () => {
     /className="job-action-notice app-job-submit-notice"/,
   );
   assert.match(appSource, /role="status"/);
+});
+
+test("Job edit refresh previews the identity and requires confirmation separate from saving", () => {
+  const refresh = createJobSource.slice(createJobSource.indexOf("const refreshEditTarget ="), createJobSource.indexOf("const handleSubmit ="));
+  assert.match(refresh, /await jobsApi\.refreshEditTarget\(editTarget\)/);
+  assert.doesNotMatch(refresh, /setEditTarget\(|handleSubmit\(|replaceEdited\(/);
+  assert.match(createJobSource, /if \(editTarget\) setEditRecovery\(\{\}\)/);
+  assert.match(createJobSource, /onClick=\{refreshEditTarget\}/);
+  assert.match(createJobSource, /if \(editRecovery\?\.refreshing \|\| editRecovery\?\.candidate\) return/);
+  const bindings = [...createJobSource.matchAll(/setEditTarget\(/g)];
+  assert.equal(bindings.length, 1);
+  assert.match(createJobSource, /onClick=\{\(\) => \{\s*setEditTarget\(candidate\);\s*setEditRecovery\(null\);\s*setError\(""\);\s*\}\}/);
+  assert.match(createJobSource, /onClick=\{\(\) => setEditRecovery\(\{\}\)\}/);
 });
 
 test("job and worker refresh actions show progress", () => {
@@ -464,7 +520,7 @@ test("stopping jobs disable conflicting lifecycle actions", () => {
   );
   assert.match(
     jobsSource,
-    /disabled=\{pending \|\| isDeleting \|\| isStopping\}/,
+    /disabled=\{!allowed \|\| pending \|\| isDeleting \|\| isStopping\}/,
   );
   assert.match(
     jobsSource,
@@ -497,10 +553,8 @@ test("worker details show cluster and link node names", () => {
   assert.match(jobsSource, /function WorkerNodeLink/);
   assert.match(jobsSource, /onClick=\{\(\) => onSelectNode\(node\)\}/);
   assert.match(jobsStyles, /\.worker-chip-link/);
-  assert.match(
-    clustersSource,
-    /realNodes\.find\(\(n\) => n\.metadata\.name === selectedNodeName\)/,
-  );
+  assert.match(clustersSource, /const selectedMatches = selectedNodeName/);
+  assert.match(clustersSource, /n\.metadata\.name === selectedNodeName/);
 });
 
 test("cloning a job restores the persisted placement mode before guessing", () => {

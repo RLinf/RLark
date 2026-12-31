@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,6 +117,9 @@ func (q *slsQuerier) buildQuery(query Query) string {
 		escaped := strings.ReplaceAll(v, `"`, `\"`)
 		// Add "content." prefix for JSON nested fields in SLS
 		parts = append(parts, fmt.Sprintf(`content.%s:"%s"`, k, escaped))
+	}
+	if query.Text != "" {
+		parts = append(parts, strconv.Quote(query.Text))
 	}
 	raw := strings.TrimSpace(query.Raw)
 	if raw != "" {

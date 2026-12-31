@@ -4,4 +4,6 @@
 
 权威版本为英文版 [README.md](./README.md)，中文版仅为范围概要，不单独定义契约。
 
+Pod alias 如何写进 `/etc/hosts`、NodeServer 的 `get_hosts` 与 `watch_hosts` 契约、sidecar 的受管区段与降级行为，见英文版 [Key mechanisms](./README.md#key-mechanisms)。
+
 NodeServer 的 socket 发布、连接建立与关闭边界见 [NodeServer 文档](nodeserver/README.zh-CN.md)。

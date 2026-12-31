@@ -21,12 +21,30 @@ gateway-db:
   user: rlark_gateway
   password: REPLACE_GATEWAY_RUNTIME_PASSWORD
   ssl-mode: disable
+# Reserve non-overlapping IPv4 prefixes for the platform and tenant /24 networks.
+tenant-network:
+  platform-cidr: 10.240.0.0/24
+  pool-cidr: 10.241.0.0/16
+  database:
+    host: postgresql
+    port: 5432
+    database: rlark_gateway
+    user: rlark_domain_writer
+    password: REPLACE_DOMAIN_WRITER_PASSWORD
+    ssl-mode: disable
 db-migration:
   host: postgresql
   port: 5432
   database: rlark_core
   user: rlark_core_migration
   password: REPLACE_CORE_MIGRATION_PASSWORD
+  ssl-mode: disable
+node-allocation-db:
+  host: postgresql
+  port: 5432
+  database: rlark_gateway
+  user: rlark_node_reader
+  password: REPLACE_NODE_READER_PASSWORD
   ssl-mode: disable
 gateway-db-migration:
   host: postgresql

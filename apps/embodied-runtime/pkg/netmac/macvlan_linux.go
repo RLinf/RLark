@@ -121,7 +121,10 @@ func (m *MACVLAN) configure() error {
 		return fmt.Errorf("configure macvlan %s: %w", m.Name, err)
 	}
 	defer cleanup()
+	return m.configureLink(h)
+}
 
+func (m *MACVLAN) configureLink(h *netlink.Handle) error {
 	link, err := h.LinkByName(m.Name)
 	if err != nil {
 		return fmt.Errorf("configure macvlan %s: not found in netns(pid=%d): %w", m.Name, m.PID, err)

@@ -4,7 +4,13 @@
 
 ## Scope
 
-本目录是内置的 Addon 目录。每个 addon 是一个子目录，包含一个 `addon.yaml` 元数据文件和一个存放 Go 模板 YAML 文件的 `manifests/` 目录。`pkg/addons/catalog.go` 通过 `//go:embed` 发现并注册每个 `catalog/*/addon.yaml`；新增 addon 不需要修改任何 Go 代码。
+多数 Addon 继续在 `manifests/` 中维护 Go 模板 YAML。复用 Helm chart 的 Addon 在 `addon.yaml` 中声明 `renderer` 和参数到 values 的映射，直接使用 chart 的 `values.yaml` 默认配置。共用的 `pkg/addons/helm.go` 负责解析、合并、schema 校验和离线渲染，无需为每个 Addon 编写 Go 适配器；不执行 Helm 命令、不创建 release、不下载 chart。
+
+Embodied Runtime 选择 `apps/embodied-runtime/charts/embodied-runtime` 中唯一的 chart。`apps/embodied-runtime/charts` 是仅依赖标准库的独立 Go 资源模块，`all:` embed 包含 `_helpers.tpl`。目录不再维护第二份 values 文件；model、镜像、控制器开关和资源名称直接采用 chart 默认值，用户通过独立参数或高级 Chart values 提供覆盖配置。设备专属行为留在 chart 中：将节点级 `robots`/`macvlans` 简写归一化到 `ros`，根据宿主 macvlan 推导插件 hostPID，且只有 `webhook.enabled` 同时为 true 时才渲染 webhook。
+
+Agent 只消费渲染后的 YAML，不根据具体 Addon 名称或 renderer 分支处理。它注入归属标签、apply 资源、检查普通工作负载 readiness，并用卸载时同一套清理逻辑删除不再需要的资源。每次 reconcile 都通过 Server-Side Apply 提交期望 YAML，固定 field manager 为 `rlark-addon`，不启用 force。只提交期望 YAML 字段，模板不声明 Service 分配值和证书数据等运行时字段；API Server 按资源 schema 合并，不维护 Kind/字段保留白名单。归属标签和 ResourceVersion 前置条件保护更新，并发创建冲突不会被接管。只通过 Kubernetes 迁移工具转移 `rlark-addon` 自身记录的 Update 归属，不迁移无关 manager。旧版或外部 manager 所有的字段发生值冲突时明确报错，需要显式解决，不静默覆盖。本地写入前，Agent 将渲染后的 GVK 持久化到 Addon annotation `rlark.io/addon-resource-kinds`，并保留历次 chart 使用过的类型。清理按记录的 GVK 查询 unstructured 资源，用 Addon 名称和 UID 筛选；chart 新增 Kind 无需增加 Go 清理注册。记录缺失或为空时跳过删除，不推断历史类型，也不使用固定列表兜底。命名空间作用域由 API discovery 获取，不维护 Kind 白名单。新 API 须已安装且可发现；普通 readiness 仍检查 Deployment、DaemonSet、StatefulSet，不解释任意自定义资源的 status。
+
+模板和 chart 默认值的变化通过共用 renderer 生效，不新增 Go 适配器。用户参数覆盖 chart 默认值；内置 Embodied Runtime 条目仅声明四个 UI 开关默认值（false），其他默认值仍来自 chart；values 路径变化或增加 UI 输入项时需要同步目录 YAML 映射。Chart 更新需要重新构建 Agent；Gateway 也内嵌该目录用于参数发现。其他 Addon 保持原有元数据加 manifests 的注册路径。
 
 ## Package map
 
@@ -30,6 +36,7 @@ catalog/
 | `description` | 功能描述 |
 | `icon` | 供 UI 使用的图标标识（例如 `database`/`cpu`/`monitor`/`package`） |
 | `parameters` | 可选的可配置参数列表 |
+| `renderer` | 可选的 Helm 渲染配置；Go 模板 manifests 不声明此字段 |
 
 ### parameter fields
 
@@ -38,10 +45,37 @@ catalog/
 | `name` | 参数键，在模板中通过 `.Values.<name>` 引用 |
 | `displayName` | 在 UI 中展示的名称 |
 | `description` | 参数描述 |
-| `type` | `string` \| `text` \| `enum` \| `bool` \| `int` |
+| `type` | UI 输入类型：`string` \| `text` \| `enum` \| `bool` \| `int` |
 | `default` | 默认值 |
 | `options` | `enum` 类型允许的取值 |
 | `required` | 参数是否必填 |
+| `valueType` | Helm 解析类型：`string`（默认）、`int`、`bool`、`yaml`（单文档）或 `selector`（`label=value`） |
+| `valuesPaths` | 参数写入的 Helm values 路径，每个参数可对应多个路径；renderer 的 `valuesParameter` 除外 |
+
+### Helm renderer
+
+```yaml
+renderer:
+  type: helm
+  chart: embodied-runtime
+  releaseName: embodied-runtime
+  namespacePath: namespace
+  valuesParameter: chartValues
+parameters:
+  - name: image
+    type: string
+    valueType: string
+    valuesPaths: [devicePlugin.image, webhook.devinitImage]
+    required: false
+  - name: chartValues
+    type: text
+    valueType: yaml
+    required: false
+```
+
+`chart` 选择 `helm.go` 中已注册的资源。`releaseName` 可选，默认使用 Addon CR 名称；`namespacePath` 可选，将渲染命名空间写入 chart values。`valuesParameter` 可选，指定在独立参数之前合并的原生 values YAML 参数。这些渲染和映射字段仅内部使用，不改变 UI 元数据接口。
+
+生效优先级为 chart 默认值、高级 Chart values、独立参数值（未提供时用参数默认值）、`namespacePath`。高级 values 须为单文档 YAML map；map 递归合并，列表整体替换，显式 null 按 Helm 语义处理。Embodied Runtime 不声明其他参数默认值。ROS、Camera、ROS2、Webhook 的可选开关用 enum 展示，仅提供 true 和 false，默认 false，覆盖高级 values 中对应的 enabled 字段。Chart 默认关闭控制器，镜像和设备配置仅在对应控制器启用时生效；Webhook 还须同时配置宿主 macvlan。可选参数为空时保留结构化默认值。路径支持 map 层级和已存在的列表项，例如 `devicePlugin.tolerations.0.key`；列表项须已存在于 chart 默认值或高级 values 中。业务字段形状由 chart 的 `values.schema.json` 校验，原生配置和兼容转换留在 chart/目录中，不放入共用解析器或 Agent。
 
 ### Template variables
 
@@ -72,7 +106,7 @@ catalog/
 
 1. 在 `catalog/` 下创建以 addon 命名的新目录。
 2. 编写 `addon.yaml`。
-3. 在 `manifests/` 下编写 Go 模板 YAML 文件。
+3. 在 `manifests/` 下编写 Go 模板 YAML 文件，或声明 `renderer` 和参数映射。新 chart 只需在 `helm.go` 中注册一次资源；后续目录条目可以复用该注册，不新增 Go 适配器。
 4. 重新构建；该 addon 会被自动发现。
 
 在 `apps/rlark` 下执行验证：

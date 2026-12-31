@@ -199,7 +199,7 @@ button {
   padding: 18px 12px 7px;
 }
 
-.sidebar nav button,
+.sidebar nav :is(button, a),
 .sidebar-bottom > button {
   width: 100%;
   border: 0;
@@ -219,17 +219,17 @@ button {
   white-space: nowrap;
 }
 
-.sidebar nav button:hover {
+.sidebar nav :is(button, a):hover {
   background: #f3f6fb;
   color: #1f2530;
 }
 
-.sidebar nav button.active {
+.sidebar nav :is(button, a).active {
   color: var(--blue);
   background: #f3eefe;
 }
 
-.sidebar nav button.active::before {
+.sidebar nav :is(button, a).active::before {
   content: "";
   position: absolute;
   left: -16px;
@@ -259,13 +259,14 @@ button {
   padding-left: 16px;
 }
 
-.nav-children button {
+.nav-children :is(button, a) {
+  text-decoration: none;
   height: 38px;
   font-size: 12px;
   font-weight: 550;
 }
 
-.nav-children button.active::before {
+.nav-children :is(button, a).active::before {
   height: 22px;
 }
 

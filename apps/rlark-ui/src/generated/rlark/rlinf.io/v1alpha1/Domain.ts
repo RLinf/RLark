@@ -39,6 +39,10 @@ export interface IDomain {
      */
     "disabledClusterIDs"?: Array<string>;
     /**
+     * ID is the stable network identifier. On canonical objects it is also the Kubernetes lookup key.
+     */
+    "id"?: string;
+    /**
      * SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
      * It must be configured together with SSHCAKey. When both are absent, the
      * Server's shared client CA is used. Invalid dedicated configuration denies

@@ -19,6 +19,8 @@ Plan, including Environment requirements with exact mutation targets, workload
 units, process declarations, and subsequent observations. Task-local material
 such as SSH authorized public keys is not part of this protocol.
 
+Task identity carries the stable tenant ID from the Host in addition to the logical management name, object UID and generation. Placement-aware implementations require this ID. An absent field from an older peer represents unspecified tenant identity.
+
 The current negotiated protocol is major version 2. It requires complete Plan
 transport and is intentionally incompatible with the earlier object-only Plan
 shape.

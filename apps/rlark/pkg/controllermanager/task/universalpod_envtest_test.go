@@ -44,7 +44,12 @@ func TestUniversalPodControlAgainstAPIServer(t *testing.T) {
 	}
 	node.UID = ""
 	node.OwnerReferences[0].UID = cluster.UID
+	nodeStatus := node.Status
 	if err := c.Create(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	node.Status = nodeStatus
+	if err := c.Status().Update(ctx, node); err != nil {
 		t.Fatal(err)
 	}
 	task.UID = ""
@@ -162,7 +167,12 @@ func TestUniversalPodManagerWatches(t *testing.T) {
 	}
 	node.UID = ""
 	node.OwnerReferences[0].UID = cluster.UID
+	nodeStatus := node.Status
 	if err := c.Create(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	node.Status = nodeStatus
+	if err := c.Status().Update(ctx, node); err != nil {
 		t.Fatal(err)
 	}
 	task.UID = ""

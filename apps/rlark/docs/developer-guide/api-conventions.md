@@ -613,79 +613,73 @@ Tenant and creator identity live in `metadata`, not in `spec`:
 - Tenant: label `rlark.io/tenant-id`. An object without the label is logically
   tenant `default`, which preserves objects created before tenant metadata
   existed.
-- Owner: annotation `rlark.io/created-by`.
+- Owner: annotation `rlark.io/created-by`, carrying the stable subject ID.
+- The `rlark.io/created-by-username` annotation records the username at creation.
+  Readers can use it as a display fallback. A name may change or be reassigned,
+  so authorization relies on the stable subject ID.
 
-Both values are assigned server-side from the authenticated identity and
+All three values are assigned server-side from the authenticated identity and
 overwrite anything the client sent; a forged label or annotation in a create
-request is discarded. Derived resources inherit tenant and owner identity from
-their parent. Client-side filtering is never a tenancy boundary — every entry
-point enforces it server-side.
+request is discarded. On an update the identity metadata is realigned from the
+stored object rather than taken from the body, so a client cannot move an object
+between tenants by patching a label, and the `created-by` annotations are
+protected from being overwritten. Derived resources inherit tenant and owner
+identity from their parent. Client-side filtering is never a tenancy boundary —
+every entry point enforces it server-side.
 
-See [Users and Tenants](tenancy.md) for the tenant-to-namespace resolution
-model.
+See [Users, tenants, and workload namespaces](tenancy.md) for the data model,
+the ID conventions, and the tenant-to-namespace resolution model.
 
 ### 5.1 Tenant scope enforcement
 
-The tenant scope of a request is resolved from the authenticated subject on
-every request rather than read from the token, so that a membership change takes
-effect immediately instead of when the token expires. A caller with the `admin`
-role is unrestricted; a caller with no tenant assignment is refused with 403
-`FORBIDDEN` instead of falling back to the `default` tenant.
+With the Gateway application database configured, `X-RLark-Tenant` selects a
+workspace. Without a header, the Gateway resolves the user's preferred or
+fallback tenant. The selected tenant's role grants capabilities for resources
+in that tenant. A platform administrator can read across tenants without a
+selection. Its `resource.write` capability covers infrastructure operations such
+as managing StorageClass declarations for a selected active tenant. Tenant
+workload mutations require `workload.write`; Job start, the Pod terminal,
+and the Task TensorBoard proxy require `resource.execute`. Both capabilities
+are granted only to tenant roles with the corresponding permissions. Selecting
+a tenant never gives the platform operator a membership or either capability.
 
-Workflow, Job, Task and Pod are tenant scoped. Pod is included although the
-Gateway never stamps it: the agent derives the Pod from a Task and the Pod
-inherits that identity, so reading or patching one must respect the same
-boundary. Node, Domain and Cluster are infrastructure objects that never carry
-tenant identity, so they stay outside the scope: Node and Domain writes are
-already restricted to administrators, and the Gateway does not expose Cluster
-writes at all.
+Workflow, Job, Task and Pod reads use stored ownership. Node and Domain list
+and detail views also include resources shared with the selected tenant by
+an unexpired usage binding. Snapshot queries require `resource.read` and use
+server-derived scope, including shared Nodes on the archive path. The tenant
+directory returns records for which the caller holds an active membership with
+`tenant.read`, including suspended workspaces. Platform administrators can
+query the full directory.
 
-Enforcement applies to every entry point, including create, list, get, update,
-patch, delete, the Job start endpoint, Job tag and log endpoints, Pod events,
-the Pod terminal and the TensorBoard proxy. A request that names an existing
-object carries no tenant identity of its own, so its ownership is decided from
-the stored object; an archived Job keeps the tenant label of the snapshot it is
-restored from, so a restore never moves an object between tenants. A create
-takes the first tenant of the scope unless the body names one the scope already
-allows. The Job tag vocabulary endpoint is scoped as well, so a tag key or value
-that only exists in another tenant never appears in the vocabulary.
-
-The failure modes are deliberately different:
+Creation stamps the selected tenant and the authenticated creator. Updates and
+merge patches preserve that identity, including when a metadata map is removed.
+Mutations of an existing workload use the UID and resource version observed
+during authorization. Job start, Pod terminal, and TensorBoard check the owner
+of the actual target before executing or forwarding the request.
 
 | Situation | Response |
 | --- | --- |
-| `?tenant=` names a tenant outside the scope | 403 `FORBIDDEN` |
-| A create body labels an object with a tenant outside the scope | 403 `FORBIDDEN` |
-| A named object belongs to another tenant | 404 `RESOURCE_NOT_FOUND` |
-| The caller has no tenant assignment | 403 `FORBIDDEN` |
+| Malformed tenant ID during header resolution | 400 `INVALID_ARGUMENT` |
+| Configured tenant store unavailable during resolution | 503 `SERVICE_UNAVAILABLE` |
+| Out-of-scope `?tenant=` or create-body tenant | 403 `FORBIDDEN` |
+| Named resource outside the permitted read or action scope | 404 `RESOURCE_NOT_FOUND` |
+| User has no usable tenant membership | 403 `TENANT_REQUIRED` |
+| Otherwise authorized workload mutation or execution in a suspended tenant | 403 `TENANT_SUSPENDED` |
+| Platform administrator attempts a workload mutation or execution, with or without a tenant selection | 403 `FORBIDDEN` |
 
-An out-of-scope filter is refused rather than narrowed so that a client can tell
-a refused filter apart from a filter that matched nothing. A named object is
-reported as missing rather than forbidden, because 403 would confirm that the
-name exists in a tenant the caller cannot see.
+In MVP mode, the sign-in tenant also constrains member requests. Conflicting header, path and terminal selections return 404. See [Current-tenant resolution](tenancy.md#current-tenant-resolution).
 
-`tenant` carries an authorization assertion, which is why it is absent from the
-parameter table in [6.3](#63-filtering-and-sorting): an out-of-scope value is
-refused instead of narrowing the result set. An in-scope value is accepted, and
-on a database-backed list it additionally narrows the result to that tenant the
-same way any other first-class filter does. An `admin` caller is unrestricted by
-scope, so no value is ever refused, but an admin request that names a tenant on
-a database-backed list is still narrowed to it. Management-API-backed lists do
-not consume `tenant` as a filter today, so there an in-scope value leaves the
-result set unchanged.
+When updating a membership, supply the last observed revision in `If-Match`. On 409, reload the membership before retrying. In MVP mode, `last_admin` protects the last active administrator. In full API mode, `last_owner` protects the last active Owner.
 
-For persistence-backed lists the scope becomes a label selector, so `total` and
-`hasMore` describe the rows the caller may see, and every persistence backend
-must report the same visible set — including the "label absent means `default`"
-rule, which a label selector cannot express on its own. For
-management-API-backed lists the scope is applied after the page is fetched, so
-the reported paging window no longer describes the returned set — the same
-caveat as the `tagSelector` filter and any other filter applied after the server
-window.
+The archive applies scope before computing counts and pagination. Management API
+list filtering occurs after fetching a page, so the continuation token describes
+the backend window. An authorized `?tenant=` may narrow a persistence-backed
+list. Management API lists use that parameter for scope validation.
 
-The Gateway is the enforcement point. Credentials that reach the management API
-directly are not covered; an admission webhook that protects tenant and owner
-metadata against direct Kubernetes writes is not implemented yet.
+This boundary covers Gateway requests. Direct Kubernetes credentials retain
+their Kubernetes privileges. There is no admission webhook for direct writes
+to the tenant and creator metadata. Deployments without a Gateway application
+database use provider-based, single-tenant access. Workload mutations and execution still require a tenant user account in this mode.
 
 ## 6. REST contract
 

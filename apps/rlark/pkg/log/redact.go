@@ -40,6 +40,7 @@ var sensitiveKeySuffixes = []string{
 	"credential",
 	"credentials",
 	"authorization",
+	"secwebsocketprotocol",
 	"cookie",
 }
 

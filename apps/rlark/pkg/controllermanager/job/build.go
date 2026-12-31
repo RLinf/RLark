@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,14 +32,14 @@ func nodeMatchesSelector(node *rlarkv1alpha1.Node, selector map[string]string) b
 }
 
 func (r *Reconciler) resolveTaskNamespace(ctx context.Context, t *rlarkv1alpha1.JobTaskTemplate) (string, error) {
-	nodes, err := r.taskCandidates(ctx, t, "")
+	nodes, err := r.taskCandidates(ctx, t, "", nil)
 	if err != nil {
 		return "", err
 	}
 	return nodes[0].Namespace, nil
 }
 
-func (r *Reconciler) taskCandidates(ctx context.Context, t *rlarkv1alpha1.JobTaskTemplate, tenantID string) ([]rlarkv1alpha1.Node, error) {
+func (r *Reconciler) taskCandidates(ctx context.Context, t *rlarkv1alpha1.JobTaskTemplate, tenantID string, grants NodeGrants) ([]rlarkv1alpha1.Node, error) {
 	if err := nodemetadata.ValidateSelector(t.Placement.NodeSelector); err != nil {
 		return nil, err
 	}
@@ -55,9 +56,16 @@ func (r *Reconciler) taskCandidates(ctx context.Context, t *rlarkv1alpha1.JobTas
 	// labels, so Kubernetes LabelSelector cannot find data-plane labels or
 	// managed annotations such as gpu-model or rlark.io/node-category-*.
 	selector := t.Placement.NodeSelector
+	nameCount := make(map[string]int, len(nodeList.Items))
+	for i := range nodeList.Items {
+		nameCount[nodeList.Items[i].Name]++
+	}
 	filtered := make([]rlarkv1alpha1.Node, 0, len(nodeList.Items))
 	for i := range nodeList.Items {
-		if tenantID != "" && tenant.IDOf(&nodeList.Items[i]) != tenantID {
+		if nodeplacement.IsUniversalPod(t) && tenant.IDOf(&nodeList.Items[i]) != tenantID {
+			continue
+		}
+		if tenantID != "" && !grants.allows(tenantID, &nodeList.Items[i], nameCount[nodeList.Items[i].Name]) {
 			continue
 		}
 		matched, err := nodemetadata.MatchesSelector(&nodeList.Items[i], selector)
@@ -85,7 +93,7 @@ func (r *Reconciler) taskCandidates(ctx context.Context, t *rlarkv1alpha1.JobTas
 
 	eligible := nodeList.Items[:0]
 	for _, node := range nodeList.Items {
-		if !nodeReadyForScheduling(node.Status.Conditions) || !nodeSupportsTask(node, t) {
+		if !nodeplacement.IsUniversalPod(t) && (!nodeReadyForScheduling(node.Status.Conditions) || !nodeSupportsTask(node, t)) {
 			continue
 		}
 		clusters := clustersByNamespace[node.Namespace]
@@ -93,11 +101,17 @@ func (r *Reconciler) taskCandidates(ctx context.Context, t *rlarkv1alpha1.JobTas
 			continue
 		}
 		cluster := clusters[0]
-		if err := nodemetadata.ValidateKubernetesScope(&node, &cluster); err != nil {
-			continue
-		}
-		if !nodeplacement.ClusterAcceptsWorkloads(&cluster) {
-			continue
+		if nodeplacement.IsUniversalPod(t) {
+			if nodeplacement.UniversalPodEligible(&node, &cluster, time.Now()) != nil {
+				continue
+			}
+		} else {
+			if err := nodemetadata.ValidateKubernetesScope(&node, &cluster); err != nil {
+				continue
+			}
+			if !nodeplacement.ClusterAcceptsWorkloads(&cluster) {
+				continue
+			}
 		}
 		if t.Workload.Template != nil {
 			matched, err := nodeplacement.MatchesPod(nodeplacement.ObservedNative(&node), &t.Workload.Template.Spec)
@@ -123,15 +137,15 @@ func (r *Reconciler) taskCandidates(ctx context.Context, t *rlarkv1alpha1.JobTas
 	return eligible, nil
 }
 
-func (r *Reconciler) compileTaskPlacement(ctx context.Context, job *rlarkv1alpha1.Job, t rlarkv1alpha1.JobTaskTemplate, namespace string) (rlarkv1alpha1.JobTaskTemplate, error) {
-	nodes, err := r.taskCandidates(ctx, &t, tenant.IDOf(job))
+func (r *Reconciler) compileTaskPlacement(ctx context.Context, job *rlarkv1alpha1.Job, t rlarkv1alpha1.JobTaskTemplate, namespace string, grants NodeGrants) (rlarkv1alpha1.JobTaskTemplate, error) {
+	nodes, err := r.taskCandidates(ctx, &t, tenant.IDOf(job), grants)
 	if err != nil {
 		return t, err
 	}
 	names := []string{}
 	for _, node := range nodes {
 		if node.Namespace == namespace {
-			if node.Status.KubernetesNodeUID == "" {
+			if !nodeplacement.IsUniversalPod(&t) && node.Status.KubernetesNodeUID == "" {
 				return t, fmt.Errorf("node %s/%s has no observed native UID", node.Namespace, node.Name)
 			}
 			names = append(names, node.Name)
@@ -141,6 +155,13 @@ func (r *Reconciler) compileTaskPlacement(ctx context.Context, job *rlarkv1alpha
 		return t, fmt.Errorf("task %q has no native Pod template", t.Name)
 	}
 	t.TaskSpec = *t.TaskSpec.DeepCopy()
+	if nodeplacement.IsUniversalPod(&t) {
+		name, err := nodeplacement.SelectDockerNode(t.Name, namespace, nodes)
+		if err != nil {
+			return t, err
+		}
+		t.Workload.Template.Spec.NodeName = name
+	}
 	if err := nodeplacement.RestrictNames(&t.Workload.Template.Spec, names); err != nil {
 		return t, err
 	}
@@ -193,9 +214,15 @@ func buildTask(
 	// template may carry stale entries (for example when a Job is cloned or
 	// restored), so never copy them into a new Task.
 	taskSpec.DrainRequests = nil
-	setNetworkEnvironment(&taskSpec, job.Spec.Domain)
-	setSSHEnvironment(&taskSpec, job.Spec.SSHPublicKey)
-	setRayExecution(&taskSpec, job, t)
+	if !nodeplacement.IsUniversalPod(&t) {
+		network := job.Spec.DomainID
+		if network == "" {
+			network = job.Spec.Domain
+		}
+		setNetworkEnvironment(&taskSpec, network)
+		setSSHEnvironment(&taskSpec, job.Spec.SSHPublicKey)
+		setRayExecution(&taskSpec, job, t)
+	}
 	taskSpec.Tags = make([]rlarkv1alpha1.JobTag, len(job.Spec.Tags))
 	for i, tag := range job.Spec.Tags {
 		taskSpec.Tags[i] = rlarkv1alpha1.JobTag{
@@ -305,6 +332,13 @@ func syncTaskStatusSnapshot(job *rlarkv1alpha1.Job) bool {
 }
 
 func buildRayAnnotations(job *rlarkv1alpha1.Job, t rlarkv1alpha1.JobTaskTemplate) map[string]string {
+	if nodeplacement.IsUniversalPod(&t) {
+		annotations := map[string]string{}
+		if operation := job.Annotations[RestartedAtAnnotation]; operation != "" {
+			annotations[RestartedAtAnnotation] = operation
+		}
+		return annotations
+	}
 	annotations := map[string]string{
 		rlarkv1alpha1.RayTotalNodesAnnotation:    strconv.Itoa(totalNodeCount(job.Spec.Tasks)),
 		rlarkv1alpha1.RayNodeRankStartAnnotation: strconv.Itoa(rankStartForTask(job, t.Name)),

@@ -10,15 +10,16 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
+
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/client-go/kubernetes"
+
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/yaml"
 
@@ -60,13 +61,15 @@ type storedImageRegistryCredential struct {
 }
 
 type imageRegistryItem struct {
-	ID               string           `json:"id"`
-	Name             string           `json:"name"`
-	Registry         string           `json:"registry"`
-	Username         string           `json:"username"`
-	ClusterSelection clusterSelection `json:"clusterSelection"`
-	TenantID         string           `json:"tenantID"`
-	CreatedBy        string           `json:"createdBy,omitempty"`
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	Registry          string           `json:"registry"`
+	Username          string           `json:"username"`
+	ClusterSelection  clusterSelection `json:"clusterSelection"`
+	TenantID          string           `json:"tenantID"`
+	CreatedBy         string           `json:"createdBy,omitempty"`
+	CreatedByUsername string           `json:"createdByUsername,omitempty"`
+	CreatedAt         string           `json:"createdAt,omitempty"`
 }
 
 type createImageRegistryRequest struct {
@@ -166,7 +169,11 @@ func buildDockerConfigJSON(registry, username, password string) ([]byte, error) 
 	return json.Marshal(dockerConfig)
 }
 
-func buildImageRegistryReplicationSecret(namespace, id string, credential storedImageRegistryCredential) (*corev1.Secret, error) {
+func buildImageRegistryReplicationSecret(namespace, id, tenantID string, credential storedImageRegistryCredential, targets clusterSelection) (*corev1.Secret, error) {
+	workloadNamespace, err := tenant.WorkloadNamespace(tenantID)
+	if err != nil {
+		return nil, err
+	}
 	credentialJSON, err := json.Marshal(credential)
 	if err != nil {
 		return nil, fmt.Errorf("marshal credential: %w", err)
@@ -180,8 +187,8 @@ func buildImageRegistryReplicationSecret(namespace, id string, credential stored
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      imageRegistryCredentialName(id),
-			Namespace: "rlark-system",
-			Labels:    map[string]string{common.ImageRegistryCredentialLabel: "true"},
+			Namespace: workloadNamespace,
+			Labels:    map[string]string{common.ImageRegistryCredentialLabel: "true", tenant.IDLabel: tenantID},
 			Annotations: map[string]string{
 				common.ImageRegistryAnnotationRegistry: credential.Registry,
 				common.ImageRegistryAnnotationUsername: credential.Username,
@@ -206,7 +213,7 @@ func buildImageRegistryReplicationSecret(namespace, id string, credential stored
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   imageRegistryDeliveryName(id),
-			Labels: map[string]string{common.ImageRegistryDeliveryLabel: "true"},
+			Labels: map[string]string{common.ImageRegistryDeliveryLabel: "true", tenant.IDLabel: tenantID},
 		},
 		Type: distribution.DeliverySecretType,
 		Data: map[string][]byte{"config": deliveryConfigYAML, "manifests": dockerManifest},
@@ -216,11 +223,32 @@ func buildImageRegistryReplicationSecret(namespace, id string, credential stored
 		return nil, fmt.Errorf("marshal delivery secret manifest: %w", err)
 	}
 
+	replicationConfigYAML, err := registryReplicationConfig(targets)
+	if err != nil {
+		return nil, fmt.Errorf("marshal replication config: %w", err)
+	}
+
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      imageRegistryReplicationName(id),
+			Namespace: namespace,
+			Labels:    map[string]string{common.ImageRegistryReplicationLabel: "true", tenant.IDLabel: tenantID},
+		},
+		Type: distribution.ReplicationSecretType,
+		Data: map[string][]byte{
+			common.ImageRegistryCredentialDataKey: credentialJSON,
+			"config":                              replicationConfigYAML,
+			"manifests":                           deliveryManifest,
+		},
+	}, nil
+}
+
+func registryReplicationConfig(targets clusterSelection) ([]byte, error) {
 	include := []string{imageRegistryNoTargetsPattern}
-	switch credential.ClusterSelection.Mode {
+	switch targets.Mode {
 	case clusterSelectionSelected:
-		include = make([]string, 0, len(credential.ClusterSelection.Clusters))
-		for _, cluster := range credential.ClusterSelection.Clusters {
+		include = make([]string, 0, len(targets.Clusters))
+		for _, cluster := range targets.Clusters {
 			include = append(include, imageRegistryNamespacePrefix+cluster)
 		}
 	case clusterSelectionAll:
@@ -233,24 +261,7 @@ func buildImageRegistryReplicationSecret(namespace, id string, credential stored
 		Include: include,
 		Exclude: []string{"rlark-system"},
 	}
-	replicationConfigYAML, err := yaml.Marshal(replicationConfig)
-	if err != nil {
-		return nil, fmt.Errorf("marshal replication config: %w", err)
-	}
-
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      imageRegistryReplicationName(id),
-			Namespace: namespace,
-			Labels:    map[string]string{common.ImageRegistryReplicationLabel: "true"},
-		},
-		Type: distribution.ReplicationSecretType,
-		Data: map[string][]byte{
-			common.ImageRegistryCredentialDataKey: credentialJSON,
-			"config":                              replicationConfigYAML,
-			"manifests":                           deliveryManifest,
-		},
-	}, nil
+	return yaml.Marshal(replicationConfig)
 }
 
 func imageRegistryItemFromSecret(secret *corev1.Secret) (imageRegistryItem, error) {
@@ -272,20 +283,15 @@ func imageRegistryItemFromSecret(secret *corev1.Secret) (imageRegistryItem, erro
 	if err != nil {
 		return imageRegistryItem{}, fmt.Errorf("invalid cluster selection: %w", err)
 	}
+	var createdAt string
+	if !secret.CreationTimestamp.IsZero() {
+		createdAt = secret.CreationTimestamp.UTC().Format(time.RFC3339)
+	}
 	return imageRegistryItem{
 		ID: id, Name: credential.Name, Registry: credential.Registry, Username: credential.Username, ClusterSelection: selection,
 		TenantID: tenant.IDOf(secret), CreatedBy: secret.Annotations[tenant.CreatedByAnnotation],
+		CreatedByUsername: secret.Annotations[tenant.CreatedByUsernameAnnotation], CreatedAt: createdAt,
 	}, nil
-}
-
-func listImageRegistrySecrets(ctx context.Context, rawClient kubernetes.Interface, namespace string) ([]corev1.Secret, error) {
-	secretList, err := rawClient.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set{common.ImageRegistryReplicationLabel: "true"}.AsSelector().String(),
-	})
-	if err != nil {
-		return nil, err
-	}
-	return secretList.Items, nil
 }
 
 func validateImageRegistryID(id string) error {
@@ -295,10 +301,13 @@ func validateImageRegistryID(id string) error {
 	return nil
 }
 
-func getImageRegistrySecret(ctx context.Context, rawClient kubernetes.Interface, namespace, id string) (*corev1.Secret, error) {
-	secret, err := rawClient.CoreV1().Secrets(namespace).Get(ctx, imageRegistryReplicationName(id), metav1.GetOptions{})
+func (g *Gateway) getImageRegistrySecret(ctx context.Context, scope tenantScope, id string) (*corev1.Secret, error) {
+	secret, err := g.rawClient.CoreV1().Secrets(g.managementNamespace()).Get(ctx, imageRegistryReplicationName(id), metav1.GetOptions{})
 	if err != nil {
 		return nil, err
+	}
+	if !scope.allowsResource("imageregistries", id, tenant.IDOf(secret)) {
+		return nil, errors.NewNotFound(corev1.Resource("imageregistries"), id)
 	}
 	if _, err := imageRegistryItemFromSecret(secret); err != nil {
 		return nil, errors.NewNotFound(corev1.Resource("secrets"), secret.Name)
@@ -308,7 +317,11 @@ func getImageRegistrySecret(ctx context.Context, rawClient kubernetes.Interface,
 
 func (g *Gateway) handleListImageRegistries(c *gin.Context) {
 	logger := log.FromContext(c.Request.Context())
-	secrets, err := listImageRegistrySecrets(c.Request.Context(), g.rawClient, g.managementNamespace())
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return
+	}
+	secrets, err := g.listDeclarationSecrets(c.Request.Context(), common.ImageRegistryReplicationLabel, scope)
 	if err != nil {
 		logger.Error(err, "failed to list image registry secrets")
 		respondError(c, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("failed to list image registries: %v", err))
@@ -334,12 +347,16 @@ func (g *Gateway) handleListImageRegistries(c *gin.Context) {
 }
 
 func (g *Gateway) handleGetImageRegistry(c *gin.Context) {
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return
+	}
 	id := c.Param("id")
 	if err := validateImageRegistryID(id); err != nil {
 		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, err.Error())
 		return
 	}
-	secret, err := getImageRegistrySecret(c.Request.Context(), g.rawClient, g.managementNamespace(), id)
+	secret, err := g.getImageRegistrySecret(c.Request.Context(), scope, id)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			respondError(c, http.StatusNotFound, CodeResourceNotFound, "image registry not found")
@@ -368,15 +385,24 @@ func (g *Gateway) handleCreateImageRegistry(c *gin.Context) {
 		return
 	}
 
+	tenantID, createdBy, createdByUsername, ok := g.resolveWriteIdentity(c)
+	if !ok {
+		return
+	}
+	targets, ok := g.authorizeRegistryTargets(c, tenantID, credential.ClusterSelection)
+	if !ok {
+		return
+	}
 	for range imageRegistryCreateAttempts {
 		id := newImageRegistryID()
-		secret, err := buildImageRegistryReplicationSecret(g.managementNamespace(), id, credential)
+		secret, err := buildImageRegistryReplicationSecret(g.managementNamespace(), id, tenantID, credential, targets)
 		if err != nil {
 			respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
 			return
 		}
-		tenant.SetIdentity(secret, tenant.DefaultID, c.GetString(authSubjectKey))
-		if _, err := g.rawClient.CoreV1().Secrets(g.managementNamespace()).Create(c.Request.Context(), secret, metav1.CreateOptions{}); err != nil {
+		tenant.SetIdentity(secret, tenantID, createdBy, createdByUsername)
+		created, err := g.rawClient.CoreV1().Secrets(g.managementNamespace()).Create(c.Request.Context(), secret, metav1.CreateOptions{})
+		if err != nil {
 			if errors.IsAlreadyExists(err) {
 				continue
 			}
@@ -384,7 +410,11 @@ func (g *Gateway) handleCreateImageRegistry(c *gin.Context) {
 			respondError(c, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("failed to create image registry: %v", err))
 			return
 		}
-		item, _ := imageRegistryItemFromSecret(secret)
+		item, err := imageRegistryItemFromSecret(created)
+		if err != nil {
+			respondError(c, http.StatusInternalServerError, CodeInternalError, "invalid image registry data")
+			return
+		}
 		c.JSON(http.StatusCreated, item)
 		return
 	}
@@ -392,9 +422,18 @@ func (g *Gateway) handleCreateImageRegistry(c *gin.Context) {
 }
 
 func (g *Gateway) handleUpdateImageRegistry(c *gin.Context) {
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return
+	}
 	id := c.Param("id")
 	if err := validateImageRegistryID(id); err != nil {
 		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, err.Error())
+		return
+	}
+	secret, err := g.getImageRegistrySecret(c.Request.Context(), scope, id)
+	if err != nil {
+		respondKubeError(c, "image registry is unavailable", err)
 		return
 	}
 	var req updateImageRegistryRequest
@@ -403,8 +442,7 @@ func (g *Gateway) handleUpdateImageRegistry(c *gin.Context) {
 		return
 	}
 	if req.Password != nil && *req.Password == "" {
-		respondError(c, http.StatusBadRequest, CodeInvalidRequest, "password must not be empty")
-		return
+		req.Password = nil
 	}
 	selection, err := normalizeClusterSelection(req.ClusterSelection)
 	if err != nil {
@@ -420,9 +458,13 @@ func (g *Gateway) handleUpdateImageRegistry(c *gin.Context) {
 		return
 	}
 
+	targets, ok := g.authorizeRegistryTargets(c, tenant.IDOf(secret), selection)
+	if !ok {
+		return
+	}
 	var item imageRegistryItem
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		secret, err := getImageRegistrySecret(c.Request.Context(), g.rawClient, g.managementNamespace(), id)
+		secret, err := g.getImageRegistrySecret(c.Request.Context(), scope, id)
 		if err != nil {
 			return err
 		}
@@ -438,7 +480,7 @@ func (g *Gateway) handleUpdateImageRegistry(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		rebuilt, err := buildImageRegistryReplicationSecret(secret.Namespace, id, credential)
+		rebuilt, err := buildImageRegistryReplicationSecret(secret.Namespace, id, tenant.IDOf(secret), credential, targets)
 		if err != nil {
 			return err
 		}
@@ -462,12 +504,17 @@ func (g *Gateway) handleUpdateImageRegistry(c *gin.Context) {
 }
 
 func (g *Gateway) handleDeleteImageRegistry(c *gin.Context) {
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return
+	}
 	id := c.Param("id")
 	if err := validateImageRegistryID(id); err != nil {
 		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, err.Error())
 		return
 	}
-	if _, err := getImageRegistrySecret(c.Request.Context(), g.rawClient, g.managementNamespace(), id); err != nil {
+	secret, err := g.getImageRegistrySecret(c.Request.Context(), scope, id)
+	if err != nil {
 		if errors.IsNotFound(err) {
 			respondError(c, http.StatusNotFound, CodeResourceNotFound, "image registry not found")
 			return
@@ -475,7 +522,27 @@ func (g *Gateway) handleDeleteImageRegistry(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("failed to get image registry: %v", err))
 		return
 	}
-	if err := g.rawClient.CoreV1().Secrets(g.managementNamespace()).Delete(c.Request.Context(), imageRegistryReplicationName(id), metav1.DeleteOptions{}); err != nil {
+	ctx := c.Request.Context()
+	originalUID := secret.UID
+	err = retry.OnError(retry.DefaultRetry, errors.IsConflict, func() error {
+		if secret.UID != originalUID {
+			return errors.NewNotFound(corev1.Resource("imageregistries"), id)
+		}
+		err := g.rawClient.CoreV1().Secrets(secret.Namespace).Delete(ctx, secret.Name, declarationDeleteOptions(secret))
+		if errors.IsConflict(err) {
+			var readErr error
+			secret, readErr = g.getImageRegistrySecret(ctx, scope, id)
+			if readErr != nil {
+				return readErr
+			}
+		}
+		return err
+	})
+	if err != nil {
+		if errors.IsConflict(err) {
+			respondError(c, http.StatusConflict, CodeResourceConflict, "image registry changed during deletion")
+			return
+		}
 		if errors.IsNotFound(err) {
 			respondError(c, http.StatusNotFound, CodeResourceNotFound, "image registry not found")
 			return

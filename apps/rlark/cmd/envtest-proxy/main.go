@@ -126,7 +126,12 @@ func run(ctx context.Context, tool, version, binDir, rawProxy string, stdout, st
 	})}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	defer func() { _ = server.Close(); <-done }()
+	defer func() {
+		_ = server.Close()
+		if err := <-done; err != nil && err != http.ErrServerClosed {
+			_, _ = fmt.Fprintf(stderr, "local index server: %v\n", err)
+		}
+	}()
 	// Only the temporary index uses loopback HTTP. Remote downloads retain TLS
 	// and setup-envtest's default checksum verification; never pass --verify=false.
 	cmd := exec.CommandContext(ctx, tool, append(args, "--index", "http://"+listener.Addr().String()+"/index.yaml")...)

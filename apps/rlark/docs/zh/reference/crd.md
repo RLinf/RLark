@@ -12,7 +12,7 @@ Docker/Raw node-only 服务接入仍为开发中合同：`Node.status.nodeServic
 分别描述服务、后端、标签落实和注解落实；缺省/过期不是成功。
 `spec.nodeAnnotations` 是底层注解期望，`status.observedNodeAnnotations` 是独立
 观察；控制面 `metadata.annotations` 不从底层导入。Kubernetes 写原生 Node，
-Docker/Raw 只持久化 Agent 私有状态，不启用执行。完整字段与边界见
+Docker/Raw 将这些元数据持久化到 Agent 私有状态，元数据管理不会启用任务执行。完整字段与边界见
 [英文 CRD 参考](../../reference/crd.md)。`Cluster.status.connectedNodes` 与执行就绪数
 独立。`Cluster.spec.managementMode` 枚举为 `ClusterAgent`、`NodeOnly`，缺省一律
 按旧 Kubernetes 统一管理模式 `ClusterAgent` 读取，不从运行时推断。`NodeOnly`
@@ -33,6 +33,7 @@ Docker/Raw 只持久化 Agent 私有状态，不启用执行。完整字段与�
 | `nodes` | Namespaced |
 | `pods` | Namespaced |
 | `tasks` | Namespaced |
+| `universalpods` | Namespaced |
 | `workflows` | Cluster |
 
 底层 CRD API 遵循 Kubernetes 资源语义，可包含列表、创建、读取、替换、Patch、删除、集合删除及 status 子资源等操作。是否支持某个字段或操作，以当前 CRD manifest 和生成结果为准。
@@ -50,6 +51,7 @@ CRD 类型定义位于 `api/rlark.io/v1alpha1/`，CRD manifests 和生成脚本�
 - [核心概念](../concepts.md)
 
 中文页刻意保持为可维护摘要，不手工复制完整生成内容；CRD 变更后应重新生成英文参考，并同步更新本页的资源清单与边界说明。
+
 ## UniversalPod 范围
 
-UniversalPod 是控制面管理的节点绑定期望容器组，不是 Pod 观测资源，也不代表 Docker 执行支持。字段 Schema 由 CRD 清单生成，见[英文生成参考](../../reference/crd.md)；控制面预览、暂停与删除等待及权限边界见 [API 参考](../api/reference.md)。
+UniversalPod 描述绑定单节点的期望容器组，Pod 描述观测到的实例。Docker 节点需单独启用执行预览。字段见[英文生成参考](../../reference/crd.md)，放置、清理及权限边界见 [API 参考](../api/reference.md)。

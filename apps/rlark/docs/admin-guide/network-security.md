@@ -170,3 +170,29 @@ kubectl exec <pod> -c <app> -- wget -qO- http://127.0.0.1:5790/metrics
 - Review DomainPeer resources for unexpected cross-cluster connections
 - SSH keys for Worker access should be managed through the platform, not directly on nodes
 - Control-plane certificates are auto-generated but should be monitored for expiration
+
+## Default networks for business tenants
+
+When a user reports that the tenant network is not ready during Job submission, check the tenant condition and the Controller Manager configuration below. Once the network is ready, ask the user to submit again. Domain readiness alone does not verify connectivity between Workers.
+
+Creating a tenant returns before its default network is ready. The elected Controller Manager checks active tenants every 15 seconds. It also provisions existing active tenants that have no default network. In the admin console, select the tenant under **Network Domains** and refresh after reconciliation. The tenant API exposes `DefaultDomainReady` and the stable network ID in `settings.defaultDomain`.
+
+For Kubernetes installs, set `tenant-network` in the rlarkadm configuration or `tenantNetwork` in Helm values. The control-plane examples reserve `10.240.0.0/24` for the platform and split `10.241.0.0/16` into tenant /24 networks. Reserve address space for this installation before enabling the feature. Use disjoint canonical IPv4 prefixes outside your infrastructure networks. The tenant pool accepts /16 through /24. Existing reservations survive restarts and pool expansion.
+
+Gateway initializes the pool with `--tenant-domain-pool-cidr` and grants access to the existing role named by `--tenant-domain-writer`. Controller Manager uses that role through `--tenant-domain-db-config` and uses `--global-domain-cidr` for the platform network. For an external database or an existing PostgreSQL volume, create a dedicated login with CONNECT on the Gateway database and USAGE on its schema. Supply this login in the tenant network database configuration. The managed installer creates the role on a fresh volume. Keep this write credential separate from the node scheduling reader. Administrators can extend a pool with other reserved subnets:
+
+```sql
+INSERT INTO domain_cidr_pool(cidr)
+VALUES ('10.241.1.0/24'), ('10.241.2.0/24')
+ON CONFLICT (cidr) DO NOTHING;
+```
+
+The reserved platform network uses the ID `default`. A business tenant's network uses `dm-default-<tenant-id>`. Both have a canonical object name equal to their stable ID. An empty pool reports `PoolExhausted`. Keep assignments after deleting a tenant. Conflicting CIDRs or object owners require operator intervention. Correct the conflicting configuration and wait for the next reconciliation.
+
+A Domain with an invalid CIDR reports `InvalidCIDR`. Check that Domain's configuration and its recorded IP allocations. Other tenants can still receive non-overlapping networks. The controller excludes the configured platform range, valid prefixes and IPs still recorded on malformed Domains. It leaves a malformed target Domain untouched. Repair its CIDR to match the reservation and wait for the next pass.
+
+Allow one /24 per active tenant, including the built-in tenant `default`. Its workload network is `dm-default-default`. Check for a free /24 before upgrading Controller Manager, then confirm this network is ready before submitting multi-role Ray Jobs through Gateway. The separate platform Domain `default` is reserved for operations. A legacy object whose tenant label normalizes to `default` does not automatically join that network. Re-running bootstrap checks the existing owner, ID and CIDR. A conflict leaves that Domain untouched.
+
+DomainPeers inherit the parent Domain’s tenant and creator in every agent namespace. A `DomainPeerTenantCorrected` Warning event reports a correction to a stored peer’s tenant.
+
+A legacy Domain without a stable ID retains its name-based references and reports `IDMigrationRequired`. Plan a replacement network and move workloads during a maintenance window before removing the legacy object. Preserve the old network until its workloads and peers have drained.

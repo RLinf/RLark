@@ -46,6 +46,9 @@ pending dispatch and explicit resume/restart reevaluate. Cross-resource reads ar
 not an atomic scheduling reservation.
 
 Job preflight lists current Clusters and, for each nonempty management selector, current Nodes.
+With a tenant store, Gateway considers only current scheduling grants. An empty snapshot permits no Nodes. Only an absent provider selects the ownership fallback.
+A name-only grant resolves only when one management Node bears that name across all namespaces.
+The core archive preflight has no allocation provider and considers the Job tenant's own Nodes.
 It matches tenant and observed descriptions, native Pod constraints, unique Cluster namespace ownership,
 Cluster lifecycle, Node scheduling conditions and task capabilities. It neither resolves candidates into
 the Job nor mutates the source objects. Empty management selectors defer placement to the controller.

@@ -1,0 +1,12 @@
+# Application database config for rlark-gateway (--application-db-config).
+# Gateway uses this PostgreSQL database for Gateway settings, the database-backed
+# user system, and one-time import of the legacy rlark-ui-auth Secret.
+# Gateway loads this file with strict YAML parsing, so field names use camelCase
+# and every key must be known to the Gateway config schema.
+# IMPORTANT: Replace "postgres" with a strong password before deploying.
+host: postgresql
+port: 5432
+database: rlark
+user: postgres
+password: postgres
+sslMode: disable

@@ -1,393 +1,341 @@
-import { useEffect, useState } from "react";
-import {
-  Check,
-  ChevronRight,
-  Copy,
-  FileCode2,
-  KeyRound,
-  Server,
-  Shield,
-} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Shield } from "lucide-react";
 import type { Lang } from "../i18n";
-import type { AgentCertListItem, SignAgentCertResponse } from "../types";
+import type { ClusterSummary, SignAgentCertResponse } from "../types";
 import {
   certificatesApi,
+  clustersApi,
   systemConfigApi,
   type DeploymentConfig,
 } from "../backend";
-import { copyText } from "../utils/clipboard";
-import { isValidAgentID } from "../utils/clusterManagement";
+import { creationFailureOutcome, signingFailureOutcome } from "../api";
 import { buildDeployYaml } from "../utils/deployYaml";
-import { stringify } from "yaml";
+import { validClusterID } from "../utils/enrollment";
+import { SensitiveText } from "../components/SensitiveText";
+import { NodeEditorDialog } from "../components/NodeEditorDialog";
+import { useConfirm } from "../components/ConfirmDialog";
 
-export function CreateClusterPage({ lang }: { lang: Lang }) {
-  const [clusterId, setClusterId] = useState("");
-  const [managementMode, setManagementMode] = useState<
-    "ClusterAgent" | "NodeOnly"
-  >("ClusterAgent");
-  const [nodeOnlyYaml, setNodeOnlyYaml] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [result, setResult] = useState<SignAgentCertResponse | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [certList, setCertList] = useState<AgentCertListItem[]>([]);
-  const [, setCertListLoading] = useState(true);
-  const [expandedCluster, setExpandedCluster] = useState<string | null>(null);
-  const [expandedResult, setExpandedResult] =
-    useState<SignAgentCertResponse | null>(null);
-  const [expandedCopied, setExpandedCopied] = useState(false);
-  const [deploymentConfig, setDeploymentConfig] = useState<DeploymentConfig>(
-    {},
-  );
+type FailureOutcome = "rejected" | "failed" | "conflict" | "unconfirmed";
 
+export function CreateClusterPage({
+  lang,
+  onSelectCluster,
+  onClose,
+  initialClusterID,
+  scope,
+}: {
+  lang: Lang;
+  onSelectCluster?: (id: string) => void;
+  onClose?: () => void;
+  initialClusterID?: string;
+  scope?: ClusterSummary;
+}) {
   const zh = lang === "zh";
-
-  const fetchCertList = async () => {
-    setCertListLoading(true);
-    try {
-      setCertList(await certificatesApi.list());
-    } catch {
-    } finally {
-      setCertListLoading(false);
-    }
+  const { confirm: ask, confirmDialog } = useConfirm(zh);
+  const [clusterID, setClusterID] = useState(initialClusterID ?? "");
+  const [mode, setMode] = useState<"ClusterAgent" | "NodeOnly">("ClusterAgent");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [failure, setFailure] = useState<FailureOutcome>();
+  const [created, setCreated] = useState<ClusterSummary>();
+  const [credential, setCredential] = useState<SignAgentCertResponse>();
+  const [deployment, setDeployment] = useState<DeploymentConfig>();
+  const [configError, setConfigError] = useState("");
+  const [configAttempt, setConfigAttempt] = useState(0);
+  const submitting = useRef(false);
+  const needsGuard =
+    !!credential ||
+    failure === "unconfirmed" ||
+    (!created && !initialClusterID && (!!clusterID || mode !== "ClusterAgent"));
+  const close = async () => {
+    if (pending) return;
+    if (
+      needsGuard &&
+      !(await ask({
+        message: zh
+          ? "关闭并放弃当前表单或部署文本？请确认已保存所需材料。"
+          : "Close and discard this form or deployment text? Save required materials first.",
+        confirmLabel: zh ? "关闭并放弃" : "Close and discard",
+        danger: true,
+      }))
+    )
+      return;
+    onClose?.();
   };
-
   useEffect(() => {
-    fetchCertList();
+    if (!initialClusterID) return;
+    let active = true;
     systemConfigApi
       .get({ refresh: true })
       .then((config) => {
-        setDeploymentConfig(config.deployment || {});
+        if (active) setDeployment(config.deployment || {});
       })
-      .catch(() => {});
-  }, []);
-
-  const handleSign = async () => {
-    const id = clusterId.trim();
-    if (!id) return;
-    if (!isValidAgentID(id)) {
+      .catch(() => {
+        if (active)
+          setConfigError(
+            zh
+              ? "部署默认配置加载失败，请刷新页面后再签发。"
+              : "Deployment defaults could not be loaded. Reload before issuing.",
+          );
+      });
+    return () => {
+      active = false;
+    };
+  }, [zh, initialClusterID, configAttempt]);
+  const submit = async () => {
+    if (submitting.current || created || credential) return;
+    const id = clusterID.trim();
+    if (!validClusterID(id)) {
+      setFailure("rejected");
       setError(
         zh
-          ? "使用小写字母、数字和连字符，首尾为字母或数字，最长 57 个字符"
-          : "Use lowercase letters, digits and hyphens, starting and ending with a letter or digit, at most 57 characters",
+          ? "使用小写字母、数字和连字符，最长 57 个字符，首尾必须为字母或数字。"
+          : "Use up to 57 lowercase letters, digits and hyphens; start and end with a letter or digit.",
       );
       return;
     }
+    if (initialClusterID && !deployment) return;
+    submitting.current = true;
+    setPending(true);
     setError("");
-    if (managementMode === "NodeOnly") {
-      setNodeOnlyYaml(
-        stringify({
-          apiVersion: "rlinf.io/v1alpha1",
-          kind: "Cluster",
-          metadata: {
-            name: `rlark-${id}`,
-            labels: { "rlark.io/tenant-id": "default" },
-          },
-          spec: { agentNamespace: `rlark-${id}`, managementMode: "NodeOnly" },
-        }),
-      );
-      return;
-    }
-    setLoading(true);
-    setError("");
-    setResult(null);
+    setFailure(undefined);
     try {
-      setResult(await certificatesApi.sign(id));
-      fetchCertList();
+      if (initialClusterID)
+        setCredential(await certificatesApi.sign(id, scope));
+      else setCreated(await clustersApi.create(id, mode));
     } catch (e) {
+      if (initialClusterID) {
+        const outcome = signingFailureOutcome(e);
+        setFailure(
+          outcome === "rejected"
+            ? "rejected"
+            : outcome === "unconfirmed"
+              ? "unconfirmed"
+              : "failed",
+        );
+      } else {
+        setFailure(creationFailureOutcome(e));
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      submitting.current = false;
+      setPending(false);
     }
   };
-
-  const deployYaml = result ? buildDeployYaml(result, deploymentConfig) : "";
-
-  const handleCopy = async () => {
-    if (!(await copyText(deployYaml))) return;
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  const handleExpand = async (cid: string) => {
-    if (expandedCluster === cid) {
-      setExpandedCluster(null);
-      setExpandedResult(null);
-      return;
-    }
-    setExpandedCluster(cid);
-    setExpandedResult(null);
-    try {
-      setExpandedResult(await certificatesApi.get(cid));
-    } catch {}
-  };
-
-  const handleExpandedCopy = async () => {
-    if (!expandedResult) return;
-    const yaml = buildDeployYaml(expandedResult, deploymentConfig);
-    if (!(await copyText(yaml))) return;
-    setExpandedCopied(true);
-    setTimeout(() => setExpandedCopied(false), 2000);
-  };
-
   return (
-    <div className="page-content resource-page create-cluster-page">
-      <div className="section-heading create-cluster-heading">
-        <div>
-          <span className="eyebrow">
-            <Shield size={13} />
-            {zh ? "创建集群" : "Create Cluster"}
-          </span>
-          <h2>{zh ? "创建集群" : "Create Cluster"}</h2>
-          <p>
-            {zh
-              ? "先选择管理形态。统一管理使用 Kubernetes Cluster Agent；分散节点可混合接入 Docker 和裸机，仅提供节点管理服务。"
-              : "Choose a management mode. Unified management uses a Kubernetes Cluster Agent; independent nodes may mix Docker and Raw management services."}
-          </p>
-        </div>
-      </div>
-
-      <div className="cluster-enrollment-flow">
-        <section className="cluster-enrollment-card">
-          <div className="cluster-enrollment-card-head">
-            <span className="cluster-enrollment-step">01</span>
-            <div>
-              <strong>
-                {zh ? "命名并签发身份" : "Name and issue identity"}
-              </strong>
-              <small>
-                {zh
-                  ? "名称会成为集群在控制面中的唯一标识"
-                  : "The name becomes the cluster identity in the control plane"}
-              </small>
-            </div>
+    <>
+      <NodeEditorDialog
+        closeLabel={zh ? "关闭" : "Close"}
+        title={
+          initialClusterID
+            ? zh
+              ? "签发集群接入凭据"
+              : "Issue cluster credential"
+            : zh
+              ? "创建集群"
+              : "Create cluster"
+        }
+        pending={pending}
+        dirty={needsGuard}
+        onClose={() => void close()}
+        actions={
+          <>
+            <button
+              className="secondary-button"
+              disabled={pending}
+              onClick={() => void close()}
+            >
+              {created || credential
+                ? zh
+                  ? "关闭"
+                  : "Close"
+                : zh
+                  ? "取消"
+                  : "Cancel"}
+            </button>
+            {!created && !credential && (
+              <button
+                className="primary-button"
+                disabled={
+                  pending ||
+                  !clusterID.trim() ||
+                  (!!initialClusterID && !deployment)
+                }
+                onClick={() => void submit()}
+              >
+                {pending
+                  ? zh
+                    ? "处理中…"
+                    : "Processing…"
+                  : !initialClusterID
+                    ? zh
+                      ? "创建集群"
+                      : "Create cluster"
+                    : zh
+                      ? "签发并生成部署文本"
+                      : "Issue deployment text"}
+              </button>
+            )}
+          </>
+        }
+      >
+        <div className="section-heading">
+          <div>
+            <span className="eyebrow">
+              <Shield size={13} />
+              {zh ? "集群接入" : "Cluster access"}
+            </span>
+            <p>
+              {zh
+                ? "选择接入方式；创建、凭据签发和连接状态分别确认。"
+                : "Choose an access mode. Creation, credential issuance and connectivity are confirmed separately."}
+            </p>
           </div>
-          <div className="cert-form">
+        </div>
+        <section className="panel enrollment-create-panel">
+          <form
+            className="cert-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+          >
             <label>
-              <span>{zh ? "管理形态" : "Management mode"}</span>
+              {zh ? "接入方式" : "Access mode"}
               <select
-                value={managementMode}
-                onChange={(e) => {
-                  setManagementMode(
-                    e.target.value as "ClusterAgent" | "NodeOnly",
-                  );
-                  setResult(null);
-                  setNodeOnlyYaml("");
+                value={mode}
+                disabled={
+                  !!initialClusterID || pending || !!created || !!credential
+                }
+                onChange={(event) => {
+                  setMode(event.target.value as typeof mode);
                   setError("");
+                  setFailure(undefined);
                 }}
               >
                 <option value="ClusterAgent">
                   {zh
-                    ? "统一管理（Kubernetes Cluster Agent）"
-                    : "Unified management (Kubernetes Cluster Agent)"}
+                    ? "集群统一接入（Kubernetes）"
+                    : "Cluster-wide access (Kubernetes)"}
                 </option>
                 <option value="NodeOnly">
                   {zh
-                    ? "分散节点（Docker / 裸机）"
-                    : "Independent nodes (Docker / Raw)"}
+                    ? "主机逐台接入（Docker / Raw）"
+                    : "Per-host access (Docker / Raw)"}
                 </option>
               </select>
             </label>
             <label>
-              <span>{zh ? "集群名称" : "Cluster Name"}</span>
+              {zh ? "集群 ID" : "Cluster ID"}
               <input
-                value={clusterId}
-                onChange={(e) => setClusterId(e.target.value)}
-                placeholder={
-                  zh
-                    ? "输入集群名称，例如 my-cluster-01"
-                    : "Enter cluster name, e.g. my-cluster-01"
+                autoComplete="off"
+                value={clusterID}
+                onChange={(event) => {
+                  setClusterID(event.target.value);
+                  setError("");
+                  setFailure(undefined);
+                }}
+                disabled={
+                  !!initialClusterID || pending || !!created || !!credential
                 }
-                onKeyDown={(e) => e.key === "Enter" && handleSign()}
+                placeholder="lab-01"
+                maxLength={57}
+                required
               />
             </label>
-            <button
-              className="primary-button"
-              onClick={handleSign}
-              disabled={loading || !clusterId.trim()}
-            >
-              {loading
+            <p className="muted">
+              {!initialClusterID
                 ? zh
-                  ? "签发中..."
-                  : "Signing..."
-                : managementMode === "NodeOnly"
+                  ? "仅创建空集群，不预建节点、不安装 Agent。创建后请在接入管理中添加凭据。"
+                  : "Creates an empty cluster without Nodes or Agent installation. Add credentials in Access management afterwards."
+                : mode === "NodeOnly"
                   ? zh
-                    ? "生成集群 YAML"
-                    : "Generate Cluster YAML"
+                    ? "创建空集群，不预建节点、不安装 Agent。Raw 仅支持管理；Docker 执行预览需在节点上另行启用。"
+                    : "Creates an empty cluster without Nodes or Agent installation. Raw is management-only. Enable the Docker execution preview separately on the node."
                   : zh
-                    ? "签发证书"
-                    : "Sign Certificate"}
-            </button>
-          </div>
-
-          {error && <div className="cert-error">{error}</div>}
-          <div className="cluster-enrollment-notes">
-            <span>
-              <KeyRound size={16} />
-              {zh
-                ? managementMode === "NodeOnly"
-                  ? "每个节点独立签发 node-service 证书"
-                  : "每个集群使用独立证书"
-                : managementMode === "NodeOnly"
-                  ? "Dedicated node-service certificate per node"
-                  : "Dedicated certificate per cluster"}
-            </span>
-            <span>
-              <Server size={16} />
-              {zh
-                ? managementMode === "NodeOnly"
-                  ? "生成管理 API 的 Cluster 配置，不安装 Agent"
-                  : "生成 Kubernetes Agent 部署配置"
-                : managementMode === "NodeOnly"
-                  ? "Generates management API Cluster configuration; does not install Agents"
-                  : "Generates Kubernetes Agent deployment"}
-            </span>
-          </div>
-        </section>
-
-        {nodeOnlyYaml && (
-          <section className="cert-result cluster-enrollment-result">
-            <h3>
-              {zh
-                ? "分散节点集群配置（尚未创建）"
-                : "Independent-node configuration (not created yet)"}
-            </h3>
-            <p>
-              {zh
-                ? "在管理 API 上应用此 YAML。示例租户为 default；其他租户需修改标签并签发匹配租户的证书。每个节点使用同一集群 ID，独立节点 ID 与证书。首次认证接入也可自动创建 NodeOnly 集群；不会修改已有集群形态。"
-                : "Apply this YAML to the management API. The example tenant is default; for other tenants change the label and issue matching credentials. Each node uses the same Cluster ID with its own Node ID and credential. First authenticated contact can also create a NodeOnly cluster; existing modes are never changed automatically."}
+                    ? "签发 Kubernetes Cluster Agent 身份并生成部署文本。签发成功不代表 Agent 已连接。"
+                    : "Issues Kubernetes Cluster Agent credentials and deployment text. Issuance does not confirm Agent connectivity."}
             </p>
-            <pre>{nodeOnlyYaml}</pre>
-            <p>
-              {zh
-                ? "请参阅管理指南：Docker / Raw 节点服务接入。此模式不提供任务执行或统一部署 YAML。"
-                : "See the Docker / Raw node service access admin guide. This mode does not provide workload execution or unified deployment YAML."}
-            </p>
-          </section>
-        )}
-
-        {result && (
-          <section className="cert-result cluster-enrollment-result">
-            <div className="cert-result-header">
-              <div>
-                <Check size={18} />
-                <strong>
-                  {zh ? "证书签发成功" : "Certificate signed successfully"}
-                </strong>
-              </div>
-              <small>
-                {zh ? "集群" : "Cluster"}: {result.cluster_id} ·{" "}
-                {zh ? "服务器" : "Server"}: {result.server_addr}
-              </small>
-            </div>
-            <div className="cert-yaml-block cluster-yaml-card">
-              <div className="cert-yaml-head">
-                <div>
-                  <FileCode2 size={16} />
-                  <strong>{zh ? "部署配置 YAML" : "Deployment YAML"}</strong>
-                </div>
-                <button className="secondary-button" onClick={handleCopy}>
-                  <Copy size={14} />
-                  {copied ? (zh ? "已复制" : "Copied") : zh ? "复制" : "Copy"}
+            {initialClusterID && configError && (
+              <div role="alert" className="cert-error config-error-retry">
+                <span>{configError}</span>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    setConfigError("");
+                    setConfigAttempt((attempt) => attempt + 1);
+                  }}
+                >
+                  {zh ? "重试加载" : "Retry loading"}
                 </button>
               </div>
-              <pre>{deployYaml}</pre>
-            </div>
-          </section>
-        )}
-      </div>
-
-      {certList.length > 0 && (
-        <section className="signed-clusters-panel">
-          <div className="signed-clusters-heading">
-            <div>
-              <span className="eyebrow">
-                <Shield size={13} />
-                {zh ? "已签发集群" : "Signed Clusters"}
-              </span>
-              <h3>{zh ? "已签发集群" : "Signed Clusters"}</h3>
-              <p>
-                {zh
-                  ? "展开集群可重新获取按当前默认值生成的部署 YAML。"
-                  : "Expand a cluster to regenerate deployment YAML with current defaults."}
-              </p>
-            </div>
-            <span>{certList.length}</span>
-          </div>
-          <div className="cert-list">
-            {certList.map((item) => (
-              <div key={item.cluster_id} className="cert-list-item">
-                <div
-                  className={
-                    "cert-list-row" +
-                    (expandedCluster === item.cluster_id ? " expanded" : "")
-                  }
-                  onClick={() => handleExpand(item.cluster_id)}
-                >
-                  <span className="cert-list-icon">
-                    <Server size={15} />
-                  </span>
-                  <span className="cert-list-name">{item.cluster_id}</span>
-                  <small className="cert-list-date">
-                    {new Date(item.created_at).toLocaleString(
-                      zh ? "zh-CN" : "en-US",
-                    )}
-                  </small>
-                  <ChevronRight
-                    size={16}
-                    className={
-                      "cert-list-chevron" +
-                      (expandedCluster === item.cluster_id ? " rotated" : "")
-                    }
-                  />
-                </div>
-                {expandedCluster === item.cluster_id && (
-                  <div className="signed-cluster-detail">
-                    {expandedResult ? (
-                      <div className="cert-yaml-block cluster-yaml-card signed-cluster-yaml">
-                        <div className="cert-yaml-head">
-                          <div>
-                            <FileCode2 size={16} />
-                            <strong>
-                              {zh ? "部署配置 YAML" : "Deployment YAML"}
-                            </strong>
-                          </div>
-                          <button
-                            className="secondary-button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              handleExpandedCopy();
-                            }}
-                          >
-                            <Copy size={14} />
-                            {expandedCopied
-                              ? zh
-                                ? "已复制"
-                                : "Copied"
-                              : zh
-                                ? "复制"
-                                : "Copy"}
-                          </button>
-                        </div>
-                        <pre>
-                          {buildDeployYaml(expandedResult, deploymentConfig)}
-                        </pre>
-                      </div>
-                    ) : (
-                      <div className="signed-cluster-loading">
-                        <span />
-                        {zh
-                          ? "正在获取证书与部署配置..."
-                          : "Loading certificate and deployment configuration..."}
-                      </div>
-                    )}
-                  </div>
-                )}
+            )}
+            {error && (
+              <div role="alert" className="cert-error">
+                {error}
+                <p>
+                  {failure === "unconfirmed"
+                    ? initialClusterID
+                      ? zh
+                        ? "签发结果不确定，可能已经发生。请先核实集群与凭据状态，再显式重新签发；不会自动重试。"
+                        : "Signing result is unconfirmed and may have occurred. Verify the cluster and credential state before explicitly issuing again; no automatic retry."
+                      : zh
+                        ? "创建结果不确定，可能已成功。请先刷新集群列表核实；不会自动重试或接管已有集群。"
+                        : "Creation result is unconfirmed and may have succeeded. Refresh the cluster list to verify before retrying; no automatic retry or adoption."
+                    : failure === "conflict"
+                      ? zh
+                        ? "名称或范围已存在，或创建结果需核实。不会接管已有集群，请刷新集群列表核实后再操作。"
+                        : "The name or scope may already exist or creation needs verification. Existing clusters are never adopted; refresh the cluster list before retrying."
+                      : initialClusterID
+                        ? zh
+                          ? "本次请求未签发凭据。请修正后重试。"
+                          : "This request did not issue a credential. Fix the input and retry."
+                        : zh
+                          ? "本次请求未创建集群。请修正后重试。"
+                          : "This request did not create a cluster. Fix the input and retry."}
+                </p>
               </div>
-            ))}
-          </div>
+            )}
+          </form>
+          {created && (
+            <div className="enrollment-created" role="status">
+              <h3>
+                {zh ? "集群已创建，暂无节点" : "Cluster created; no nodes yet"}
+              </h3>
+              <p>
+                {created.name} · {created.id}
+              </p>
+              <button
+                className="primary-button"
+                onClick={() => onSelectCluster?.(created.id)}
+              >
+                {zh ? "查看集群" : "View cluster"}
+              </button>
+            </div>
+          )}
+          {credential && deployment && (
+            <div className="enrollment-created">
+              <h3>
+                {zh
+                  ? "已签发，尚未确认连接"
+                  : "Issued; connection not confirmed"}
+              </h3>
+              <p className="muted">
+                {zh
+                  ? "文本包含私钥，请妥善保存后部署。"
+                  : "This text contains a private key. Save it securely before deployment."}
+              </p>
+              <SensitiveText
+                title={zh ? "部署配置 YAML" : "Deployment YAML"}
+                text={buildDeployYaml(credential, deployment)}
+                zh={zh}
+              />
+            </div>
+          )}
         </section>
-      )}
-    </div>
+      </NodeEditorDialog>
+      {confirmDialog}
+    </>
   );
 }

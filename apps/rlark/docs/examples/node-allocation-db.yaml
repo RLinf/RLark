@@ -1,0 +1,7 @@
+# Disposable development database only. Match the reader created by init-db.sql.
+host: postgresql
+port: 5432
+database: rlark
+user: rlark_node_reader
+password: node-reader-dev-only
+sslMode: disable

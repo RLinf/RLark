@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
@@ -65,9 +67,12 @@ const (
 	// reflected immediately in the container.
 	RunDir = "/var/run/rlark"
 
+	// ContainerRunDir keeps the read-only host socket mount separate from workload mounts.
+	ContainerRunDir = "/var/run/rlark-device"
+
 	// DevinitSocketPath is the default Unix socket path for the device
 	// init gRPC service (consumed by the `devinit` init-container CLI).
-	// It lives inside RunDir so the existing RunDir read-only mount (added
+	// It lives inside RunDir so the existing RunDir mount (added
 	// in Allocate) makes it reachable from a pod's init container without an
 	// extra mount. Override per-config with PluginConfig.DevinitSocketPath.
 	DevinitSocketPath = RunDir + "/devinit.sock"
@@ -153,8 +158,8 @@ type Plugin struct {
 	// via the downward API. Used to default the devinit init image and to own
 	// the controller pods / CA Secret.
 	disc discoveredPod
-	// webhookCfg holds the mutating webhook options (CLI-derived). Only used
-	// when Enabled is true and host_macvlans is configured.
+	// webhookCfg holds the mutating webhook options (CLI-derived). Used when
+	// Enabled is true, independently of this node's host_macvlans.
 	webhookCfg WebhookConfig
 
 	devices       []*pluginapi.Device
@@ -182,10 +187,11 @@ func (p *Plugin) ResourceName() string {
 // once and reused to fill in blank fields of the controller pods it
 // creates.
 type discoveredPod struct {
-	ownerRefs   []metav1.OwnerReference
-	tolerations []corev1.Toleration
-	initImage   string // device-plugin image, reused as init image
-	nodeName    string // node the device-plugin runs on
+	ownerRefs     []metav1.OwnerReference
+	controllerRef *metav1.OwnerReference
+	tolerations   []corev1.Toleration
+	initImage     string // device-plugin image, reused as init image
+	nodeName      string // node the device-plugin runs on
 }
 
 // envOrDiscovered returns the config value if set, otherwise the discovered
@@ -332,9 +338,9 @@ func newROS2Manager(cfg ROS2Config, clientset kubernetes.Interface, disc discove
 // independently via cfg.ROS.ManagerMode, cfg.ROS2.ManagerMode, and
 // cfg.Camera.ManagerMode.
 //
-// whcfg carries the mutating webhook options (CLI-derived). When Enabled and
-// host_macvlans is configured, NewServer will start a webhook that injects
-// the devinit init container into pods requesting this plugin's resource.
+// whcfg carries the mutating webhook options (CLI-derived). When Enabled,
+// NewServer will start a webhook that injects the devinit init container into
+// pods requesting this plugin's resource.
 // It also causes a Kubernetes clientset to be created (even with no pod-mode
 // controller) so the webhook can manage its caBundle.
 func NewPlugin(cfg PluginConfig, whcfg WebhookConfig) *Plugin {
@@ -367,6 +373,7 @@ func NewPlugin(cfg PluginConfig, whcfg WebhookConfig) *Plugin {
 			log.Printf("[device-plugin] WARNING: discover current pod: %v", err)
 		} else {
 			disc.ownerRefs = []metav1.OwnerReference{podmanager.OwnerRefFromPod(pod)}
+			disc.controllerRef = metav1.GetControllerOf(pod)
 			disc.tolerations = podmanager.TolerationsFromPod(pod)
 			if img, err := podmanager.ImageFromPod(pod); err == nil {
 				disc.initImage = img
@@ -536,7 +543,7 @@ func (p *Plugin) allocateContainer(req *pluginapi.ContainerAllocateRequest) *plu
 	}
 	if p.rosManager != nil {
 		envs["RLINF_EMBODIED_ROS_ENABLED"] = "1"
-		envs["RLINF_EMBODIED_ROS_SOCKET_PATH"] = ROSCtrlSocketPath
+		envs["RLINF_EMBODIED_ROS_SOCKET_PATH"] = containerSocketPath(ROSCtrlSocketPath)
 		// When exactly one robot is cached with a non-empty ROS_MASTER_URI,
 		// inject it directly so ROS tools inside the container can talk to
 		// the robot without first querying the controller. With multiple
@@ -547,7 +554,7 @@ func (p *Plugin) allocateContainer(req *pluginapi.ContainerAllocateRequest) *plu
 	}
 	if p.ros2Manager != nil {
 		envs["RLINF_EMBODIED_ROS2_ENABLED"] = "1"
-		envs["RLINF_EMBODIED_ROS2_SOCKET_PATH"] = ROS2CtrlSocketPath
+		envs["RLINF_EMBODIED_ROS2_SOCKET_PATH"] = containerSocketPath(ROS2CtrlSocketPath)
 		// When exactly one robot is cached with a non-zero ROS_DOMAIN_ID,
 		// inject it directly so ROS 2 tools inside the container talk to
 		// the correct DDS domain.
@@ -557,7 +564,7 @@ func (p *Plugin) allocateContainer(req *pluginapi.ContainerAllocateRequest) *plu
 	}
 	if p.cameraManager != nil {
 		envs["RLINF_EMBODIED_CAMERA_ENABLED"] = "1"
-		envs["RLINF_EMBODIED_CAMERA_SOCKET_PATH"] = CameraCtrlSocketPath
+		envs["RLINF_EMBODIED_CAMERA_SOCKET_PATH"] = containerSocketPath(CameraCtrlSocketPath)
 	}
 
 	// Host device passthrough — /dev/* nodes declared in cfg.HostDevices
@@ -577,13 +584,13 @@ func (p *Plugin) allocateContainer(req *pluginapi.ContainerAllocateRequest) *plu
 	// for the init container / CLI to discover it.
 	if len(p.cfg.HostMacvlans) > 0 {
 		envs["RLINF_EMBODIED_DEVINIT_ENABLED"] = "1"
-		envs["RLINF_EMBODIED_DEVINIT_SOCKET_PATH"] = p.cfg.EffectiveDevinitSocketPath()
+		envs["RLINF_EMBODIED_DEVINIT_SOCKET_PATH"] = containerSocketPath(p.cfg.EffectiveDevinitSocketPath())
 	}
 
 	mounts := []*pluginapi.Mount{
 		{
 			HostPath:      RunDir,
-			ContainerPath: RunDir,
+			ContainerPath: ContainerRunDir,
 			ReadOnly:      true,
 		},
 		{
@@ -601,6 +608,14 @@ func (p *Plugin) allocateContainer(req *pluginapi.ContainerAllocateRequest) *plu
 			"rlinf.io/devices": fmt.Sprintf("%v", req.DevicesIds),
 		},
 	}
+}
+
+// containerSocketPath maps host sockets into the requesting container's mount.
+func containerSocketPath(path string) string {
+	if strings.HasPrefix(path, RunDir+"/") {
+		return ContainerRunDir + strings.TrimPrefix(path, RunDir)
+	}
+	return path
 }
 
 // ---------------------------------------------------------------------------
@@ -664,10 +679,11 @@ type Server struct {
 	// macvlan setup RPC). nil when the plugin config has no host_macvlans.
 	deviceSrv *DeviceServer
 
-	// webhookSrv serves the mutating admission webhook that auto-injects the
-	// devinit init container. nil when the webhook is disabled or not
-	// configured.
-	webhookSrv *mutatingwebhook.Server
+	// The webhook worker owns its server throughout initialization and shutdown.
+	mu            sync.Mutex
+	stopped       bool
+	webhookCancel context.CancelFunc
+	webhookDone   chan struct{}
 
 	stopCh chan struct{}
 }
@@ -675,9 +691,8 @@ type Server struct {
 // NewServer creates a gRPC server for the device plugin. If socketPath is
 // empty, PluginSocketPath() is used as the default. When the plugin config
 // declares host_macvlans, a DeviceServer is also constructed and started
-// alongside the device-plugin gRPC server. When the webhook is enabled (and
-// host_macvlans is configured), a mutating webhook server is also constructed
-// so it can be started alongside the gRPC server.
+// alongside the device-plugin gRPC server. When the webhook is enabled,
+// webhook initialization is retried in the background alongside the gRPC server.
 func NewServer(plugin *Plugin, socketPath string) *Server {
 	if socketPath == "" {
 		socketPath = PluginSocketPath()
@@ -690,19 +705,17 @@ func NewServer(plugin *Plugin, socketPath string) *Server {
 	if deviceSrv := NewDeviceServer(plugin.cfg.HostMacvlans, plugin.cfg.EffectiveDevinitSocketPath()); deviceSrv.HasMacvlans() {
 		s.deviceSrv = deviceSrv
 	}
-	// The webhook is best-effort: a misconfiguration (missing image, no API
-	// access) logs a warning and leaves the device plugin running without
-	// auto-injection rather than failing the whole process.
-	if ws, err := newWebhookServer(plugin); err != nil {
-		log.Printf("[device-plugin/webhook] WARNING: webhook disabled: %v", err)
-	} else if ws != nil {
-		s.webhookSrv = ws
-	}
 	return s
 }
 
 // Start initialises the gRPC server and begins listening on the Unix socket.
 func (s *Server) Start() error {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(s.socket), 0755); err != nil {
 		return fmt.Errorf("create socket dir: %w", err)
 	}
@@ -718,6 +731,22 @@ func (s *Server) Start() error {
 
 	s.srv = grpc.NewServer()
 	pluginapi.RegisterDevicePluginServer(s.srv, s)
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		_ = listener.Close()
+		return nil
+	}
+	if s.plugin.webhookCfg.Enabled {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.webhookCancel = cancel
+		s.webhookDone = make(chan struct{})
+		go func() {
+			defer close(s.webhookDone)
+			s.runWebhook(ctx, 5*time.Second)
+		}()
+	}
+	s.mu.Unlock()
 
 	go func() {
 		<-s.stopCh
@@ -735,22 +764,65 @@ func (s *Server) Start() error {
 		}()
 	}
 
-	// Start the mutating webhook (non-blocking). It serves admission reviews
-	// over HTTPS in its own goroutine; Stop shuts it down. nil when the
-	// webhook is disabled or not configured.
-	if s.webhookSrv != nil {
-		if err := s.webhookSrv.Start(); err != nil {
-			log.Printf("[device-plugin/webhook] WARNING: start: %v", err)
-			s.webhookSrv = nil
-		}
-	}
-
 	return s.srv.Serve(listener)
+}
+
+// runWebhook retries initialization without blocking device allocation. Once
+// serving, it retains the same server until shutdown; failed starts reuse its CA.
+func (s *Server) runWebhook(ctx context.Context, interval time.Duration) {
+	if !s.plugin.webhookCfg.Enabled {
+		return
+	}
+	var ws *mutatingwebhook.Server
+	defer func() {
+		if ws != nil {
+			ws.Stop()
+		}
+	}()
+	err := wait.PollUntilContextCancel(ctx, interval, true, func(ctx context.Context) (bool, error) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var err error
+		if ws == nil {
+			ws, err = newWebhookServer(attempt, s.plugin)
+		}
+		if err == nil {
+			err = ws.Start(attempt)
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[device-plugin/webhook] WARNING: initialize: %v — retrying", err)
+			}
+			return false, nil
+		}
+		return true, nil
+	})
+	if err == nil {
+		<-ctx.Done()
+	}
 }
 
 // Stop gracefully shuts down the gRPC server, the ros-controller,
 // ros2-controller, and camera-controller.
 func (s *Server) Stop() {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.stopped = true
+	close(s.stopCh)
+	if s.webhookCancel != nil {
+		s.webhookCancel()
+	}
+	done := s.webhookDone
+	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 	if s.plugin.rosManager != nil {
 		s.plugin.rosManager.Stop(context.Background())
 	}
@@ -763,10 +835,6 @@ func (s *Server) Stop() {
 	if s.deviceSrv != nil {
 		s.deviceSrv.Stop()
 	}
-	if s.webhookSrv != nil {
-		s.webhookSrv.Stop()
-	}
-	close(s.stopCh)
 }
 
 // ---------------------------------------------------------------------------

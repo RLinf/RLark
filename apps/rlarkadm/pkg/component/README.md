@@ -25,7 +25,9 @@ not an explicit constructor dependency model. Certificate generation consumes th
 Core and Gateway serving manifests mount separate runtime database Secrets and use `--storage-managed`.
 They also mount only their own owner Secret for startup initialization; owner connections close before serving.
 Gateway uses Recreate to terminate its old Pods before replacement Pods start.
-Server follows the optional installer-owned PostgreSQL component; Gateway and Controller Manager follow Server.
+Server follows the optional installer-owned PostgreSQL component. Gateway and Controller Manager follow Server.
+With a scheduling reader, Controller Manager also depends on Gateway and mounts a separate read-only Secret.
+For installer-owned PostgreSQL, Gateway receives the reader role name to grant view access during initialization.
 PostgreSQL has one replica independent of application replicas, a Recreate strategy, and a TCP readiness check
 that excludes the temporary bootstrap server. Its default storage is a 30Gi PVC unless overridden.
 `PostgreSQLBootstrapSQL` defines fresh-instance roles/databases and default DML grants; it does not migrate an

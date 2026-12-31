@@ -2,11 +2,15 @@ package addon
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
@@ -118,4 +122,93 @@ func findAddonCondition(conditions []metav1.Condition, conditionType string) *me
 		}
 	}
 	return nil
+}
+
+func TestCheckReadyWaitsForRollout(t *testing.T) {
+	labels := map[string]string{"rlark.io/addon-name": "a"}
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "d", Generation: 2, Labels: labels}, Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))}, Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2}}
+	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "ds", Generation: 2, Labels: labels}, Status: appsv1.DaemonSetStatus{ObservedGeneration: 2, DesiredNumberScheduled: 2, UpdatedNumberScheduled: 2, NumberReady: 2, NumberAvailable: 2}}
+	ss := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "ss", Generation: 2, Labels: labels}, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(2))}, Status: appsv1.StatefulSetStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2, CurrentRevision: "v2", UpdateRevision: "v2"}}
+	for _, tc := range []struct {
+		name    string
+		object  client.Object
+		mutate  func(client.Object)
+		waiting string
+	}{
+		{"deployment-ready", d, nil, ""},
+		{"deployment-generation", d, func(o client.Object) { o.(*appsv1.Deployment).Status.ObservedGeneration = 1 }, "generation"},
+		{"deployment-updated", d, func(o client.Object) { o.(*appsv1.Deployment).Status.UpdatedReplicas = 0 }, "rollout"},
+		{"deployment-old-replicas", d, func(o client.Object) { o.(*appsv1.Deployment).Status.Replicas = 3 }, "rollout"},
+		{"deployment-not-ready", d, func(o client.Object) { o.(*appsv1.Deployment).Status.ReadyReplicas = 1 }, "ready"},
+		{"deployment-available", d, func(o client.Object) { o.(*appsv1.Deployment).Status.AvailableReplicas = 1 }, ""},
+		{"deployment-default-replicas", d, func(o client.Object) {
+			o.(*appsv1.Deployment).Spec.Replicas = nil
+			o.(*appsv1.Deployment).Status.Replicas = 1
+			o.(*appsv1.Deployment).Status.UpdatedReplicas = 1
+			o.(*appsv1.Deployment).Status.ReadyReplicas = 1
+		}, ""},
+		{"deployment-zero", d, func(o client.Object) {
+			v := o.(*appsv1.Deployment)
+			v.Spec.Replicas = ptr.To(int32(0))
+			v.Status = appsv1.DeploymentStatus{ObservedGeneration: 2}
+		}, ""},
+		{"daemonset-ready", ds, nil, ""},
+		{"daemonset-generation", ds, func(o client.Object) { o.(*appsv1.DaemonSet).Status.ObservedGeneration = 1 }, "generation"},
+		{"daemonset-updated", ds, func(o client.Object) { o.(*appsv1.DaemonSet).Status.UpdatedNumberScheduled = 0 }, "updated"},
+		{"daemonset-not-ready", ds, func(o client.Object) { o.(*appsv1.DaemonSet).Status.NumberReady = 1 }, "ready"},
+		{"daemonset-available", ds, func(o client.Object) { o.(*appsv1.DaemonSet).Status.NumberAvailable = 1 }, ""},
+		{"daemonset-zero", ds, func(o client.Object) { o.(*appsv1.DaemonSet).Status.DesiredNumberScheduled = 0 }, "no nodes"},
+		{"daemonset-ondelete-wait", ds, func(o client.Object) {
+			v := o.(*appsv1.DaemonSet)
+			v.Spec.UpdateStrategy.Type = appsv1.OnDeleteDaemonSetStrategyType
+			v.Status.UpdatedNumberScheduled = 1
+		}, "updated"},
+		{"daemonset-ondelete-ready", ds, func(o client.Object) {
+			o.(*appsv1.DaemonSet).Spec.UpdateStrategy.Type = appsv1.OnDeleteDaemonSetStrategyType
+		}, ""},
+		{"statefulset-ready", ss, nil, ""},
+		{"statefulset-generation", ss, func(o client.Object) { o.(*appsv1.StatefulSet).Status.ObservedGeneration = 1 }, "generation"},
+		{"statefulset-updated", ss, func(o client.Object) { o.(*appsv1.StatefulSet).Status.UpdatedReplicas = 0 }, "rollout"},
+		{"statefulset-not-ready", ss, func(o client.Object) { o.(*appsv1.StatefulSet).Status.ReadyReplicas = 1 }, "ready"},
+		{"statefulset-old-replicas", ss, func(o client.Object) { o.(*appsv1.StatefulSet).Status.Replicas = 3 }, "rollout"},
+		{"statefulset-available", ss, func(o client.Object) { o.(*appsv1.StatefulSet).Status.AvailableReplicas = 1 }, ""},
+		{"statefulset-revision", ss, func(o client.Object) { o.(*appsv1.StatefulSet).Status.CurrentRevision = "v1" }, "revision"},
+		{"statefulset-partition-keeps-old-replicas", ss, func(o client.Object) {
+			v := o.(*appsv1.StatefulSet)
+			v.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: ptr.To(int32(1))}
+			v.Status.UpdatedReplicas = 1
+			v.Status.CurrentRevision = "v1"
+		}, "rollout"},
+		{"statefulset-ondelete-wait", ss, func(o client.Object) {
+			v := o.(*appsv1.StatefulSet)
+			v.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType
+			v.Status.UpdatedReplicas = 1
+		}, "rollout"},
+		{"statefulset-ondelete-ready", ss, func(o client.Object) {
+			v := o.(*appsv1.StatefulSet)
+			v.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType
+		}, ""},
+		{"statefulset-zero", ss, func(o client.Object) {
+			v := o.(*appsv1.StatefulSet)
+			v.Spec.Replicas = ptr.To(int32(0))
+			v.Status = appsv1.StatefulSetStatus{ObservedGeneration: 2, CurrentRevision: "v1", UpdateRevision: "v2"}
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			object := tc.object.DeepCopyObject().(client.Object)
+			if tc.mutate != nil {
+				tc.mutate(object)
+			}
+			scheme := runtime.NewScheme()
+			if err := appsv1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			local := fake.NewClientBuilder().WithScheme(scheme).WithObjects(object).Build()
+			r := &pullReconciler{c: &Controller{Controller: base.Controller{LocalKubeClient: local}}}
+			ready, msg, err := r.checkReady(context.Background(), &rlarkv1alpha1.Addon{ObjectMeta: metav1.ObjectMeta{Name: "a"}})
+			if err != nil || ready != (tc.waiting == "") || (tc.waiting != "" && !strings.Contains(msg, tc.waiting)) {
+				t.Fatalf("ready=%v message=%s err=%v", ready, msg, err)
+			}
+		})
+	}
 }

@@ -268,10 +268,11 @@ webhook:
   failurePolicy: Ignore   # Ignore = admit pods even if webhook is down
   caSecret:
     name: devinit-ca
-    namespace: rlark-system
 ```
 
-The webhook only renders when **both** `webhook.enabled` and `config.hostMacvlans` are set.
+Standalone Helm renders the webhook when `webhook.enabled` is true and global `config.hostMacvlans` or node-specific `host_macvlans` is non-empty. The RLark Addon derives webhook enablement and plugin hostPID automatically; no device Environment or manual initContainer is needed, and business Pods gain no privileges.
+
+The single chart lives in `apps/embodied-runtime/charts/embodied-runtime`; its parent `charts/` is a standard-library-only embedded resource module. Agent renders it offline through the Helm SDK and owns lifecycle without creating a Helm release. Addon upgrades preserve caBundle; disabling networking or uninstalling removes its webhook. The injected init container requests one unit of the local plugin resource with matching limits to trigger Allocate; devinit skips hostNetwork Pods. Update Agent/Gateway/UI for the embedded chart and device editor. `failurePolicy` defaults to `Ignore`, so unavailable admission can leave Pods without initialization.
 
 ## Build
 

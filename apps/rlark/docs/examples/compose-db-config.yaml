@@ -1,0 +1,7 @@
+# Disposable Compose core database. Host processes use db-config.yaml.
+host: postgresql
+port: 5432
+database: rlark
+user: postgres
+password: postgres
+sslMode: disable

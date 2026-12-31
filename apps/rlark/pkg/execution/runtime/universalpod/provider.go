@@ -57,7 +57,13 @@ func (c Comparator) Equal(current runtime.TypedManifest, desired runtime.Desired
 	if err != nil {
 		return false, err
 	}
-	return pod.Namespace == ns && pod.Name == name && pod.Spec.Task == def.Task && pod.Spec.Unit == def.Unit && reflect.DeepEqual(actual, expected), nil
+	// Replica count belongs to the Task, not the retained group's execution.
+	// Keep the generation that produced this template, but reject stale plans.
+	owner := pod.Spec.Task
+	if owner.Generation < def.Task.Generation {
+		owner.Generation = def.Task.Generation
+	}
+	return pod.Namespace == ns && pod.Name == name && owner == def.Task && pod.Spec.Unit == def.Unit && reflect.DeepEqual(actual, expected), nil
 }
 
 type Provider struct {
@@ -262,7 +268,7 @@ func (p *Provider) Apply(ctx context.Context, req runtime.ApplyRequest) (runtime
 		return runtime.ApplyResult{}, err
 	}
 	if create {
-		tenant.SetIdentity(next, node.TenantID, "")
+		tenant.SetIdentity(next, node.TenantID, "", "")
 		pod, err = p.store.Create(ctx, next)
 	} else if !reflect.DeepEqual(pod.Spec, next.Spec) {
 		next.Spec.Execution.Version++

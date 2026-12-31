@@ -16,7 +16,6 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/base"
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
-	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 // KubernetesTaskAssemblyInput supplies explicit, borrowed dependencies for one
@@ -54,7 +53,7 @@ func BuildKubernetesTaskAssembly(ctx context.Context, input KubernetesTaskAssemb
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("build Kubernetes Task assembly: %w", err)
 	}
-	scope := KubernetesObservationScope{RuntimeID: kubernetesruntime.DefaultID, Namespace: tenant.DefaultNamespace, ManagementNamespace: input.ManagementNamespace}
+	scope := KubernetesObservationScope{RuntimeID: kubernetesruntime.DefaultID, TenantNamespaces: true, ManagementNamespace: input.ManagementNamespace}
 	if err := scope.validate(); err != nil {
 		return nil, fmt.Errorf("validate Task assembly scope: %w", err)
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	"github.com/rlinf/rlark/apps/rlark/pkg/apis"
@@ -26,6 +27,9 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/remotedialer"
 	"github.com/rlinf/rlark/apps/rlark/pkg/server/reverseproxy"
 )
+
+// agentLocalServerAddress selects the private HTTP listener in the Agent tunnel.
+const agentLocalServerAddress = "0.0.0.0:1"
 
 // GetDial returns a remotedialer.Dialer based on the provided dialType and address.
 // It also returns the address to be used for dialing and any error encountered during the process.
@@ -42,7 +46,7 @@ func (s *Server) GetDial(ctx context.Context, dialType, address string, certMeta
 		// 这种情况下不会将请求的 certMeta 传进来，因此需要在外层完成权限检查
 		agentID := host
 		dialer := s.getAgentDialer(ctx, agentID, "")
-		return dialer, "0.0.0.0:1", nil // 约定 local server 地址为 0.0.0.0:1
+		return dialer, agentLocalServerAddress, nil
 
 	case "ssh":
 		if certMeta == nil || certMeta[apis.MetaCertRole] == "" {
@@ -72,19 +76,29 @@ func (s *Server) GetDial(ctx context.Context, dialType, address string, certMeta
 			return dialer, net.JoinHostPort(targetHost, port), nil
 
 		case "ssh-guest":
-			// 以 ssh-guest 角色连接的客户端，允许连接到该用户有权限访问的 Pod
-			// 连接目标格式：podName
-			// 需要自动识别目标 Pod 所在的 agent，并使用该 agent 的 dialer 来连接
-			agentID, nodeName, targetHost, err := s.getPodDialInfoByUser(ctx, host, certMeta[apis.MetaUserID])
-			if err != nil {
-				return nil, "", fmt.Errorf("failed to get pod %v: %w", host, err)
-			}
-			dialer := s.getAgentDialer(ctx, agentID, nodeName)
-			return dialer, net.JoinHostPort(targetHost, port), nil
+			return s.guestForward(ctx, certMeta, host, port)
 		}
 		return nil, "", fmt.Errorf("unsupported role %s for ssh proxying", certMeta[apis.MetaCertRole])
 	}
 	return nil, "", fmt.Errorf("unsupported dial type: %s", dialType)
+}
+
+// Allow for the Agent's 4–6 second reconnect delay and registration handshake.
+const clusterAgentReconnectTimeout = 10 * time.Second
+
+// Workload access requires the exact Cluster Agent. Wait only for session
+// registration, before opening any terminal or port-forward stream.
+func (s *Server) waitForClusterAgent(ctx context.Context, agentID string) (remotedialer.Dialer, error) {
+	var dial remotedialer.Dialer
+	err := wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, clusterAgentReconnectTimeout, true, func(ctx context.Context) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		var err error
+		dial, err = s.dialerFactory.GetDialer(ctx, agentID)
+		return err == nil, nil
+	})
+	return dial, err
 }
 
 // getAgentDialer returns a remotedialer.Dialer for the specified agentID and nodeName.
@@ -153,26 +167,6 @@ func (s *Server) getTargetFromDomainHost(ctx context.Context, host string) (stri
 	}
 
 	return "", "", "", fmt.Errorf("invalid target type: %s", fields[len(fields)-1])
-}
-
-// getPodInfoByUser 根据 podName 和 userName 获取对应的 Pod 信息，
-// 返回 agentID、nodeName、podIP，如果 Pod 不存在或不属于该用户，则返回错误。
-func (s *Server) getPodDialInfoByUser(ctx context.Context, podName, userName string) (string, string, string, error) {
-	_ = ctx
-	_ = userName
-	pod, ok := s.podCache.GetPodByName(podName)
-	if !ok {
-		return "", "", "", fmt.Errorf("pod %s not found", podName)
-	}
-	if pod.Status.IP == "" {
-		return "", "", "", fmt.Errorf("pod %s not ready", podName)
-	}
-	// TODO: 根据 userName 来检查该用户是否有权限访问该 Pod。
-	// 暂时完全放行
-	if agentID, ok := strings.CutPrefix(pod.Namespace, apis.RLarkAgentNamespacePrefix); ok {
-		return agentID, pod.Status.Node, pod.Status.IP, nil
-	}
-	return "", "", "", fmt.Errorf("unknown error")
 }
 
 // handleProxyConnect 处理反向代理隧道的连接请求。它会根据客户端证书中的元数据来确定是代理连接还是 Peer-to-Peer 连接，并设置相应的请求头。
@@ -250,13 +244,32 @@ func (s *Server) handlePeerConnectProxy(ctx *gin.Context) {
 	metrics.IncProxyRequest(target, "peer")
 }
 
+// isWorkerRead matches the Kubernetes calls for Worker logs and events,
+// including the Pod lookup used to scope events to the current instance.
+func isWorkerRead(method, path string) bool {
+	if method != http.MethodGet {
+		return false
+	}
+	rest, ok := strings.CutPrefix(path, "/api/kubernetes/api/v1/namespaces/")
+	if !ok {
+		return false
+	}
+	ns, resource, ok := strings.Cut(rest, "/")
+	if !ok || ns == "" {
+		return false
+	}
+	if resource == "events" {
+		return true
+	}
+	pod, ok := strings.CutPrefix(resource, "pods/")
+	name, subresource, _ := strings.Cut(pod, "/")
+	return ok && name != "" && (subresource == "" || subresource == "log")
+}
+
 // handleProxy 处理通过服务器代理的 HTTP 请求。它会根据请求的目标和路径，使用默认的代理传输将请求转发到目标地址。
 // target: 目标集群名称
 // path: 要访问的目标集群 Agent 的 Local Server 的路径
 func (s *Server) handleProxy(ctx *gin.Context) {
-	// 对应 GetDial 参数为
-	// - dialType = "default"
-	// - address = ctx.Param("target")
 	target := ctx.Param("target")
 	certMeta := GetCertMetaFromContext(ctx)
 	if !auth.PermissionChecker.HasAgentProxyPermission(certMeta, target) {
@@ -274,6 +287,14 @@ func (s *Server) handleProxy(ctx *gin.Context) {
 	}
 	proxy := httputil.NewSingleHostReverseProxy(url)
 	proxy.Transport = s.defaultProxyTransport
+	const nodePath = "/api/kubernetes/api/v1/nodes"
+	if path == nodePath || strings.HasPrefix(path, nodePath+"/") || isWorkerRead(ctx.Request.Method, path) {
+		if err := apis.ValidateAgentID(target); err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid cluster Agent ID"})
+			return
+		}
+		proxy.Transport = s.clusterProxyTransport
+	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
 		metrics.IncProxyError(target, classifyProxyError(err))
 		w.WriteHeader(http.StatusBadGateway)

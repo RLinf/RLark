@@ -1,4 +1,4 @@
-# Control-plane persistence preview only; this does not start containers.
+# Docker node execution preview; requires explicit node execution opt-in.
 # Replace namespace, tenant identity and nodeName with authorized existing scope.
 apiVersion: rlinf.io/v1alpha1
 kind: Task
@@ -21,11 +21,14 @@ spec:
         replicas: 2
     template:
       spec:
+        restartPolicy: Never
         nodeName: example-node
         containers:
           - name: main
             image: busybox:1.37
+            imagePullPolicy: Never
             command: [sh, -c, 'echo main']
           - name: helper
             image: busybox:1.37
+            imagePullPolicy: Never
             command: [sh, -c, 'echo helper']

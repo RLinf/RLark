@@ -19,6 +19,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
 	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/execution/trigger"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 func (c *Controller) recordVerifiedExecution(snapshot coordination.TaskSnapshot, result coordinator.ReconcileResult) {
@@ -98,6 +99,9 @@ func (c *Controller) fastCandidate(ctx context.Context, key types.NamespacedName
 	if err := c.ManagementClient.Get(ctx, key, &task); err != nil {
 		return fastExecution{}, false
 	}
+	if owner := task.Annotations[host.TaskClaimedTenantAnnotation]; owner != "" && owner != tenant.IDOf(&task) {
+		return fastExecution{}, false
+	}
 	if batchJobTaskFinished(&task) {
 		return fastExecution{}, false
 	}
@@ -115,6 +119,11 @@ func (c *Controller) fastCandidate(ctx context.Context, key types.NamespacedName
 	}
 	if _, found := verified.roots[root.UID]; !found {
 		return fastExecution{}, false
+	}
+	if c.observationScope != nil {
+		if ok, err := c.observationScope.verifyTaskPlacement(ctx, c.LocalKubeClient, &task, root.Namespace); err != nil || !ok {
+			return fastExecution{}, false
+		}
 	}
 	object, err := c.executionRootObject(ctx, root)
 	if err != nil {
@@ -152,7 +161,7 @@ func (c *Controller) fastCandidate(ctx context.Context, key types.NamespacedName
 }
 
 func (c *Controller) executionRootObject(ctx context.Context, ref agentruntime.ObjectRef) (client.Object, error) {
-	if c.observationScope != nil && (ref.Namespace != c.observationScope.Namespace || ref.RuntimeID != c.observationScope.RuntimeID) {
+	if c.observationScope != nil && (!c.observationScope.containsNamespace(ref.Namespace) || ref.RuntimeID != c.observationScope.RuntimeID) {
 		return nil, fmt.Errorf("execution root is outside observation scope")
 	}
 	observation, found := c.observationsByID[ref.ID]

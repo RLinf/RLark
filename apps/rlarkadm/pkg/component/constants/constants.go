@@ -33,14 +33,18 @@ const (
 
 // Constants used by the package.
 const (
-	DBConfigPath        = "/etc/rlark/db.yaml"
-	GatewayDBConfigPath = "/etc/rlark/gateway-db.yaml"
-	CertDir             = "/etc/rlark/certs"
-	KCPDataDir          = "/.kcp"
-	KCPEtcdDataDir      = "/.kcp/etcd-server"
-	KCPKubeconfigPath   = "/etc/kcp/admin.kubeconfig"
-	PostgresqlDataDir   = "/var/lib/postgresql/data"
-	PostgresqlInitDir   = "/docker-entrypoint-initdb.d"
+	DBConfigPath               = "/etc/rlark/db.yaml"
+	NodeAllocationDBConfigPath = "/etc/rlark/node-allocation-db.yaml"
+	NodeAllocationDBSecret     = "rlark-node-allocation-db"
+	GatewayDBConfigPath        = "/etc/rlark/gateway-db.yaml"
+	CertDir                    = "/etc/rlark/certs"
+	KCPDataDir                 = "/.kcp"
+	KCPEtcdDataDir             = "/.kcp/etcd-server"
+	KCPKubeconfigPath          = "/etc/kcp/admin.kubeconfig"
+	PostgresqlDataDir          = "/var/lib/postgresql/data"
+	PostgresqlInitDir          = "/docker-entrypoint-initdb.d"
+	TenantDomainDBSecret       = "rlark-tenant-domain-db"
+	TenantDomainDBConfigPath   = "/etc/rlark/tenant-domain-db.yaml"
 )
 
 // InitDBSQL is a constant value.

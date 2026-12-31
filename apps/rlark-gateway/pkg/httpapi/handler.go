@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	rlarkiov1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
+	businesstenant "github.com/rlinf/rlark/apps/rlark-gateway/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/archiveapi"
 	db "github.com/rlinf/rlark/apps/rlark/pkg/resourcequery"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
@@ -351,7 +353,7 @@ func jobTagListOptions(c *gin.Context, scope tenantScope) db.ListOptions {
 			Key: tenant.IDLabel, Op: "=", Value: tenantID,
 		})
 	}
-	scope.restrictListOptions(&opts)
+	scope.restrictListOptions(&opts, "jobs")
 	return opts
 }
 
@@ -366,8 +368,18 @@ func normalizeTenantMap(object map[string]any) {
 		labels = map[string]any{}
 		metadata["labels"] = labels
 	}
-	if value, _ := labels[tenant.IDLabel].(string); value == "" {
-		labels[tenant.IDLabel] = tenant.DefaultID
+	tenantID, _ := labels[tenant.IDLabel].(string)
+	if tenantID == "" {
+		tenantID = tenant.DefaultID
+		labels[tenant.IDLabel] = tenantID
+	}
+	annotations, _ := metadata["annotations"].(map[string]any)
+	stored, _ := annotations[tenant.CreatedByAnnotation].(string)
+	if canonical := businesstenant.CanonicalCreatorID(tenantID, stored); canonical != stored {
+		annotations[tenant.CreatedByAnnotation] = canonical
+		if annotations[tenant.CreatedByUsernameAnnotation] == nil {
+			annotations[tenant.CreatedByUsernameAnnotation] = stored
+		}
 	}
 }
 
@@ -379,72 +391,100 @@ func normalizeTenantMap(object map[string]any) {
 // object it is about to patch, the archive branch from the snapshot it is about
 // to recreate.
 func (g *Gateway) handleStartJob(c *gin.Context) {
-	name := c.Param("name")
+	ctx := c.Request.Context()
+	name, namespace := c.Param("name"), c.Query("namespace")
+	jobs := g.accessors["jobs"]
 
-	scope, ok := g.tenantScopeFor(c, "jobs")
+	scope, ok := g.tenantWriteScope(c, "jobs", true)
 	if !ok {
 		return
 	}
 
-	// 活跃 Job：KCP 有 CR，直接 Patch spec.stopped=false
-	existing, err := g.accessors["jobs"].get(c, c.Query("namespace"), name, metav1.GetOptions{})
-	if err == nil {
-		tenantID, tenantErr := tenantIDOfObject(existing)
-		if tenantErr != nil {
-			respondError(c, http.StatusInternalServerError, CodeInternalError, "failed to inspect object metadata")
+	existing, err := jobs.get(ctx, namespace, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if g.archiveClient == nil {
+			respondError(c, http.StatusServiceUnavailable, CodeUpstreamUnavailable, "core restore unavailable")
 			return
 		}
-		if !authorizeTenantObject(c, scope, tenantID) {
+		existing, err = g.restoreArchivedJob(ctx, scope, name, nil, writeRequest{})
+		if err != nil {
+			respondWriteLookupError(c, err)
 			return
 		}
-
-		// Starting a Job is also the explicit resume action for Tasks that a
-		// cluster or node drain stopped. Those Tasks stay Stopped across uncordon
-		// and undrain, so the drain markers have to be released here for the Job
-		// controller to dispatch them.
-		if job, ok := existing.(*rlarkiov1alpha1.Job); ok {
-			stoppedByClusterDrain, err := g.jobHasClusterDrainStops(c.Request.Context(), job)
-			if err != nil {
-				respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
-				return
-			}
-			stoppedByNodeDrain, err := g.jobHasNodeDrainStops(c.Request.Context(), job)
-			if err != nil {
-				respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
-				return
-			}
-			// Only an actual start needs the placement check. Re-applying start to a
-			// running Job must stay a no-op even if its Cluster has since gone offline.
-			if job.Spec.Suspended || stoppedByClusterDrain || stoppedByNodeDrain {
-				if err := g.validateJobPlacement(c, job, requestLanguage(c)); err != nil {
-					respondError(c, http.StatusConflict, CodeResourceConflict, err.Error())
-					return
-				}
-			}
-			if err := g.clearClusterDrainStopsForJob(c.Request.Context(), job); err != nil {
-				respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
-				return
-			}
-			if err := g.clearNodeDrainStopsForJob(c.Request.Context(), job); err != nil {
-				respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
-				return
-			}
-		}
-
-		patch := []byte(`{"spec":{"suspended":false}}`)
-		result, patchErr := g.accessors["jobs"].patch(c, c.Query("namespace"), name, patch)
-		if patchErr != nil {
-			respondError(c, http.StatusInternalServerError, CodeInternalError, patchErr.Error())
-			return
-		}
-		c.JSON(http.StatusOK, result)
-		return
-	}
-	// 只有 not found 时才走归档逻辑，其他错误直接返回
-	if !apierrors.IsNotFound(err) {
+	} else if err != nil {
 		respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
 		return
 	}
 
-	g.restoreCoreJob(c, scope)
+	job, ok := existing.(*rlarkiov1alpha1.Job)
+	if !ok || job == nil {
+		respondError(c, http.StatusInternalServerError, CodeInternalError, "Job metadata is unavailable")
+		return
+	}
+
+	// A controller can advance the version during admission. Bind every attempt
+	// to this instance and keep restoration outside the retry loop.
+	target := writeTarget{Object: job, retryBase: job}
+	var result any
+	for attempt := 1; ; attempt++ {
+		if err := scope.checkObject("jobs", job); err != nil {
+			respondKubeError(c, err.Error(), err)
+			return
+		}
+		// Starting also resumes Tasks stopped by a cluster or node drain.
+		stoppedByClusterDrain, err := g.jobHasClusterDrainStops(ctx, job)
+		if err != nil {
+			respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
+			return
+		}
+		stoppedByNodeDrain, err := g.jobHasNodeDrainStops(ctx, job)
+		if err != nil {
+			respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
+			return
+		}
+		// Domain and Node allocations can change even when the template does not.
+		grants, ok := g.authorizeJobScheduling(c, job)
+		if !ok {
+			return
+		}
+		// Only an actual start needs the placement check. Re-applying start to a
+		// running Job must stay a no-op even if its Cluster has since gone offline.
+		if job.Spec.Suspended || stoppedByClusterDrain || stoppedByNodeDrain {
+			if err := g.validateJobPlacement(ctx, job, grants, requestLanguage(c)); err != nil {
+				respondJobStartPlacementError(c, err)
+				return
+			}
+		}
+
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]any{"uid": job.UID, "resourceVersion": job.ResourceVersion},
+			"spec":     map[string]bool{"suspended": false},
+		})
+		if err != nil {
+			respondError(c, http.StatusInternalServerError, CodeInternalError, "cannot encode Job start")
+			return
+		}
+		result, err = jobs.patch(ctx, namespace, name, patch)
+		if err == nil {
+			break
+		}
+		if target.canRetryConflict(ctx, attempt, err) {
+			err = target.retryConflict(ctx, jobs, attempt, err)
+		}
+		if err != nil {
+			respondKubeError(c, err.Error(), err)
+			return
+		}
+		job = target.Object.(*rlarkiov1alpha1.Job)
+	}
+
+	if err := g.clearClusterDrainStopsForJob(ctx, job); err != nil {
+		respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	if err := g.clearNodeDrainStopsForJob(ctx, job); err != nil {
+		respondError(c, http.StatusInternalServerError, CodeInternalError, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, result)
 }

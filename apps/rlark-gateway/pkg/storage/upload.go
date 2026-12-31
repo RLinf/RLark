@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"mime"
 	"mime/multipart"
-	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -39,31 +40,37 @@ func (c *Client) UploadFileFromBytes(objectKey string, data []byte) error {
 	return c.UploadFile(objectKey, bytes.NewReader(data))
 }
 
-// 从 Content-Disposition 头中解析完整的文件名（包含路径）.
+// parseFullFilename keeps the folder path from the multipart header.
 func parseFullFilename(header *multipart.FileHeader) string {
-	contentDisposition := header.Header.Get("Content-Disposition")
-	if contentDisposition == "" {
+	value := header.Header.Get("Content-Disposition")
+	if value == "" {
 		return header.Filename
 	}
-
-	// 使用正则表达式匹配 filename="..."
-	re := regexp.MustCompile(`filename="([^"]*)"`)
-	matches := re.FindStringSubmatch(contentDisposition)
-	if len(matches) > 1 {
-		return matches[1]
+	_, params, err := mime.ParseMediaType(value)
+	if err != nil {
+		return ""
 	}
+	return params["filename"]
+}
 
-	// 如果正则匹配失败，尝试简单的字符串分割
-	if strings.Contains(contentDisposition, "filename=") {
-		parts := strings.Split(contentDisposition, "filename=")
-		if len(parts) > 1 {
-			filename := strings.Trim(parts[1], `"`)
-			return filename
+// ValidObjectPath validates a relative S3 key or listing prefix. Prefixes may
+// be empty or end with a slash. Ambiguous path components are rejected.
+func ValidObjectPath(key string, prefix bool) bool {
+	if key == "" {
+		return prefix
+	}
+	if strings.Contains(key, "\\") || strings.IndexFunc(key, unicode.IsControl) >= 0 {
+		return false
+	}
+	if prefix {
+		key = strings.TrimSuffix(key, "/")
+	}
+	for _, segment := range strings.Split(key, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
 		}
 	}
-
-	// 兜底返回原始文件名
-	return header.Filename
+	return true
 }
 
 // UploadFileFromMultipart uploads the fileFromMultipart.
@@ -80,6 +87,9 @@ func (c *Client) UploadFileFromMultipartWithOptions(fileHeader *multipart.FileHe
 	defer utils.CloseIO(file)
 
 	objectKey := parseFullFilename(fileHeader)
+	if !ValidObjectPath(objectKey, false) {
+		return "", ErrInvalidObjectKey
+	}
 
 	ctx := context.Background()
 	input := &s3.PutObjectInput{

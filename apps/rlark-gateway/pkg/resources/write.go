@@ -58,7 +58,12 @@ func DecodeUpdate[T any](body json.RawMessage, current *T) (*T, error) {
 			return nil, err
 		}
 	} else {
-		any(obj).(metav1.Object).SetResourceVersion(any(current).(metav1.Object).GetResourceVersion())
+		incoming, stored := any(obj).(metav1.Object), any(current).(metav1.Object)
+		// Tenant-scoped updates carry both preconditions from the authorization read.
+		// Other callers retain the current-version default of this accessor.
+		if incoming.GetUID() == "" || incoming.GetResourceVersion() == "" {
+			incoming.SetResourceVersion(stored.GetResourceVersion())
+		}
 	}
 	return obj, nil
 }

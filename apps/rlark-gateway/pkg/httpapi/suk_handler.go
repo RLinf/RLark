@@ -1,380 +1,306 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
-	"github.com/rlinf/rlark/apps/rlark/pkg/common"
-	gossh "golang.org/x/crypto/ssh"
-
 	"github.com/gin-gonic/gin"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	"github.com/rlinf/rlark/apps/rlark/pkg/log"
-)
-
-const (
-	sshKeyMaxRetries = 5
-	// sshKeyAddedAtAnnotationPrefix 是记录每个 user 公钥添加时间的 annotation 前缀。
-	// 完整 key = prefix + "." + user，value 是 RFC3339 字符串数组，与
-	// Secret.Data[user] 里按行分割的 key 一一对应。
-	sshKeyAddedAtAnnotationPrefix = "rlark.io/ssh-key-added-at"
+	"github.com/rlinf/rlark/apps/rlark/pkg/archiveapi"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 )
 
 type sshUserKeyItem struct {
-	Index     int    `json:"index"`
-	User      string `json:"user"`
-	PublicKey string `json:"public_key"`
-	AddedAt   string `json:"added_at"`
-	Notes     string `json:"notes,omitempty"`
+	LoginName string                 `json:"loginName"`
+	Status    *security.SSHKeyStatus `json:"status,omitempty"`
+	ID        string                 `json:"id"`
+	OwnerID   string                 `json:"ownerId,omitempty"`
+	Name      string                 `json:"name"`
+	User      string                 `json:"user"` // Compatibility label for older Gateway clients.
+	PublicKey string                 `json:"public_key"`
+	AddedAt   time.Time              `json:"added_at"`
+	Notes     string                 `json:"notes,omitempty"`
 }
 
 type createSSHUserKeyRequest struct {
-	User      string `json:"user" binding:"required"`
+	Name      string `json:"name"`
+	User      string `json:"user,omitempty"`
 	PublicKey string `json:"public_key" binding:"required"`
 	Notes     string `json:"notes,omitempty"`
 }
 
-func (g *Gateway) getSSHKeySecret(ctx context.Context) (*corev1.Secret, error) {
-	if g.rawClient == nil {
-		return nil, fmt.Errorf("raw kubernetes client not initialized")
+// SSH key catalogs require a single selected tenant, including for operators.
+func (g *Gateway) sshKeyTenant(c *gin.Context) (string, bool) {
+	scope, ok := g.declarationScope(c)
+	if !ok {
+		return "", false
 	}
-
-	secret, err := g.rawClient.CoreV1().Secrets(g.managementNamespace()).Get(ctx, common.SSHUserKeySecretName, metav1.GetOptions{})
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
+	if len(scope.tenants) != 1 {
+		respondError(c, http.StatusBadRequest, CodeInvalidArgument, "select a tenant via "+tenantHeader)
+		return "", false
 	}
-
-	return secret, nil
-}
-
-func (g *Gateway) ensureSSHKeySecret(ctx context.Context) (*corev1.Secret, error) {
-	secret, err := g.getSSHKeySecret(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	if secret != nil {
-		return secret, nil
-	}
-
-	secret = &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      common.SSHUserKeySecretName,
-			Namespace: g.managementNamespace(),
-		},
-		Data: make(map[string][]byte),
-	}
-
-	created, err := g.rawClient.CoreV1().Secrets(g.managementNamespace()).Create(ctx, secret, metav1.CreateOptions{})
-	if err != nil {
-		if errors.IsAlreadyExists(err) {
-			return g.getSSHKeySecret(ctx)
-		}
-		return nil, fmt.Errorf("create ssh key secret: %w", err)
-	}
-
-	return created, nil
-}
-
-func parseSSHKeysFromSecret(secret *corev1.Secret) map[string][]string {
-	result := make(map[string][]string)
-	for user, raw := range secret.Data {
-		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-		var keys []string
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line != "" {
-				keys = append(keys, line)
-			}
-		}
-
-		if len(keys) > 0 {
-			result[user] = keys
-		}
-	}
-
-	return result
-}
-
-// sshKeyAddedAtAnnotationKey 返回记录某 user 公钥添加时间数组的 annotation key。
-func sshKeyAddedAtAnnotationKey(user string) string {
-	return sshKeyAddedAtAnnotationPrefix + "." + user
-}
-
-// readSSHKeyAddedAts 读取某 user 所有公钥的添加时间数组。
-// 返回 nil 表示没有记录（老数据）。
-func readSSHKeyAddedAts(secret *corev1.Secret, user string) []time.Time {
-	if secret.Annotations == nil {
-		return nil
-	}
-	raw, ok := secret.Annotations[sshKeyAddedAtAnnotationKey(user)]
-	if !ok || raw == "" {
-		return nil
-	}
-	var timestamps []string
-	if err := json.Unmarshal([]byte(raw), &timestamps); err != nil {
-		return nil
-	}
-	result := make([]time.Time, 0, len(timestamps))
-	for _, ts := range timestamps {
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
-			result = append(result, t)
-		}
-	}
-	return result
-}
-
-// writeSSHKeyAddedAts 把某 user 的添加时间数组写回 annotations。
-// 长度为 0 时删除该 annotation。
-func writeSSHKeyAddedAts(secret *corev1.Secret, user string, ats []time.Time) {
-	key := sshKeyAddedAtAnnotationKey(user)
-	if len(ats) == 0 {
-		delete(secret.Annotations, key)
-		return
-	}
-	if secret.Annotations == nil {
-		secret.Annotations = make(map[string]string)
-	}
-	timestamps := make([]string, len(ats))
-	for i, t := range ats {
-		timestamps[i] = t.UTC().Format(time.RFC3339)
-	}
-	data, err := json.Marshal(timestamps)
-	if err != nil {
-		return
-	}
-	secret.Annotations[key] = string(data)
-}
-
-// sshKeyAddedAt 读取某 user 第 index 个公钥的添加时间。
-// 老数据没有 annotation 时回落到 secret.CreationTimestamp。
-func sshKeyAddedAt(secret *corev1.Secret, user string, index int) time.Time {
-	ats := readSSHKeyAddedAts(secret, user)
-	if index >= 0 && index < len(ats) {
-		return ats[index]
-	}
-	return secret.CreationTimestamp.Time
+	return scope.tenants[0], true
 }
 
 func (g *Gateway) handleListSSHUserKeys(c *gin.Context) {
-	if g.config.CoreSecurity {
-		g.listCorePublicKeys(c)
+	tenantID, ok := g.sshKeyTenant(c)
+	if !ok {
 		return
 	}
-	logger := log.FromContext(c.Request.Context())
-	secret, err := g.getSSHKeySecret(c.Request.Context())
-	if err != nil {
-		logger.Error(err, "failed to get ssh key secret")
-		respondError(c, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("failed to get ssh keys: %v", err))
-		return
-	}
-
-	if secret == nil {
-		c.JSON(http.StatusOK, []sshUserKeyItem{})
-		return
-	}
-
-	userFilter := c.Query("user")
-	keysByUser := parseSSHKeysFromSecret(secret)
-
-	// Starts as an empty slice, not a nil one: a nil slice serializes to null and
-	// would make the same endpoint answer null here but [] on the missing-secret
-	// branch above.
-	items := []sshUserKeyItem{}
-	for user, keys := range keysByUser {
-		if userFilter != "" && user != userFilter {
-			continue
+	operator := c.GetString(authRoleKey) == roleAdmin
+	var owner, login string
+	if !operator {
+		owner, _, ok = g.resolveCreatorIdentity(c)
+		if !ok {
+			return
 		}
-		for i, key := range keys {
-			items = append(items, sshUserKeyItem{
-				Index:     i,
-				User:      user,
-				PublicKey: key,
-				AddedAt:   sshKeyAddedAt(secret, user, i).UTC().Format(time.RFC3339),
-			})
+		if owner == "" {
+			respondError(c, http.StatusForbidden, CodeForbidden, "a tenant user identity is required")
+			return
+		}
+		login = personalLogin(owner)
+	}
+	catalog, ok := g.sshCatalog(c, tenantID, login)
+	if !ok {
+		return
+	}
+	filter := c.Query("user")
+	result := []sshUserKeyItem{}
+	for _, record := range catalog {
+		if (operator || (owner != "" && record.OwnerID == owner)) && (filter == "" || record.Name == filter) {
+			if operator && record.Status != nil {
+				record.Status = &security.SSHKeyStatus{Fingerprint: record.Status.Fingerprint, KeyType: record.Status.KeyType}
+			}
+			result = append(result, record)
 		}
 	}
-
-	c.JSON(http.StatusOK, items)
+	c.Header(tenantHeader, tenantID)
+	c.JSON(http.StatusOK, result)
 }
 
-func findSSHKeyDuplicate(keysByUser map[string][]string, user, publicKey string) string {
-	if _, exists := keysByUser[user]; exists {
-		return "public key name already exists"
+func (g *Gateway) handleSSHDirectory(c *gin.Context) {
+	tenantID, ok := g.sshKeyTenant(c)
+	if !ok {
+		return
 	}
-	for _, keys := range keysByUser {
-		for _, key := range keys {
-			if key == publicKey {
-				return "public key already exists"
-			}
+	rows, ok := g.sshDirectory(c, tenantID)
+	if ok {
+		c.Header(tenantHeader, tenantID)
+		c.JSON(http.StatusOK, rows)
+	}
+}
+
+// The picker and workload admission share the same personal scope. Operator
+// inventory access does not confer permission to grant another user's keys.
+func (g *Gateway) sshDirectory(c *gin.Context, tenantID string) ([]sshUserKeyItem, bool) {
+	if c.GetString(authSubjectKey) == "" || c.GetString(authRoleKey) != "user" {
+		respondError(c, 403, CodeForbidden, "a tenant user identity is required")
+		return nil, false
+	}
+	owner, _, ok := g.resolveCreatorIdentity(c)
+	if !ok {
+		return nil, false
+	}
+	active, err := g.sshMemberActive(c.Request.Context(), tenantID, owner)
+	if err != nil {
+		sshError(c, err)
+		return nil, false
+	}
+	if !active || owner == "" {
+		respondError(c, 403, CodeForbidden, "active tenant membership required")
+		return nil, false
+	}
+	rows, ok := g.sshCatalog(c, tenantID, personalLogin(owner))
+	if !ok {
+		return nil, false
+	}
+	result := []sshUserKeyItem{}
+	for _, k := range rows {
+		if k.OwnerID == owner {
+			k.Notes = ""
+			k.Status = nil
+			result = append(result, k)
 		}
 	}
-	return ""
+	return result, true
+}
+
+func (g *Gateway) personalSSHScope(c *gin.Context) (string, string, bool) {
+	tenantID, ok := g.sshKeyTenant(c)
+	if !ok {
+		return "", "", false
+	}
+	owner := c.GetString(authSubjectKey)
+	if owner == "" || c.GetString(authRoleKey) == roleAdmin {
+		respondError(c, 403, CodeForbidden, "a tenant user identity is required")
+		return "", "", false
+	}
+	owner, _, ok = g.resolveCreatorIdentity(c)
+	if !ok {
+		return "", "", false
+	}
+	return tenantID, owner, true
 }
 
 func (g *Gateway) handleCreateSSHUserKey(c *gin.Context) {
-	if g.config.CoreSecurity {
-		var req createSSHUserKeyRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			respondError(c, http.StatusBadRequest, CodeInvalidRequestBody, "invalid request body")
-			return
-		}
-		g.createCorePublicKey(c, req)
+	tenantID, owner, ok := g.personalSSHScope(c)
+	if !ok {
 		return
 	}
-	logger := log.FromContext(c.Request.Context())
-
 	var req createSSHUserKeyRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		respondError(c, http.StatusBadRequest, CodeInvalidRequestBody, "invalid request body")
+	if err := archiveapi.DecodeRequest(c.Writer, c.Request, &req); err != nil {
+		respondError(c, 400, CodeInvalidRequestBody, "invalid public key request")
 		return
 	}
-
-	if req.PublicKey == "" {
-		respondError(c, http.StatusBadRequest, CodeInvalidRequest, "public_key is required")
+	if req.Name == "" {
+		req.Name = req.User
+	}
+	if req.User != "" && req.User != req.Name {
+		respondError(c, 400, CodeInvalidArgument, "conflicting SSH key names")
 		return
 	}
-
-	req.User = strings.TrimSpace(req.User)
-	if req.User == "" {
-		respondError(c, http.StatusBadRequest, CodeInvalidRequest, "user is required")
-		return
-	}
-
-	pubKey, _, _, _, err := gossh.ParseAuthorizedKey([]byte(req.PublicKey))
+	input, err := personalInput(owner, req)
 	if err != nil {
-		respondError(c, http.StatusBadRequest, CodeInvalidRequest, fmt.Sprintf("invalid public key: %v", err))
+		sshError(c, err)
 		return
 	}
-
-	normalizedKey := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pubKey)))
 	ctx := c.Request.Context()
-
-	for attempt := 0; attempt < sshKeyMaxRetries; attempt++ {
-		secret, err := g.ensureSSHKeySecret(ctx)
-		if err != nil {
-			logger.Error(err, "failed to ensure ssh key secret")
-			respondError(c, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("failed to access ssh key store: %v", err))
-			return
-		}
-
-		if secret.Data == nil {
-			secret.Data = make(map[string][]byte)
-		}
-
-		keysByUser := parseSSHKeysFromSecret(secret)
-		if duplicate := findSSHKeyDuplicate(keysByUser, req.User, normalizedKey); duplicate != "" {
-			respondError(c, http.StatusConflict, CodeResourceAlreadyExists, duplicate)
-			return
-		}
-
-		lines := []string{normalizedKey}
-		secret.Data[req.User] = []byte(strings.Join(lines, "\n"))
-
-		// 记录添加时间：按 user 存 RFC3339 数组到 annotation，
-		// index 与 Data 里的行号一一对应。老数据没有 annotation 时
-		// 列表接口会回落到 secret.CreationTimestamp。
-		// 当前 create 逻辑是覆盖该 user 的所有 key，所以这里直接重置为单元素。
-		writeSSHKeyAddedAts(secret, req.User, []time.Time{time.Now()})
-
-		_, err = g.rawClient.CoreV1().Secrets(g.managementNamespace()).Update(ctx, secret, metav1.UpdateOptions{})
-		if err != nil {
-			if errors.IsConflict(err) {
-				logger.Info("conflict updating ssh key secret, retrying", "attempt", attempt+1)
-				continue
-			}
-			logger.Error(err, "failed to update ssh key secret")
-			respondError(c, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("failed to save ssh key: %v", err))
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{"ok": true, "user": req.User})
+	active, err := g.sshMemberActive(ctx, tenantID, owner)
+	if err != nil {
+		sshError(c, err)
 		return
 	}
+	if !active {
+		respondError(c, 403, CodeForbidden, "active tenant membership required")
+		return
+	}
+	store, err := g.keyManager()
+	if err != nil {
+		sshError(c, err)
+		return
+	}
+	k, err := store.Create(ctx, tenantID, input)
+	if errors.Is(err, security.ErrConflict) {
+		// Preserve the duplicate-material hint without sending the tenant
+		// inventory (or any other account's device information) to the UI.
+		if keys, lookupErr := listSSHKeys(ctx, store, tenantID, ""); lookupErr == nil {
+			material, parseErr := sshKeyMaterial(input.PublicKey)
+			for _, key := range keys {
+				if other, err := sshKeyMaterial(key.PublicKey); parseErr == nil && err == nil && other == material {
+					respondErrorWithDetails(c, http.StatusConflict, CodeResourceConflict, "public key already registered in this tenant", map[string]any{"reason": "ssh_public_key_registered"})
+					return
+				}
+			}
+		}
+	}
+	if err != nil {
+		sshError(c, err)
+		return
+	}
+	item, err := sshItem(tenantID, *k)
+	if err != nil || item.OwnerID != owner {
+		sshError(c, security.ErrConflict)
+		return
+	}
+	c.JSON(http.StatusOK, item)
+}
 
-	respondError(c, http.StatusConflict, CodeResourceConflict, "failed to update ssh key secret after retries: too many conflicts")
+func (g *Gateway) handleRenameSSHUserKey(c *gin.Context) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if archiveapi.DecodeRequest(c.Writer, c.Request, &req) != nil || !validKeyName(req.Name) {
+		respondError(c, 400, CodeInvalidRequestBody, "valid key name required")
+		return
+	}
+	g.mutatePersonalKey(c, req.Name)
 }
 
 func (g *Gateway) handleDeleteSSHUserKey(c *gin.Context) {
-	if g.config.CoreSecurity {
-		g.deleteCorePublicKey(c)
+	g.mutatePersonalKey(c, "")
+}
+
+func (g *Gateway) mutatePersonalKey(c *gin.Context, name string) {
+	scope, owner, ok := g.personalSSHScope(c)
+	if !ok {
 		return
 	}
-	logger := log.FromContext(c.Request.Context())
-
-	user := c.Query("user")
-	indexStr := c.Param("id")
-	if user == "" {
-		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "user query parameter is required")
-		return
-	}
-
-	index, err := strconv.Atoi(indexStr)
-	if err != nil {
-		respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "invalid key index")
-		return
-	}
-
+	id := c.Param("id")
 	ctx := c.Request.Context()
-
-	for attempt := 0; attempt < sshKeyMaxRetries; attempt++ {
-		secret, err := g.getSSHKeySecret(ctx)
-		if err != nil || secret == nil {
-			respondError(c, http.StatusNotFound, CodeResourceNotFound, "no ssh keys found")
-			return
-		}
-
-		raw, ok := secret.Data[user]
-		if !ok {
-			respondError(c, http.StatusNotFound, CodeResourceNotFound, "no keys found for user")
-			return
-		}
-
-		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-		if index < 0 || index >= len(lines) {
-			respondError(c, http.StatusBadRequest, CodeInvalidQueryParameter, "key index out of range")
-			return
-		}
-
-		lines = append(lines[:index], lines[index+1:]...)
-		if len(lines) > 0 {
-			secret.Data[user] = []byte(strings.Join(lines, "\n"))
-		} else {
-			delete(secret.Data, user)
-		}
-
-		// 同步删除 annotation 里对应 index 的添加时间
-		addedAts := readSSHKeyAddedAts(secret, user)
-		if index < len(addedAts) {
-			addedAts = append(addedAts[:index], addedAts[index+1:]...)
-		}
-		writeSSHKeyAddedAts(secret, user, addedAts)
-
-		_, err = g.rawClient.CoreV1().Secrets(g.managementNamespace()).Update(ctx, secret, metav1.UpdateOptions{})
+	store, err := g.keyManager()
+	if err != nil {
+		sshError(c, err)
+		return
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		k, err := store.GetPublicKey(ctx, scope, id)
 		if err != nil {
-			if errors.IsConflict(err) {
-				logger.Info("conflict updating ssh key secret, retrying", "attempt", attempt+1)
-				continue
-			}
-			logger.Error(err, "failed to update ssh key secret")
-			respondError(c, http.StatusInternalServerError, CodeInternalError, fmt.Sprintf("failed to delete ssh key: %v", err))
+			sshError(c, err)
 			return
 		}
-
+		if k.ID != id || k.TenantID != scope || k.ManagedBy != gatewayManager {
+			sshError(c, security.ErrNotFound)
+			return
+		}
+		cfg, err := readConfig(*k)
+		if err != nil {
+			sshError(c, err)
+			return
+		}
+		if cfg.OwnerID != owner {
+			sshError(c, security.ErrNotFound)
+			return
+		}
+		if name == "" {
+			err = store.DeletePublicKey(ctx, scope, id, k.Version)
+		} else {
+			// Retain opaque additions made by other versions of this manager.
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(k.ManagerConfig, &fields) != nil {
+				sshError(c, security.ErrConflict)
+				return
+			}
+			fields["name"], _ = json.Marshal(name)
+			req := k.Input()
+			req.ManagerRef = name
+			req.ManagerConfig, err = json.Marshal(fields)
+			if err != nil {
+				sshError(c, security.ErrConflict)
+				return
+			}
+			active, lookupErr := g.sshMemberActive(ctx, scope, owner)
+			if lookupErr != nil {
+				sshError(c, lookupErr)
+				return
+			}
+			req.AccessPolicy = personalPolicy(active)
+			err = store.Update(ctx, scope, id, k.Version, req)
+		}
+		if errors.Is(err, security.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			sshError(c, err)
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 		return
 	}
+	sshError(c, security.ErrConflict)
+}
 
-	respondError(c, http.StatusConflict, CodeResourceConflict, "failed to delete ssh key secret after retries: too many conflicts")
+func sshError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, security.ErrCatalog):
+		respondError(c, 503, CodeUpstreamUnavailable, "SSH key store unavailable")
+	case errors.Is(err, security.ErrInvalid):
+		respondError(c, 400, CodeInvalidArgument, "invalid SSH key request")
+	case errors.Is(err, security.ErrNotFound):
+		respondError(c, 404, CodeResourceNotFound, "SSH key not found")
+	case errors.Is(err, security.ErrConflict):
+		respondError(c, 409, CodeResourceConflict, "SSH key or manager configuration conflict")
+	default:
+		respondError(c, 503, CodeUpstreamUnavailable, "SSH key store unavailable")
+	}
 }

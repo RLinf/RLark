@@ -63,10 +63,12 @@ func newKubernetesExecutionCoordinator(ctx context.Context, kubeClient client.Cl
 	if kubeClient == nil {
 		return nil, fmt.Errorf("local Kubernetes client is required")
 	}
-	// StaticProvider currently places every realizable Task in the historical
-	// data-plane namespace. TODO(environment): resolve per-tenant placement as an
-	// explicit environment binding when a persistent tenant provider is added.
-	namespace := func(agentruntime.TaskIdentity) string { return tenant.DefaultNamespace }
+	// Both the Adapter and Runtime use the identity frozen by the Host. An
+	// invalid ID yields no target, which both consumers reject.
+	namespace := func(task agentruntime.TaskIdentity) string {
+		name, _ := tenant.WorkloadNamespace(task.TenantID)
+		return name
+	}
 	provider := kubernetesruntime.New(kubeClient, kubeClient.Scheme(), namespace)
 	runtimeInfo, err := provider.Info(ctx)
 	if err != nil {
@@ -145,7 +147,7 @@ func NewKubernetesHost(controller *Controller, execution *coordinator.Coordinato
 	bundle := host.Bundle{
 		RuntimeSelector: selector,
 		Decoder:         host.TaskDecoderFunc(compatibility.DecodeTask),
-		Executor:        host.CoordinatorExecutor{Coordinator: execution, Selector: selector},
+		Executor:        placementExecutor{CoordinatorExecutor: host.CoordinatorExecutor{Coordinator: execution, Selector: selector}, local: controller.LocalKubeClient},
 		Implementations: implementations,
 		Lifecycle:       kubernetesLifecycle{controller: controller},
 		// Full reconciliation must report the observed Workload state itself.
@@ -155,6 +157,9 @@ func NewKubernetesHost(controller *Controller, execution *coordinator.Coordinato
 		StatusFromReconcile: kubernetesWorkloadStatusIntent,
 		AfterExecution:      controller.recordVerifiedExecution,
 		Admit: func(ctx context.Context, input host.LifecycleInput) error {
+			if err := checkLegacyTaskObjects(ctx, controller.LocalKubeClient, input.Snapshot.Identity); err != nil {
+				return err
+			}
 			return execution.AdmitTask(ctx, input.Snapshot)
 		},
 		AdmissionRequired: func(input host.LifecycleInput) bool {

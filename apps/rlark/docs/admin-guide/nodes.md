@@ -144,11 +144,16 @@ Unmanaging (取消纳管) is rejected with `409 Conflict` while any Task's `stat
 
 Drain the node first and wait until all tasks are rescheduled or stopped (the `Draining` condition reaches reason `DrainComplete`). The rejection response lists offending Task names. Cordon the management Node (`spec.unschedulable=true`) before unmanage, including disconnected Nodes. Scope and instance requirements are defined in the [API reference](../api/reference.md).
 
-The console uses `status.activeWorkloads.rlarkManaged` as a workload hint; it
-excludes non-RLark system Pods. Some console paths still permit attempting unmanage
-on an uncordoned offline Node. The API nevertheless requires cordon and rejects
-remaining Task observations with `409 Conflict`. Pause scheduling through the
-management API first when the console does not offer that action.
+In **Cluster list**, open a cluster and select **Nodes**. The unmanaged node
+panel distinguishes an empty Kubernetes cluster from a cluster whose nodes
+are all managed. If the inventory is unavailable, check the cluster Agent
+connection and permissions to list, get and patch Nodes. Refresh the inventory
+before retrying a label change whose outcome is unclear.
+
+Choose **Pause Schedule** even for a disconnected node. The console enables
+**Unmanage** when scheduling is paused and `status.activeWorkloads.rlarkManaged`
+is zero. This hint excludes system Pods. The API checks Task observations
+independently and can still reject the request with `409 Conflict`.
 
 The delete entry point releases every `spec.drainRequests` entry that targets the node from affected Tasks before deleting the CR, so those Tasks resume even when the Node Agent is offline and can no longer reconcile the node. As a last-resort fallback, the control plane adds the `rlark.io/node-drain-request-cleanup` finalizer to every Node: if the object is deleted through another path, such as `kubectl delete`, the finalizer performs the same release before deletion completes. This fallback does not depend on the Gateway or the Node Agent being online.
 
@@ -156,8 +161,31 @@ When the label-removal entry point is used, the Agent stops reporting the node a
 
 ## Node Labels and Managed Metadata
 
-Choose the management metadata editor for administrator descriptions, Spec through
-the API for continuous backend maintenance, or a relay for a one-shot native edit.
+Choose Management properties for administrator descriptions, or Data-plane metadata
+for continuous backend maintenance and supported one-shot native edits. Direct API
+clients use the corresponding Spec or relay routes.
+The metadata table provides search, label/annotation switching and shared pagination
+with page-size selection. Unsupported one-shot editing/deletion on Docker/Raw and
+one-shot operations on maintained keys remain visible but disabled with reasons.
+Maintained keys use intent editing or release instead; reserved system keys remain
+read-only. Node-list actions and their pending indicators distinguish namespace/name,
+and local updates do not apply a response to a replacement UID. A drain response
+without an updated object triggers a fresh read rather than a fabricated operation.
+Maintenance feedback localizes known states while retaining the machine value on
+hover and unknown states verbatim. Missing feedback is explicitly unreported, not
+success. The console shows label and annotation feedback summaries at the same time
+with `observedAt`; current status requires matching `observedGeneration`,
+`desiredRevision`, and, for `Applied`, `appliedRevision` and a valid observation
+time. Older-generation or wrong-revision feedback is marked stale rather than
+current success. A one-shot, delete or maintained write with an unconfirmed result
+is not retried automatically: the editor keeps the draft and error context, requires
+re-reading and verifying the Node before an explicit submission, and prompts before
+discarding an unconfirmed warning. Re-reading uses the fresh Node as the next
+compare baseline. If it confirms that a maintained or release intent is already
+present, the editor closes and refreshes instead of offering a duplicate submission;
+otherwise the operator may explicitly submit again. Local validation or preflight
+failures never claim that a write result is unconfirmed. Dialog action bars remain
+outside the scrollable form/preview region.
 The maps and their separate [write boundaries](../api/reference.md#node-metadata-write-boundaries)
 are defined in the API reference. Do not assume an observed backend value is
 administrator configuration. Inspect ambiguous legacy management metadata before
@@ -169,9 +197,11 @@ When discovery or cleanup reports an instance conflict, wait for a fresh
 observation and investigate same-name replacement; do not force deletion using
 stale evidence. Cleanup mechanisms and retry boundaries are in the
 [Node package documentation](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/node/README.md).
-Docker/Raw observations describe private Agent state, not Docker/container metadata.
-Do not store secrets in Node annotations: backend observations are visible to
-authorized readers of the management Node.
+Docker/Raw observations describe private Agent state, not Docker/container metadata
+or container/process labels; the console labels this source in the metadata editor.
+Do not store credentials, private keys or other secrets in management properties or
+Node annotations: annotations are not protected as Secrets, and backend observations
+are visible to authorized readers of the management Node.
 
 ### Continuously maintained backend annotations
 
@@ -321,7 +351,35 @@ Docker/Raw uses private files rather than native Node metadata; see
   [Node reconciler](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/agent/controllers/node/README.md).
   Docker/Raw private persistence and recovery are in
   [node service access](node-service-access.md). Neither path grants execution.
-- The administrator label editor makes individual backend label changes through `patch-labels`; it does not save `spec.nodeLabels` or request continuous maintenance. Continuous-maintenance editors are not available. The API-only `patch-annotations` relay similarly edits native Kubernetes annotations without saving `spec.nodeAnnotations`; no annotation relay UI is available. For the request format, limits and ownership restrictions, see the [API reference](../api/reference.md#node-metadata-write-boundaries).
+- Administrator node details use **Overview / Management properties / Data-plane metadata**.
+  Management properties are edited in a floating dialog and write only explicitly
+  changed management annotations. Clearing saves an empty string; category selection
+  writes canonical booleans, including false values, without deleting legacy metadata.
+  Data-plane metadata separates desired `spec.nodeLabels` / `spec.nodeAnnotations`
+  from actual observations and application feedback. Reserved keys are read-only.
+  **Maintain** writes durable intent; **Release** removes that intent and requests
+  ownership-checked cleanup, not preservation of the current backend value.
+  For unmanaged keys on Kubernetes, **One-shot edit** and **Delete** use the respective
+  `patch-labels` / `patch-annotations` relay without modifying Spec. Docker/Raw offers
+  continuous maintenance only. Current-generation feedback and observed state must be
+  checked after submission. The console re-reads instance identity and detects changes
+  before Spec writes; it does not adopt ownership conflicts or provide recovery APIs.
+  For limits and ownership restrictions, see the [API reference](../api/reference.md#node-metadata-write-boundaries).
+
+List multi-selection reveals **Batch edit** and opens a floating panel. Only enabled
+management properties change; clearing stores explicit empty values. **Preview changes**
+shows the target nodes and before/after values before **Confirm apply**. Each target is
+re-read and checked by UID before saving. Results are per node, not transactional;
+the retry action targets failed nodes only and never repeats successful writes.
+If a failed response follows a completed write, retry re-reads the target and
+recognizes the already-matching values instead of issuing the same patch again.
+Concurrent changes require closing and reopening against refreshed state. Pending
+requests disable dismissal. Unsubmitted edits prevent in-app navigation until the
+editor is closed or canceled; cancellation prompts before discarding changes.
+Browser back/forward navigation follows the same guard. A failed periodic refresh
+retains the last loaded Nodes and editor drafts while displaying the error.
+Administrator Node links carry namespace and name; legacy name-only links resolve
+only when exactly one visible Node matches, otherwise select it from the list.
 
 ### One-shot native metadata edits
 
@@ -341,22 +399,24 @@ inspect native state after an uncertain relay result before retrying. Install
 matching Gateway and Agent versions; an Agent without annotation relay support
 rejects the patch. Docker, Raw and NodeOnly do not support this relay.
 
-The current console label editor can include reserved observed keys in its patch.
-Such a request is rejected as a whole, even if a custom key was the intended edit.
-Use the API with only the intended custom keys; do not delete system keys or
-ownership records to make the editor succeed. Request restrictions are in the
+The data-plane metadata editor keeps reserved observed keys read-only and sends
+only the selected custom key. Do not delete system keys or ownership records to
+make a conflicting edit succeed. Request restrictions are in the
 [API reference](../api/reference.md#node-metadata-write-boundaries).
 
 ### Editing administrator metadata
 
-Administrators edit this metadata from each Node's management panel in the administrator console. A batch editor is also available: select Nodes in the list, enable only the fields to change, and apply. Disabled fields keep their current values, and clearing an enabled field removes its annotation. A Node may belong to multiple categories and carry both a GPU model and an embodied-device model. These annotations are preserved when the Agent refreshes Kubernetes-discovered state.
+Administrators edit this metadata from the Node's Management properties tab in the administrator console. A batch editor is also available: select Nodes in the list, enable only the fields to change, and apply. Disabled fields keep their current values, and clearing an enabled field stores an explicit empty string. Management properties include location, region (`rlark.io/region`), GPU model, device model, and categories; a Node may belong to multiple categories and carry both a GPU model and an embodied-device model. These annotations are preserved when the Agent refreshes Kubernetes-discovered state.
 
-The current console sends deletion markers when clearing text or deselecting a
-category. Deletion can restore legacy reads in Gateway and Job matching; it does
-not express an explicit empty description. For explicit clearing, use the
-management API and the [description contract](../api/reference.md#effective-descriptions-and-placement)
-to set a text value to `""` or all three category booleans to `"false"`. Console
-description display and grouping limitations are described in
+For a field with an existing management annotation, **Remove override** deletes that
+annotation through the Node merge patch (`metadata.annotations[key] = null`) after
+confirmation, restoring legacy/observed compatibility reads; it is distinct from
+clearing the value to `""`, which retains the key and stops fallback. Removal keeps
+other fields and sends UID/resource-version preconditions. Text clearing stores `""`;
+category edits write all three canonical booleans and use `"false"` for deselected
+categories. Legacy values are not deleted. API clients use the same
+[description contract](../api/reference.md#effective-descriptions-and-placement).
+Console description display and grouping semantics are described in
 [Clusters and Nodes](../user-guide/clusters-nodes.md#node-categories-and-visibility).
 
 ### Node visibility in the business workspace
@@ -366,6 +426,8 @@ visibility. Classification and console visibility do not grant workload support
 or bypass backend placement checks.
 
 ## Inspecting Node Resources
+
+In **Cluster List → Cluster Details → Node Resources**, **Task Count** shows the distinct Jobs with active Workers on each node. Hover over a count to see the Job names. Stop or move active workloads before reclaiming a node. A blank count does not guarantee that reclaim is available. The server checks current usage.
 
 Open the administrator console → Nodes to view and manage nodes:
 

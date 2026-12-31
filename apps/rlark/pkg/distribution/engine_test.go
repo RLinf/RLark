@@ -573,3 +573,28 @@ func ownedConfigMap(declaration *corev1.Secret, mode Mode, namespace string, uid
 		},
 	}}
 }
+
+func TestEngineTracksNewCopyDuringBlockedMigration(t *testing.T) {
+	ctx := t.Context()
+	decl := testDeclaration(DeliverySecretType, DeliveryMode)
+	old := NamespaceIdentity{Name: "tenant-old", UID: "old-ns", Phase: corev1.NamespaceActive}
+	newTarget := NamespaceIdentity{Name: "tenant-new", UID: "new-ns", Phase: corev1.NamespaceActive}
+	engine, target, store, _ := newTestEngine(t, DeliveryMode, decl, staticNamespaces{items: []NamespaceIdentity{old}})
+	_, err := engine.Reconcile(ctx, decl)
+	require.NoError(t, err)
+	engine.Namespaces = staticNamespaces{items: []NamespaceIdentity{newTarget}}
+	engine.BeforeDelete = func(context.Context, *corev1.Secret, InventoryItem) error { return errors.New("consumer remains") }
+	_, err = engine.Reconcile(ctx, decl)
+	require.ErrorContains(t, err, "consumer remains")
+	require.Len(t, store.inventory.Items, 2)
+	// A deletion between the failed migration and its retry must find both copies.
+	engine.BeforeDelete = nil
+	now := metav1.Now()
+	decl.DeletionTimestamp = &now
+	_, err = engine.Reconcile(ctx, decl)
+	require.NoError(t, err)
+	for _, ns := range []string{old.Name, newTarget.Name} {
+		_, err := target.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).Namespace(ns).Get(ctx, "runtime-config", metav1.GetOptions{})
+		require.True(t, apierrors.IsNotFound(err), "%s: %v", ns, err)
+	}
+}

@@ -14,6 +14,7 @@ const (
 // CertificateIssue is a synchronous issuance request. Exactly one profile
 // payload is allowed. Server-generated private keys are returned, not stored.
 type CertificateIssue struct {
+	Scope    *AccessScope         `json:"scope,omitempty"`
 	Profile  string               `json:"profile"`
 	Agent    *AgentCertificate    `json:"agent,omitempty"`
 	Node     *NodeCertificate     `json:"node,omitempty"`
@@ -59,6 +60,9 @@ type CertificateRevocation struct {
 }
 
 func (r CertificateIssue) Validate() error {
+	if r.Scope != nil && (r.Scope.ClusterUID == "" || r.Scope.TenantID == "" || (r.Profile != ProfileAgent && r.Profile != ProfileNodeService)) {
+		return ErrInvalid
+	}
 	n := 0
 	if r.Agent != nil {
 		n++

@@ -30,5 +30,17 @@ func PostgreSQLBootstrapSQL(cfg *types.DeployConfig) (string, error) {
 		fmt.Fprintf(&sql, "ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO %s;\n", identifier(migration.User), identifier(runtime.User))
 		sql.WriteString("\\connect postgres\n")
 	}
+	if reader := cfg.NodeAllocationDB; reader != nil {
+		role := identifier(reader.User)
+		fmt.Fprintf(&sql, "SET standard_conforming_strings = on;\nCREATE ROLE %s LOGIN PASSWORD %s NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;\n", role, literal(reader.Password))
+		fmt.Fprintf(&sql, "ALTER ROLE %s SET default_transaction_read_only = on;\nGRANT CONNECT ON DATABASE %s TO %s;\n", role, identifier(reader.Database), role)
+		fmt.Fprintf(&sql, "\\connect %s\nGRANT USAGE ON SCHEMA public TO %s;\n\\connect postgres\n", identifier(reader.Database), role)
+	}
+	if n := cfg.TenantNetwork; n != nil {
+		w := n.Database
+		role, database := identifier(w.User), identifier(w.Database)
+		fmt.Fprintf(&sql, "CREATE ROLE %s LOGIN PASSWORD %s NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;\n", role, literal(w.Password))
+		fmt.Fprintf(&sql, "GRANT CONNECT ON DATABASE %s TO %s;\n\\connect %s\nGRANT USAGE ON SCHEMA public TO %s;\n", database, role, database, role)
+	}
 	return sql.String(), nil
 }
