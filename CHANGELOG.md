@@ -5,6 +5,70 @@ All notable changes to RLark will be documented in this file.
 This file is maintained by hand. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-31
+
+RLark adds tenant-scoped workspaces, accounts and resource allocation. Operators upgrading from
+0.1.1 should prepare the databases and node assignments before resuming tenant workloads.
+
+### Added
+
+- **Tenant administration.** Operators can create tenants, assign and reclaim nodes, and manage membership.
+  Members can manage their account, password and personal SSH keys in the console.
+- **Tenant networking and scheduling.** The controller can provision a default network domain for each
+  tenant. Job placement uses the tenant’s assigned nodes when allocation-based scheduling is enabled.
+- **Direct cluster access (preview).** A configured Gateway can reach Pod logs and WebTerminal directly
+  on selected Kubernetes clusters. Relay remains the default.
+- **Linux node execution (preview).** An explicitly bound UniversalPod task can run on an opted-in
+  local Docker node. Kubernetes workload execution also remains in preview. Raw workload execution is planned.
+
+### Fixed
+
+- Improve job phase recovery and allow archived jobs to restart. Cloning a job uses the new submitter’s identity.
+- Improve node allocation feedback and recovery of tenant resource ownership during upgrades.
+
+### Upgrading from 0.1.1
+
+1. Back up the existing databases, management resources and relevant Secrets. Preserve the core database
+   name and endpoint. Configure the Gateway database and provision the scheduling reader and domain writer
+   roles before enabling tenant node allocation or automatic domains.
+2. Reserve non-overlapping platform and tenant network ranges. Check workloads and persistent volumes
+   that use shared namespaces before moving them.
+3. Upgrade cluster and node Agents first. Then upgrade Controller Manager, Gateway and the UI, and verify
+   tenant node assignments and workload placement before resuming submissions.
+
+See the [upgrade guide](https://github.com/RLinf/RLark/blob/v0.1.2/apps/rlark/docs/admin-guide/upgrade.md)
+for configuration, rollout order and rollback, and the
+[capability matrix](https://github.com/RLinf/RLark/blob/v0.1.2/apps/rlark/docs/overview/capabilities.md)
+for supported runtime features.
+
+### Installation
+
+The release provides four binary archives. Each contains `server`, `controller-manager`, `gateway`,
+`agent`, `network-sidecar`, `rlarkadm` and `rlark-tools`.
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86_64 | `rlark_linux_amd64.tar.gz` |
+| Linux arm64 | `rlark_linux_arm64.tar.gz` |
+| macOS x86_64 | `rlark_darwin_amd64.tar.gz` |
+| macOS Apple silicon | `rlark_darwin_arm64.tar.gz` |
+
+Download `checksums.txt` alongside the archives. Verify the complete set with
+`sha256sum -c checksums.txt` on Linux or `shasum -a 256 -c checksums.txt` on macOS.
+
+The release workflow publishes these images for `linux/amd64` and `linux/arm64`.
+
+```text
+ghcr.io/rlinf/rlark:v0.1.2
+ghcr.io/rlinf/rlark-gateway:v0.1.2
+ghcr.io/rlinf/rlarkadm:v0.1.2
+ghcr.io/rlinf/rlark-ui:v0.1.2
+ghcr.io/rlinf/embodied-runtime:v0.1.2
+```
+
+The control-plane and data-plane Helm charts are version `0.1.2` and are available in the
+[tagged source tree](https://github.com/RLinf/RLark/tree/v0.1.2/charts).
+
 ## [0.1.1] - 2026-12-15
 
 Maintenance release. Adds node-bound execution and shared execution control to the data plane, introduces a

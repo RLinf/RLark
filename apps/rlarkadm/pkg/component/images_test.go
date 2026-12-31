@@ -16,11 +16,11 @@ func TestDeploymentExamplesUseAppImages(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := map[string]string{
-				constants.ComponentGateway:           "ghcr.io/rlinf/rlark-gateway:v0.1.1",
-				constants.ComponentServer:            "ghcr.io/rlinf/rlark:v0.1.1",
-				constants.ComponentControllerManager: "ghcr.io/rlinf/rlark:v0.1.1",
-				constants.ComponentAgent:             "ghcr.io/rlinf/rlark:v0.1.1",
-				constants.ComponentAgentNode:         "ghcr.io/rlinf/rlark:v0.1.1",
+				constants.ComponentGateway:           "ghcr.io/rlinf/rlark-gateway:v0.1.2",
+				constants.ComponentServer:            "ghcr.io/rlinf/rlark:v0.1.2",
+				constants.ComponentControllerManager: "ghcr.io/rlinf/rlark:v0.1.2",
+				constants.ComponentAgent:             "ghcr.io/rlinf/rlark:v0.1.2",
+				constants.ComponentAgentNode:         "ghcr.io/rlinf/rlark:v0.1.2",
 			}
 			if plane == "control" {
 				if err := cfg.Validate(); err != nil {
@@ -50,7 +50,7 @@ func TestDeploymentExamplesUseAppImages(t *testing.T) {
 			if seen != count {
 				t.Fatalf("checked %d app components, want %d", seen, count)
 			}
-			if plane == "data" && rlarkImage(cfg) != "ghcr.io/rlinf/rlark:v0.1.1" {
+			if plane == "data" && rlarkImage(cfg) != "ghcr.io/rlinf/rlark:v0.1.2" {
 				t.Fatal("network sidecar and tools must use the core image")
 			}
 		})

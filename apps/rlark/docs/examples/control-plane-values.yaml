@@ -51,7 +51,7 @@ postgresql:
   enabled: false
 # Use matching builds implementing automatic startup database initialization.
 images:
-  gateway: ghcr.io/rlinf/rlark-gateway:v0.1.1
-  controllerManager: ghcr.io/rlinf/rlark:v0.1.1
-  server: ghcr.io/rlinf/rlark:v0.1.1
-  ui: ghcr.io/rlinf/rlark-ui:v0.1.1
+  gateway: ghcr.io/rlinf/rlark-gateway:v0.1.2
+  controllerManager: ghcr.io/rlinf/rlark:v0.1.2
+  server: ghcr.io/rlinf/rlark:v0.1.2
+  ui: ghcr.io/rlinf/rlark-ui:v0.1.2

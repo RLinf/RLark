@@ -50,12 +50,12 @@ kind: DeployConfig
 plane: control
 kubernetes:
   kubeconfig: ~/.kube/config
-  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
-  server-image: ghcr.io/rlinf/rlark:v0.1.1
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.2
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.2
+  server-image: ghcr.io/rlinf/rlark:v0.1.2
   kcp-image: kcp:v0.30.0
   postgresql-image: postgres:15
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.2
   storage:
     type: pvc
     storage-class: ""

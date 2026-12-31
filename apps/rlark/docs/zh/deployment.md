@@ -258,11 +258,11 @@ kind: DeployConfig
 plane: control
 kubernetes:
   kubeconfig: /path/to/control-kubeconfig
-  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
-  server-image: ghcr.io/rlinf/rlark:v0.1.1
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.2
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.2
+  server-image: ghcr.io/rlinf/rlark:v0.1.2
   kcp-image: kcp:v0.30.0
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.2
   storage:
     type: pvc
     storage-class: ""
@@ -296,8 +296,8 @@ cert:
     -----END PRIVATE KEY-----
 kubernetes:
   kubeconfig: /path/to/data-kubeconfig
-  agent-image: ghcr.io/rlinf/rlark:v0.1.1
-  image: ghcr.io/rlinf/rlark:v0.1.1       # 可选；启用 Pod 网络和 SSH 支持
+  agent-image: ghcr.io/rlinf/rlark:v0.1.2
+  image: ghcr.io/rlinf/rlark:v0.1.2       # 可选；启用 Pod 网络和 SSH 支持
 ```
 
 ## 3. Kubernetes 部署
