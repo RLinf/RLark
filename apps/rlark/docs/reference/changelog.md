@@ -1,6 +1,6 @@
 # Release Notes / Changelog
 
-RLark does not currently publish a stable release. The repository's `main` branch is a development snapshot; release notes will be published with repository releases when they become available. Do not infer released `0.1.x` versions from development metadata.
+Published versions, release notes and downloads are listed on [GitHub Releases](https://github.com/RLinf/RLark/releases). The [changelog](https://github.com/RLinf/RLark/blob/main/CHANGELOG.md) records the changes and upgrade instructions for each version.
 
 ## Development Compatibility
 
@@ -10,5 +10,4 @@ RLark does not currently publish a stable release. The repository's `main` branc
 
 Other combinations are unverified. Keep the control plane and all Agents on the same commit; mixed RLark revisions are unsupported.
 
-- [GitHub Releases](https://github.com/RLinf/RLark/releases)
 - [Repository commit history](https://github.com/RLinf/RLark/commits/main/)

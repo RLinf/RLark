@@ -38,8 +38,8 @@ cert:
   agent-key: /path/to/agent-key.pem
 kubernetes:
   kubeconfig: ~/.kube/config
-  agent-image: ghcr.io/rlinf/rlark:v0.1.1
-  image: ghcr.io/rlinf/rlark:v0.1.1
+  agent-image: ghcr.io/rlinf/rlark:v0.1.2
+  image: ghcr.io/rlinf/rlark:v0.1.2
   # containerd-socket: /run/k3s/containerd/containerd.sock
 ```
 

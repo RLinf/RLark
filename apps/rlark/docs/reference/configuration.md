@@ -408,7 +408,7 @@ rlark-agent \
   --client-cert=/etc/rlark/agent-cert.pem \
   --client-key=/etc/rlark/agent-key.pem \
   --ca-cert=/etc/rlark/ca-cert.pem \
-  --image=ghcr.io/rlinf/rlark:v0.1.1 \
+  --image=ghcr.io/rlinf/rlark:v0.1.2 \
   --node-name=worker-01
 ```
 
@@ -445,7 +445,7 @@ options:
   client-key: certs/agent-key.pem
   ca-cert: certs/ca.pem
   kubeconfig: kubeconfig
-  image: ghcr.io/rlinf/rlark:v0.1.1
+  image: ghcr.io/rlinf/rlark:v0.1.2
   sidecar-containers: disabled
   task-runtime-resync-period: 0s
 ```
@@ -683,12 +683,12 @@ apiVersion: rlark.io/v1alpha1
 kind: DeployConfig
 plane: control
 kubernetes:
-  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.1
-  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.1
-  server-image: ghcr.io/rlinf/rlark:v0.1.1
+  gateway-image: ghcr.io/rlinf/rlark-gateway:v0.1.2
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.2
+  server-image: ghcr.io/rlinf/rlark:v0.1.2
   kcp-image: kcp:v0.30.0
   postgresql-image: postgres:15
-  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.1
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.2
   replicas: 1
 db:
   host: postgresql
@@ -711,8 +711,8 @@ cert:
   agent-key: /path/to/agent-key.pem
 kubernetes:
   kubeconfig: ~/.kube/config
-  agent-image: ghcr.io/rlinf/rlark:v0.1.1
-  image: ghcr.io/rlinf/rlark:v0.1.1
+  agent-image: ghcr.io/rlinf/rlark:v0.1.2
+  image: ghcr.io/rlinf/rlark:v0.1.2
 ```
 
 New local accounts receive a stable `u-` identifier and can sign in with their initial password. After a password change, use the token returned by that operation.
